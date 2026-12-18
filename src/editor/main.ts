@@ -1,0 +1,3811 @@
+import type { EditorSession } from 'orca/frame'
+import { computeWordDiff } from '../lib/diff-engine'
+import type {
+  AvailableBot,
+  CommentPdfMark,
+  ImageCompareAssets,
+  PdfNormalizedRect,
+  PlatformCredentialConfig,
+  PlatformKind,
+  RefinementJob,
+  RemoteProjectBinding,
+  RemoteSyncPreflightResult,
+  ReviewComment,
+  ReviewDocument,
+  ReviewHunk,
+  ReviewImageChange,
+  RunnerMode
+} from '../types'
+import { icon } from './icons'
+import { escapeHtml, renderDiffInlineHtml, renderDiffSideHtml, renderNoteWithMath } from './math'
+import { ContinuousPdfViewer } from './pdf-viewer'
+import { startReviewSession } from './sync'
+
+type FilterKind = 'all' | 'pending' | 'decision' | 'images' | 'active'
+type DiffViewMode = 'inline' | 'split'
+type ImageCompareMode = 'side' | 'swipe' | 'diff'
+type TypographyMode = 'prose' | 'code'
+type PdfKind = 'original' | 'diff' | 'clean'
+type PaneMode = 'split' | 'review-only' | 'pdf-only'
+
+let session: EditorSession<ReviewDocument> | null = null
+let currentDoc: ReviewDocument | null = null
+let jobs: RefinementJob[] = []
+let filter: FilterKind = 'all'
+let diffMode: DiffViewMode = 'inline'
+let typoMode: TypographyMode = 'prose'
+let focusedHunkId: string | null = null
+const openComposerIds = new Set<string>()
+const composerOptsOpen = new Set<string>()
+const composerStructural = new Set<string>()
+const composerRunner = new Map<string, string>()
+const openRationaleIds = new Set<string>()
+const expandedAcceptedIds = new Set<string>()
+const expandedLongDiffIds = new Set<string>()
+const editingHunkIds = new Set<string>()
+const inlineEditDrafts = new Map<string, string>()
+const savingEditIds = new Set<string>()
+const DRAFTS_STORAGE_KEY = 'reviseStudio.commentDrafts.v1'
+const commentDrafts = new Map<string, string>()
+let availableBots: AvailableBot[] = []
+let selfBotId: string | null = null
+let botsLoaded = false
+let botsLoading = false
+let mentionState: {
+  hunkId: string
+  startOffset: number
+  query: string
+  activeIdx: number
+} | null = null
+let showNotesDrawer = false
+let showCommentsDrawer = false
+let comments: ReviewComment[] = []
+let commentPdfMarks: CommentPdfMark[] = []
+let commentMarksForPath: string | null = null
+let pendingCommentReveal: string | null = null
+let originalBuilding = false
+let isCompiling = false
+let isApplying = false
+let draftSaveTimer: number | null = null
+let toastTimer: number | null = null
+let activeJobPollTimer: number | null = null
+
+let paneMode: PaneMode = 'split'
+let splitPercent = 52
+
+let pdfViewer: ContinuousPdfViewer | null = null
+let pdfKind: PdfKind = 'diff'
+let pdfAutoFollow = true
+let pdfWarmTint = true
+let pdfCurrentPage = 1
+let pdfPageCount = 0
+let pdfZoom = 1.0
+let pdfLoading = false
+let pdfSyncing = false
+
+const pdfMatchCache = new Map<string, { page: number; rects: PdfNormalizedRect[] }>()
+
+let watchedWorktreePath: string | null = null
+let isSwitchingBranch = false
+let isCreatingWorktree = false
+let showOtherFiles = false
+let openCompareMenu: 'base' | 'target' | null = null
+let customBaseInputDraft = ''
+let showSnapshotsDrawer = false
+let globalInstructionDraft = ''
+let isDispatchingGlobal = false
+let isRestoringSnapshot = false
+const selectedHunkIds = new Set<string>()
+const selectedImageIds = new Set<string>()
+
+// Phase 4: Git closeout & multi-platform online LaTeX sync state
+let showSyncModal = false
+let showSyncSettingsSection = false
+let syncPlatforms: PlatformCredentialConfig[] = []
+let syncBinding: RemoteProjectBinding | null = null
+let syncProjectUrlDraft = ''
+let syncActivePlatformId = 'cstcloud'
+let syncCookieModeDraft: 'file' | 'inline' = 'file'
+let syncCookieFileDraft = ''
+let syncInlineCookieDraft = ''
+let syncPreflight: RemoteSyncPreflightResult | null = null
+let syncPreflightBusy = false
+let syncPushBusy = false
+let syncSavingConfig = false
+let syncAllowDelete = false
+let syncMergeAfter = true
+const syncSelectedFiles = new Set<string>()
+let isGitClosing = false
+
+// Persistent shell nodes: the PDF.js page stack is mounted once and never rebuilt.
+let shellMounted = false
+let topbarHostEl: HTMLElement | null = null
+let compareBarHostEl: HTMLElement | null = null
+let notesDrawerHostEl: HTMLElement | null = null
+let workspaceEl: HTMLElement | null = null
+let reviewPaneEl: HTMLElement | null = null
+let reviewStreamHostEl: HTMLElement | null = null
+let globalBarHostEl: HTMLElement | null = null
+let syncModalHostEl: HTMLElement | null = null
+let comparePopoverEl: HTMLElement | null = null
+let splitResizerEl: HTMLElement | null = null
+let dividerSyncBtnEl: HTMLButtonElement | null = null
+let pdfPaneEl: HTMLElement | null = null
+let pdfStatusBarEl: HTMLElement | null = null
+let pdfScrollHostEl: HTMLElement | null = null
+let pdfFloatingBarEl: HTMLElement | null = null
+let edgeRestoreLeftEl: HTMLButtonElement | null = null
+let edgeRestoreRightEl: HTMLButtonElement | null = null
+let snapHintPillEl: HTMLElement | null = null
+let toastEl: HTMLElement | null = null
+let shortcutsPopoverEl: HTMLElement | null = null
+let commentPopoverEl: HTMLElement | null = null
+let mentionPopoverEl: HTMLElement | null = null
+
+function syncWorktreeWatcher(nextPath: string | null, isReadOnly = false): void {
+  const desired = nextPath && !isReadOnly ? nextPath : null
+  if (desired === watchedWorktreePath) return
+  if (watchedWorktreePath) {
+    void orca.plugin.request('studio.watchSession', { worktreePath: watchedWorktreePath, active: false }).catch(() => {})
+  }
+  watchedWorktreePath = desired
+  if (desired) {
+    void orca.plugin.request('studio.watchSession', { worktreePath: desired, active: true }).catch(() => {})
+  }
+}
+
+function getPdfStaleNotice(): string | null {
+  if (!currentDoc) return null
+  if (pdfKind === 'original') return null
+  const activePdf = getActivePdfPath()
+  if (!activePdf) return null
+  if (currentDoc.pdfBuiltForBranch && currentDoc.pdfBuiltForBranch !== currentDoc.branch) {
+    return `当前 PDF 属于分支 ${currentDoc.pdfBuiltForBranch}，与当前 ${currentDoc.branch} 不同，请点顶栏「编译 PDF」`
+  }
+  if (currentDoc.pdfBuiltForBase && currentDoc.pdfBuiltForBase !== currentDoc.baseCommit && pdfKind === 'diff') {
+    return `当前 Diff PDF 对应基线 ${currentDoc.pdfBuiltForBase.slice(0, 7)}，已切换基线，请点「编译 PDF」更新`
+  }
+  if (
+    currentDoc.pdfBuiltFingerprint &&
+    currentDoc.worktreeFingerprint &&
+    currentDoc.pdfBuiltFingerprint !== currentDoc.worktreeFingerprint
+  ) {
+    return `工作树已有新改动，当前 PDF 尚未重编（手动模式 · 需要时点顶栏「编译 PDF」）`
+  }
+  return null
+}
+
+function renderPdfStatusBar(): void {
+  if (!pdfStatusBarEl) return
+  const msg = getPdfStaleNotice()
+  if (!msg) {
+    pdfStatusBarEl.hidden = true
+    pdfStatusBarEl.innerHTML = ''
+    return
+  }
+  pdfStatusBarEl.hidden = false
+  pdfStatusBarEl.innerHTML =
+    `<span class="pdf-stale-text">${icon('alert', 13)}<span>${escapeHtml(msg)}</span></span>` +
+    (!currentDoc?.isReadOnly
+      ? `<button class="btn quiet sm" data-action="recompile-pdf"${isCompiling ? ' disabled' : ''}>${isCompiling ? '编译中…' : '立即编译'}</button>`
+      : '')
+}
+
+/* ------------------------------------------------------------------ helpers */
+
+function getActivePdfPath(): string | null {
+  if (!currentDoc) return null
+  if (pdfKind === 'original') return currentDoc.originalPdfPath ?? null
+  return pdfKind === 'diff'
+    ? (currentDoc.diffPdfPath ?? currentDoc.cleanPdfPath)
+    : (currentDoc.cleanPdfPath ?? currentDoc.diffPdfPath)
+}
+
+function commentsForHunk(hunkId: string): ReviewComment[] {
+  return comments.filter((c) => c.hunkId === hunkId)
+}
+
+async function loadComments(): Promise<void> {
+  if (!currentDoc?.worktreePath) return
+  try {
+    const res = await orca.plugin.request('studio.getComments', { worktreePath: currentDoc.worktreePath })
+    comments = res.ok ? res.comments : []
+  } catch {
+    comments = []
+  }
+  commentMarksForPath = null
+  render()
+  if (pdfKind === 'original') void applyCommentMarks()
+}
+
+/** Paint collaborator comments on the original PDF; other PDFs carry no marks. */
+async function applyCommentMarks(): Promise<void> {
+  if (!pdfViewer || !currentDoc) return
+  const path = getActivePdfPath()
+  if (pdfKind !== 'original' || !path) {
+    pdfViewer.setCommentMarks([], null)
+    return
+  }
+  if (commentMarksForPath !== path) {
+    try {
+      const res = await orca.plugin.request(
+        'studio.locateComments',
+        { worktreePath: currentDoc.worktreePath },
+        { timeoutMs: 100_000 }
+      )
+      commentPdfMarks = res.ok ? res.marks : []
+      commentMarksForPath = path
+    } catch {
+      commentPdfMarks = []
+    }
+  }
+  if (pdfKind !== 'original') return
+  pdfViewer.setCommentMarks(commentPdfMarks, (ids, el) => showCommentPopover(ids, el))
+  if (pendingCommentReveal) {
+    const id = pendingCommentReveal
+    pendingCommentReveal = null
+    if (!pdfViewer.revealCommentMark(id)) showToast('这条批注在原稿 PDF 里没有找到位置。')
+  }
+}
+
+async function requestOriginalPdf(force = false): Promise<void> {
+  if (!currentDoc || !pdfViewer) return
+  try {
+    const res = await orca.plugin.request('studio.buildOriginalPdf', {
+      worktreePath: currentDoc.worktreePath,
+      force
+    })
+    if (!res.ok) {
+      void pdfViewer.showMessage(`原稿 PDF 无法生成：${res.error || '未知原因'}`)
+      return
+    }
+    if (res.originalPdfPath) {
+      currentDoc.originalPdfPath = res.originalPdfPath
+      await ensurePdfLoaded(false)
+      return
+    }
+    originalBuilding = true
+    void pdfViewer.showMessage('正在编译改动之前的原稿，通常十几秒…')
+  } catch (err) {
+    void pdfViewer.showMessage(`原稿 PDF 无法生成：${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+function getLatestJobForHunk(hunkId: string): RefinementJob | undefined {
+  return jobs.find((j) => j.hunkId === hunkId)
+}
+
+function readyProposal(h: ReviewHunk) {
+  return h.latestProposal && !h.latestProposal.appliedAt && !h.latestProposal.discarded
+    ? h.latestProposal
+    : null
+}
+
+function isRunning(h: ReviewHunk): boolean {
+  const s = getLatestJobForHunk(h.hunkId)?.status
+  return s === 'running' || s === 'queued'
+}
+
+function syncActiveJobHeartbeat(): void {
+  const hasActive = Boolean(
+    currentDoc?.worktreePath && jobs.some((j) => j.status === 'queued' || j.status === 'running')
+  )
+  if (!hasActive) {
+    if (activeJobPollTimer !== null) {
+      window.clearInterval(activeJobPollTimer)
+      activeJobPollTimer = null
+    }
+    return
+  }
+  if (activeJobPollTimer !== null) return
+  activeJobPollTimer = window.setInterval(() => {
+    const wt = currentDoc?.worktreePath
+    if (!wt) return
+    void orca.plugin
+      .request('studio.getJobs', { worktreePath: wt })
+      .then((res) => {
+        if (!currentDoc || currentDoc.worktreePath !== wt) return
+        applyIncomingJobs(res.jobs)
+        render()
+      })
+      .catch(() => {
+        // Transient worker wake/network hiccup; next heartbeat retries
+      })
+  }, 12_000)
+}
+
+function applyIncomingJobs(nextJobs: RefinementJob[]): void {
+  jobs = nextJobs
+  if (currentDoc) {
+    for (const h of currentDoc.hunks) {
+      const latest = nextJobs.find((j) => j.hunkId === h.hunkId)
+      if (
+        latest?.status === 'ready' &&
+        latest.proposal &&
+        !latest.proposal.appliedAt &&
+        !latest.proposal.discarded &&
+        h.latestProposal?.jobId !== latest.jobId
+      ) {
+        h.latestJobId = latest.jobId
+        h.latestProposal = latest.proposal
+      }
+    }
+  }
+  syncActiveJobHeartbeat()
+}
+
+const imageAssetsCache = new Map<string, ImageCompareAssets>()
+const imageAssetsLoading = new Set<string>()
+const imageCompareModes = new Map<string, ImageCompareMode>()
+const imageSwipePercents = new Map<string, number>()
+const openImageComposerIds = new Set<string>()
+const imageCommentDrafts = new Map<string, string>()
+
+function imageCacheKey(doc: ReviewDocument, img: ReviewImageChange): string {
+  return `${doc.worktreePath}|${doc.baseCommit}|${doc.branch}|${img.imageId}|${img.contentHash || ''}`
+}
+
+async function ensureImageAssetsLoaded(img: ReviewImageChange): Promise<void> {
+  if (!currentDoc) return
+  const key = imageCacheKey(currentDoc, img)
+  if (imageAssetsCache.has(key) || imageAssetsLoading.has(key)) return
+  imageAssetsLoading.add(key)
+  try {
+    const res = await orca.plugin.request('studio.getImageCompare', {
+      worktreePath: currentDoc.worktreePath,
+      imageId: img.imageId,
+      file: img.file,
+      oldFile: img.oldFile,
+      changeKind: img.changeKind,
+      baseCommit: currentDoc.baseCommit,
+      targetRef: currentDoc.targetRef || currentDoc.branch,
+      isReadOnly: Boolean(currentDoc.isReadOnly)
+    })
+    imageAssetsCache.set(key, res)
+  } catch (err) {
+    imageAssetsCache.set(key, {
+      ok: false,
+      imageId: img.imageId,
+      file: img.file,
+      format: img.format,
+      error: err instanceof Error ? err.message : String(err)
+    })
+  } finally {
+    imageAssetsLoading.delete(key)
+    render()
+  }
+}
+
+function matchesImageFilter(img: ReviewImageChange, kind: FilterKind): boolean {
+  switch (kind) {
+    case 'images':
+      return true
+    case 'all':
+      return true
+    case 'pending':
+      return img.status === 'pending'
+    case 'decision':
+      return Boolean(img.reopenedAfterEdit)
+    case 'active': {
+      const j = jobs.find((x) => x.hunkId === img.imageId)
+      return Boolean(j && (j.status === 'queued' || j.status === 'running' || j.status === 'failed'))
+    }
+  }
+}
+
+function formatBytes(n?: number): string {
+  if (n === undefined) return ''
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): string {
+  const id = escapeHtml(img.imageId)
+  const key = imageCacheKey(doc, img)
+  const assets = imageAssetsCache.get(key)
+  const loading = imageAssetsLoading.has(key)
+  if (!assets && !loading) {
+    void ensureImageAssetsLoaded(img)
+  }
+
+  const ro = Boolean(doc.isReadOnly)
+  const hasBoth = Boolean(assets?.oldDataUrl && assets?.newDataUrl)
+  const defaultMode: ImageCompareMode = hasBoth ? 'side' : 'side'
+  const mode = imageCompareModes.get(img.imageId) ?? defaultMode
+  const swipePct = imageSwipePercents.get(img.imageId) ?? 50
+  const kindText =
+    img.changeKind === 'added'
+      ? '新增图片'
+      : img.changeKind === 'deleted'
+        ? '删除图片'
+        : img.changeKind === 'renamed'
+          ? '重命名图片'
+          : '图片已更新'
+
+  const badges: string[] = [
+    `<span class="tag-pill ${img.changeKind === 'deleted' ? 'danger' : img.changeKind === 'added' ? 'info' : 'neutral'}">${kindText}</span>`,
+    `<span class="tag-pill neutral">${escapeHtml(img.format.toUpperCase())}</span>`
+  ]
+  if (img.isUntracked) badges.push(`<span class="tag-pill info">未跟踪</span>`)
+  if (img.reopenedAfterEdit) badges.push(`<span class="state warn"><span class="dot"></span>已更新·待复核</span>`)
+  if (assets?.diffPercent !== undefined && hasBoth) {
+    badges.push(`<span class="tag-pill neutral">像素变化 ${assets.diffPercent}%</span>`)
+  }
+  if (img.status === 'accepted') badges.push(`<span class="state ok"><span class="dot"></span>已采纳</span>`)
+  else if (img.status === 'reverted') badges.push(`<span class="state danger"><span class="dot"></span>已撤回原图</span>`)
+
+  const modeBar = hasBoth
+    ? `<div class="seg text img-mode-seg" role="group" aria-label="图片对比模式">` +
+      `<button class="seg-btn ${mode === 'side' ? 'active' : ''}" data-action="img-mode" data-img="${id}" data-mode="side">并排</button>` +
+      `<button class="seg-btn ${mode === 'swipe' ? 'active' : ''}" data-action="img-mode" data-img="${id}" data-mode="swipe">卷帘滑块</button>` +
+      `<button class="seg-btn ${mode === 'diff' ? 'active' : ''}" data-action="img-mode" data-img="${id}" data-mode="diff">差异高亮</button>` +
+      `</div>`
+    : ''
+
+  let visualBody = ''
+  if (!assets || loading) {
+    visualBody = `<div class="img-loading">${icon('loader', 14, 'spin')}正在渲染图片对比…</div>`
+  } else if (!assets.ok) {
+    visualBody = `<div class="job-error">图片渲染失败：${escapeHtml(assets.error || '格式暂不支持预览')}</div>`
+  } else if (mode === 'swipe' && hasBoth) {
+    visualBody =
+      `<div class="img-swipe-stage" data-swipe-stage="${id}" style="--swipe:${swipePct}%">` +
+      `<img class="img-swipe-base" src="${assets.newDataUrl}" alt="新图" draggable="false" />` +
+      `<div class="img-swipe-overlay"><img src="${assets.oldDataUrl}" alt="原图" draggable="false" /></div>` +
+      `<div class="img-swipe-divider"><span class="img-swipe-handle">⇔</span></div>` +
+      `<span class="img-badge-corner left">原稿</span><span class="img-badge-corner right">当前</span>` +
+      `<input class="img-swipe-range" type="range" min="0" max="100" value="${swipePct}" data-img-swipe="${id}" aria-label="拖动卷帘对比原图与新图" />` +
+      `</div>`
+  } else if (mode === 'diff' && assets.diffDataUrl) {
+    visualBody =
+      `<div class="img-diff-single">` +
+      `<div class="img-col-label">像素差异高亮（洋红色为变化区域 · 变化占比 ${assets.diffPercent ?? 0}%）</div>` +
+      `<div class="img-frame"><img src="${assets.diffDataUrl}" alt="像素差异图" /></div>` +
+      `</div>`
+  } else {
+    const oldMeta = [
+      assets.oldWidth && assets.oldHeight ? `${assets.oldWidth}×${assets.oldHeight}` : '',
+      assets.oldPages && assets.oldPages > 1 ? `${assets.oldPages}页` : '',
+      formatBytes(img.oldSizeBytes)
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    const newMeta = [
+      assets.newWidth && assets.newHeight ? `${assets.newWidth}×${assets.newHeight}` : '',
+      assets.newPages && assets.newPages > 1 ? `${assets.newPages}页` : '',
+      formatBytes(img.newSizeBytes)
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    visualBody =
+      `<div class="img-side-grid">` +
+      `<div class="img-col"><div class="img-col-label">原稿${oldMeta ? `<span>${escapeHtml(oldMeta)}</span>` : ''}</div>` +
+      (assets.oldDataUrl
+        ? `<div class="img-frame"><img src="${assets.oldDataUrl}" alt="原图" /></div>`
+        : `<div class="img-placeholder">原稿中无此图</div>`) +
+      `</div>` +
+      `<div class="img-col"><div class="img-col-label">当前版本${newMeta ? `<span>${escapeHtml(newMeta)}</span>` : ''}</div>` +
+      (assets.newDataUrl
+        ? `<div class="img-frame"><img src="${assets.newDataUrl}" alt="新图" /></div>`
+        : `<div class="img-placeholder">当前版本已删除</div>`) +
+      `</div></div>`
+  }
+
+  const refsHtml =
+    img.texRefs.length > 0
+      ? `<div class="img-refs"><span class="img-refs-label">引用位置</span>` +
+        img.texRefs
+          .map(
+            (r) =>
+              `<button class="img-ref-chip" data-action="img-jump-ref" data-file="${escapeHtml(r.file)}" data-snippet="${escapeHtml(r.snippet)}" title="${escapeHtml(r.snippet)}">` +
+              `${escapeHtml(r.file.split('/').pop() || r.file)}:L${r.line}</button>`
+          )
+          .join('') +
+        `</div>`
+      : `<div class="img-refs"><span class="img-refs-label">未在 .tex 中检测到直接 \\includegraphics 引用</span></div>`
+
+  const acceptBtn =
+    img.status === 'accepted'
+      ? `<button class="btn is-on" data-action="set-img-status" data-img="${id}" data-status="pending"${ro ? ' disabled' : ''}>${icon('check', 14)}已采纳</button>`
+      : `<button class="btn" data-action="set-img-status" data-img="${id}" data-status="accepted"${ro ? ' disabled' : ''}>${icon('check', 14)}采纳</button>`
+  const revertBtn =
+    img.status === 'reverted'
+      ? `<button class="btn is-off-danger" data-action="set-img-status" data-img="${id}" data-status="pending"${ro ? ' disabled' : ''}>${icon('undo', 14)}恢复新图</button>`
+      : `<button class="btn quiet" data-action="set-img-status" data-img="${id}" data-status="reverted"${ro ? ' disabled' : ''}>${icon('undo', 14)}撤回原图</button>`
+  const commentBtn = `<button class="btn quiet" data-action="toggle-img-composer" data-img="${id}"${ro ? ' disabled' : ''}>${icon('message', 14)}叫 Bot 改图</button>`
+
+  const imgDraft = imageCommentDrafts.get(img.imageId) ?? img.draftComment ?? ''
+  const composerHtml = openImageComposerIds.has(img.imageId)
+    ? `<div class="composer">` +
+      `<textarea data-img-comment-input="${id}" aria-label="${id} 的改图意见" placeholder="描述希望如何修改或重画这张图（输入 @ 可联动绘图/代码 Bot）…">${escapeHtml(imgDraft)}</textarea>` +
+      `<div class="composer-foot">` +
+      `<span class="inline-edit-hint">派发前会自动存安全快照，不满意可一键回退</span>` +
+      `<div class="action-group">` +
+      `<button class="btn quiet" data-action="toggle-img-composer" data-img="${id}">取消</button>` +
+      `<button class="btn primary" data-action="dispatch-img-refine" data-img="${id}">${icon('send', 13)}派发给 Bot</button>` +
+      `</div></div></div>`
+    : ''
+
+  const selectedImg = selectedImageIds.has(img.imageId)
+  return (
+    `<article class="hunk-card image-card${img.status === 'accepted' ? ' accepted' : ''}${img.status === 'reverted' ? ' reverted' : ''}${selectedImg ? ' batch-selected' : ''}" data-image-card="${id}">` +
+    `<div class="hunk-header">` +
+    `<div class="hunk-meta">` +
+    (!ro
+      ? `<label class="batch-check" title="勾选以打包派发给 Bot"><input type="checkbox" data-select-img="${id}"${selectedImg ? ' checked' : ''} /></label>`
+      : '') +
+    `<span class="hunk-id img-id">${icon('image', 13)}${id}</span>` +
+    `<span class="hunk-lines" title="${escapeHtml(img.file)}">${escapeHtml(img.oldFile ? `${img.oldFile} → ${img.file}` : img.file)}</span>` +
+    badges.join('') +
+    `</div>` +
+    `<div class="hunk-tools">${modeBar}</div>` +
+    `</div>` +
+    `<div class="hunk-body">` +
+    visualBody +
+    refsHtml +
+    `<div class="hunk-actions"><div class="action-group">${acceptBtn}${revertBtn}${commentBtn}</div></div>` +
+    composerHtml +
+    `</div></article>`
+  )
+}
+
+function matchesFilter(h: ReviewHunk, kind: FilterKind): boolean {
+  switch (kind) {
+    case 'images':
+      return false
+    case 'pending':
+      return h.status === 'pending'
+    case 'decision':
+      return (h.needsDecision && h.status === 'pending') || Boolean(h.reopenedAfterEdit)
+    case 'active':
+      return (
+        Boolean(readyProposal(h)) ||
+        isRunning(h) ||
+        getLatestJobForHunk(h.hunkId)?.status === 'failed'
+      )
+    default:
+      return true
+  }
+}
+
+function filterHunks(doc: ReviewDocument): ReviewHunk[] {
+  return doc.hunks.filter((h) => matchesFilter(h, filter))
+}
+
+function iconBtn(
+  name: Parameters<typeof icon>[0],
+  label: string,
+  attrs: string,
+  opts: { pressed?: boolean; disabled?: boolean; badge?: number; spin?: boolean } = {}
+): string {
+  const pressed = opts.pressed === undefined ? '' : ` aria-pressed="${opts.pressed}"`
+  const badge = opts.badge ? `<span class="badge">${opts.badge}</span>` : ''
+  return `<button class="icon-btn" ${attrs} aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}"${pressed}${opts.disabled ? ' disabled' : ''}>${icon(name, 15, opts.spin ? 'spin' : '')}${badge}</button>`
+}
+
+function showToast(msg: string, kind: 'info' | 'error' = 'info'): void {
+  if (!toastEl) return
+  toastEl.className = `toast${kind === 'error' ? ' error' : ''}`
+  toastEl.innerHTML = `<span>${escapeHtml(msg)}</span>${iconBtn('x', '关闭提示', 'data-action="dismiss-toast"')}`
+  toastEl.hidden = false
+  if (toastTimer !== null) window.clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(
+    () => {
+      if (toastEl) toastEl.hidden = true
+    },
+    kind === 'error' ? 7000 : 4000
+  )
+}
+
+function draftKey(worktreePath: string, hunkId: string): string {
+  return `${worktreePath}::${hunkId}`
+}
+
+function applyCommentDrafts(doc: ReviewDocument): void {
+  if (!doc.worktreePath) return
+  for (const h of doc.hunks) {
+    const key = draftKey(doc.worktreePath, h.hunkId)
+    if (commentDrafts.has(key)) {
+      h.draftComment = commentDrafts.get(key) ?? ''
+    } else if (h.draftComment) {
+      commentDrafts.set(key, h.draftComment)
+    }
+  }
+}
+
+async function hydrateCommentDrafts(): Promise<void> {
+  try {
+    const raw = await orca.storage.get(DRAFTS_STORAGE_KEY)
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof v === 'string' && v.length > 0 && !commentDrafts.has(k)) {
+          commentDrafts.set(k, v)
+        }
+      }
+    }
+  } catch {
+    // Ignore storage unavailability; in-memory drafts still work.
+  }
+}
+
+function persistDraftsSoon(): void {
+  if (draftSaveTimer !== null) window.clearTimeout(draftSaveTimer)
+  draftSaveTimer = window.setTimeout(() => {
+    draftSaveTimer = null
+    // Persist drafts in plugin storage instead of dirtying Orca's `.revise-review.json`
+    // editor buffer, so background worker writes never trigger unsaved-file conflicts.
+    const payload: Record<string, string> = {}
+    for (const [k, v] of commentDrafts.entries()) {
+      if (v.length > 0) payload[k] = v
+    }
+    void orca.storage.set(DRAFTS_STORAGE_KEY, payload).catch(() => {})
+  }, 350)
+}
+
+/* ----------------------------------------------------------- @Bot mentions */
+
+async function ensureBotsLoaded(force = false): Promise<void> {
+  if ((botsLoaded && !force) || botsLoading) return
+  botsLoading = true
+  try {
+    const wt = currentDoc?.worktreePath
+    const res = await orca.plugin.request('studio.listBots', wt ? { worktreePath: wt } : {})
+    if (res.ok) {
+      availableBots = res.bots || []
+      selfBotId = res.selfBotId ?? null
+      botsLoaded = true
+      if (mentionState) {
+        const ta = document.querySelector(
+          `textarea[data-comment-input="${CSS.escape(mentionState.hunkId)}"]`
+        ) as HTMLTextAreaElement | null
+        if (ta) renderMentionPopover(ta)
+      }
+      for (const hid of openComposerIds) {
+        const h = currentDoc?.hunks.find((x) => x.hunkId === hid)
+        if (h) updateMentionChips(hid, h.draftComment)
+      }
+    }
+  } catch {
+    // Non-fatal: mention menu will retry on next open
+  } finally {
+    botsLoading = false
+  }
+}
+
+function getCollaboratorBots(): AvailableBot[] {
+  return availableBots.filter((b) => b.id !== selfBotId)
+}
+
+function filterMentionBots(query: string): AvailableBot[] {
+  const q = query.trim().toLowerCase()
+  const list = getCollaboratorBots()
+  if (!q) return list
+  return list.filter(
+    (b) =>
+      b.name.toLowerCase().includes(q) ||
+      (b.serverName || '').toLowerCase().includes(q) ||
+      (b.serverOn || '').toLowerCase().includes(q) ||
+      (b.agent || '').toLowerCase().includes(q) ||
+      (b.specialty || '').toLowerCase().includes(q)
+  )
+}
+
+function findMentionedBotsInText(text: string): AvailableBot[] {
+  if (!text || !text.includes('@')) return []
+  const candidates = [...getCollaboratorBots()].sort((a, b) => b.name.length - a.name.length)
+  const lower = text.toLowerCase()
+  const found: { bot: AvailableBot; index: number }[] = []
+  const occupied: [number, number][] = []
+  for (const bot of candidates) {
+    const needle = `@${bot.name}`.toLowerCase()
+    let from = 0
+    while (from < lower.length) {
+      const idx = lower.indexOf(needle, from)
+      if (idx === -1) break
+      const end = idx + needle.length
+      const prevChar = idx > 0 ? text[idx - 1] : ''
+      const prevOk = !prevChar || !/[A-Za-z0-9_.-]/.test(prevChar)
+      const overlaps = occupied.some(([s, e]) => idx < e && end > s)
+      if (prevOk && !overlaps) {
+        occupied.push([idx, end])
+        found.push({ bot, index: idx })
+        break
+      }
+      from = idx + 1
+    }
+  }
+  found.sort((a, b) => a.index - b.index)
+  return found.map((x) => x.bot)
+}
+
+function renderMentionChipsHtml(text: string): string {
+  const mentioned = findMentionedBotsInText(text)
+  if (mentioned.length === 0) return ''
+  return (
+    `<span>将联动咨询</span>` +
+    mentioned
+      .map((b) => {
+        const host = b.serverName || b.serverOn || '本机'
+        return `<span class="mention-chip">@${escapeHtml(b.name)}<span class="mention-chip-host">${escapeHtml(host)}</span></span>`
+      })
+      .join('')
+  )
+}
+
+function updateMentionChips(hunkId: string, text: string): void {
+  const host = document.querySelector(`[data-mention-chips="${CSS.escape(hunkId)}"]`) as HTMLElement | null
+  if (!host) return
+  const html = renderMentionChipsHtml(text)
+  host.innerHTML = html
+  host.hidden = !html
+}
+
+function closeMentionPopover(): void {
+  mentionState = null
+  if (mentionPopoverEl) mentionPopoverEl.hidden = true
+}
+
+function positionMentionPopover(ta: HTMLTextAreaElement): void {
+  if (!mentionPopoverEl) return
+  const r = ta.getBoundingClientRect()
+  const popW = Math.min(340, window.innerWidth - 24)
+  const left = Math.max(12, Math.min(window.innerWidth - popW - 12, r.left))
+  const spaceBelow = window.innerHeight - r.bottom - 12
+  mentionPopoverEl.style.left = `${left}px`
+  if (spaceBelow < 180 && r.top > 200) {
+    mentionPopoverEl.style.top = 'auto'
+    mentionPopoverEl.style.bottom = `${window.innerHeight - r.top + 6}px`
+  } else {
+    mentionPopoverEl.style.bottom = 'auto'
+    mentionPopoverEl.style.top = `${r.bottom + 6}px`
+  }
+}
+
+function renderMentionPopover(ta: HTMLTextAreaElement): void {
+  if (!mentionPopoverEl || !mentionState) return
+  const matches = filterMentionBots(mentionState.query)
+  if (matches.length > 0) {
+    mentionState.activeIdx = Math.max(0, Math.min(matches.length - 1, mentionState.activeIdx))
+  } else {
+    mentionState.activeIdx = 0
+  }
+
+  let body = ''
+  if (botsLoading && !botsLoaded) {
+    body = `<div class="mention-empty">正在读取可用 Bot…</div>`
+  } else if (matches.length === 0) {
+    body = `<div class="mention-empty">${
+      getCollaboratorBots().length === 0 ? '当前没有其他可联系的 Bot' : '没有匹配的 Bot'
+    }</div>`
+  } else {
+    body = matches
+      .map((b, idx) => {
+        const host = b.serverName || b.serverOn || '本机'
+        const desc = (b.specialty || '').replace(/\s+/g, ' ').trim()
+        return (
+          `<button type="button" class="mention-item${idx === mentionState!.activeIdx ? ' active' : ''}" ` +
+          `role="option" aria-selected="${idx === mentionState!.activeIdx}" data-mention-bot="${escapeHtml(b.id)}" data-mention-idx="${idx}">` +
+          `<div class="mention-item-top">` +
+          `<span class="mention-item-name">@${escapeHtml(b.name)}</span>` +
+          `<span class="mention-item-tag">${escapeHtml(host)}</span>` +
+          (b.agent ? `<span class="mention-item-tag">${escapeHtml(b.agent)}</span>` : '') +
+          (b.paused ? `<span class="mention-item-tag paused">已暂停</span>` : '') +
+          `</div>` +
+          (desc ? `<div class="mention-item-desc">${escapeHtml(desc)}</div>` : '') +
+          `</button>`
+        )
+      })
+      .join('')
+  }
+
+  mentionPopoverEl.innerHTML =
+    `<div class="mention-head">选择要联动咨询的 Bot（↑↓ 选择，Enter 插入）</div>` + body
+  positionMentionPopover(ta)
+  mentionPopoverEl.hidden = false
+}
+
+function detectMentionTrigger(ta: HTMLTextAreaElement): { startOffset: number; query: string } | null {
+  const caret = ta.selectionStart ?? 0
+  const before = ta.value.slice(0, caret)
+  const atIdx = before.lastIndexOf('@')
+  if (atIdx === -1) return null
+  if (atIdx > 0 && /[A-Za-z0-9_.-]/.test(before[atIdx - 1])) return null
+  const query = before.slice(atIdx + 1)
+  if (query.length > 32 || /\s/.test(query)) return null
+  return { startOffset: atIdx, query }
+}
+
+function syncMentionForTextarea(ta: HTMLTextAreaElement): void {
+  const hunkId = ta.dataset.commentInput
+  if (!hunkId) return
+  const trig = detectMentionTrigger(ta)
+  if (!trig) {
+    if (mentionState?.hunkId === hunkId) closeMentionPopover()
+    return
+  }
+  const sameQuery =
+    mentionState?.hunkId === hunkId &&
+    mentionState.startOffset === trig.startOffset &&
+    mentionState.query === trig.query
+  mentionState = {
+    hunkId,
+    startOffset: trig.startOffset,
+    query: trig.query,
+    activeIdx: sameQuery ? mentionState!.activeIdx : 0
+  }
+  if (!botsLoaded) void ensureBotsLoaded()
+  renderMentionPopover(ta)
+}
+
+function applyMentionSelection(bot: AvailableBot): void {
+  if (!mentionState || !currentDoc) return
+  const { hunkId, startOffset } = mentionState
+  const ta = document.querySelector(
+    `textarea[data-comment-input="${CSS.escape(hunkId)}"]`
+  ) as HTMLTextAreaElement | null
+  if (!ta) {
+    closeMentionPopover()
+    return
+  }
+  const caret = ta.selectionStart ?? ta.value.length
+  const insert = `@${bot.name} `
+  const nextVal = ta.value.slice(0, startOffset) + insert + ta.value.slice(caret)
+  const nextCaret = startOffset + insert.length
+  ta.value = nextVal
+  ta.focus({ preventScroll: true })
+  ta.setSelectionRange(nextCaret, nextCaret)
+  const hunk = currentDoc.hunks.find((h) => h.hunkId === hunkId)
+  if (hunk) {
+    hunk.draftComment = nextVal
+    commentDrafts.set(draftKey(currentDoc.worktreePath, hunkId), nextVal)
+    persistDraftsSoon()
+  }
+  updateMentionChips(hunkId, nextVal)
+  closeMentionPopover()
+}
+
+/* ------------------------------------------------------------- PDF syncing */
+
+/**
+ * Prioritized search snippets so the PDF jump lands on the edited sentence,
+ * not on the unchanged opening of a long paragraph.
+ */
+function buildHunkSearchSnippets(hunk: ReviewHunk): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (s: string) => {
+    const clean = s.replace(/\s+/g, ' ').trim()
+    if (clean.length >= 16 && !seen.has(clean)) {
+      seen.add(clean)
+      out.push(clean)
+    }
+  }
+  const addRuns: string[] = []
+  const delRuns: string[] = []
+  for (const seg of hunk.wordDiff) {
+    const t = seg.text.trim()
+    if (seg.kind === 'add' && t.length >= 18) addRuns.push(t)
+    if (seg.kind === 'del' && t.length >= 18) delRuns.push(t)
+  }
+  if (pdfKind === 'original') {
+    // The original PDF only contains the old text
+    delRuns.sort((a, b) => b.length - a.length)
+    for (const r of delRuns.slice(0, 3)) push(r)
+    push(hunk.oldText)
+    push(hunk.contextBefore)
+    push(hunk.contextAfter)
+    return out.slice(0, 10)
+  }
+  addRuns.sort((a, b) => b.length - a.length)
+  for (const r of addRuns.slice(0, 3)) push(r)
+
+  const firstEditIdx = hunk.wordDiff.findIndex((s) => s.kind !== 'equal')
+  if (firstEditIdx >= 0) {
+    let localNew = ''
+    const start = Math.max(0, firstEditIdx - 1)
+    for (let i = start; i <= Math.min(hunk.wordDiff.length - 1, firstEditIdx + 3); i++) {
+      const s = hunk.wordDiff[i]
+      if (s.kind !== 'del') localNew += i === start ? s.text.slice(-90) : s.text
+    }
+    push(localNew)
+  }
+  if (pdfKind === 'diff') {
+    delRuns.sort((a, b) => b.length - a.length)
+    for (const r of delRuns.slice(0, 2)) push(r)
+  }
+  push(hunk.newText)
+  push(hunk.oldText)
+  push(hunk.contextBefore)
+  push(hunk.contextAfter)
+  return out.slice(0, 10)
+}
+
+async function ensurePdfLoaded(forceReload = false): Promise<void> {
+  if (!pdfViewer || paneMode === 'review-only') return
+  if (forceReload) pdfMatchCache.clear()
+  if (pdfKind === 'original' && !currentDoc?.originalPdfPath) {
+    pdfViewer.setCommentMarks([], null)
+    if (!originalBuilding) await requestOriginalPdf(false)
+    return
+  }
+  await pdfViewer.loadDocument(getActivePdfPath(), forceReload)
+  await applyCommentMarks()
+}
+
+async function syncHunkToPdf(
+  hunk: ReviewHunk,
+  opts: { forceReveal?: boolean; forceJump?: boolean; showMissingToast?: boolean } = {}
+): Promise<void> {
+  const { forceReveal = false, forceJump = false, showMissingToast = false } = opts
+
+  if (paneMode === 'review-only') {
+    if (!forceReveal) return
+    setPaneMode('split')
+  }
+  if (!pdfAutoFollow && !forceJump) return
+
+  const pdfPath = getActivePdfPath()
+  if (!pdfPath) {
+    if (pdfKind === 'original') {
+      void ensurePdfLoaded(false)
+      return
+    }
+    if (showMissingToast) showToast('还没有 PDF，先点顶栏的「编译 PDF」。')
+    return
+  }
+
+  pdfSyncing = true
+  dividerSyncBtnEl?.classList.add('syncing')
+  try {
+    const loadPromise = ensurePdfLoaded(false)
+    const cacheKey = `${pdfPath}|${hunk.hunkId}`
+    let match = pdfMatchCache.get(cacheKey)
+    if (!match) {
+      const snippets = buildHunkSearchSnippets(hunk)
+      if (snippets.length > 0) {
+        try {
+          const found = await orca.plugin.request('studio.pdfFindText', { pdfPath, snippets })
+          if (found.ok && found.page) {
+            match = { page: found.page, rects: found.rects || [] }
+            pdfMatchCache.set(cacheKey, match)
+            hunk.pdfPageHint = found.page
+          }
+        } catch {
+          // fall back to the page hint below
+        }
+      }
+    }
+    await loadPromise
+    if (match) {
+      pdfViewer?.scrollToAndHighlight(match.page, match.rects)
+    } else if (hunk.pdfPageHint && hunk.pdfPageHint >= 1) {
+      pdfViewer?.scrollToAndHighlight(hunk.pdfPageHint, [])
+    } else if (showMissingToast) {
+      showToast(`在 PDF 里没找到 ${hunk.hunkId} 的位置，这处改动可能在注释或宏定义里。`)
+    }
+  } finally {
+    pdfSyncing = false
+    dividerSyncBtnEl?.classList.remove('syncing')
+  }
+}
+
+/* ----------------------------------------------------------------- focus */
+
+/** Move the focus ring without rebuilding the stream (keeps text selection and caret). */
+function setFocusedHunk(
+  hunkId: string,
+  opts: { scroll?: boolean; sync?: 'auto' | 'force' | false } = {}
+): void {
+  if (!currentDoc) return
+  const hunk = currentDoc.hunks.find((h) => h.hunkId === hunkId)
+  if (!hunk) return
+  focusedHunkId = hunkId
+  document.querySelectorAll('.hunk-card.focused').forEach((el) => el.classList.remove('focused'))
+  const card = document.querySelector(`[data-hunk-card="${CSS.escape(hunkId)}"]`) as HTMLElement | null
+  card?.classList.add('focused')
+  if (opts.scroll && card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  if (opts.sync === 'force') {
+    void syncHunkToPdf(hunk, { forceReveal: true, forceJump: true, showMissingToast: true })
+  } else if (opts.sync === 'auto') {
+    void syncHunkToPdf(hunk)
+  }
+}
+
+function focusNextPending(afterHunkId: string): void {
+  if (!currentDoc) return
+  const vis = filterHunks(currentDoc)
+  const idx = vis.findIndex((h) => h.hunkId === afterHunkId)
+  const next =
+    vis.slice(idx + 1).find((h) => h.status === 'pending') ??
+    vis.slice(0, Math.max(0, idx)).find((h) => h.status === 'pending')
+  if (next) setFocusedHunk(next.hunkId, { scroll: true, sync: 'auto' })
+}
+
+/* ------------------------------------------------------------------ shell */
+
+function mountShell(root: HTMLElement): void {
+  if (shellMounted) return
+  shellMounted = true
+
+  root.innerHTML = `
+    <header id="topbar-host" class="topbar"></header>
+    <div id="compare-bar-host" class="compare-bar" hidden></div>
+    <div id="notes-drawer-host"></div>
+    <div id="workspace" class="workspace">
+      <button id="edge-restore-left" class="edge-restore-tab left hidden" data-action="restore-split" title="展开审阅栏（也可以向右拖）">
+        ${icon('chevronRight', 14)}<span class="tab-label">审阅</span>
+      </button>
+      <main id="review-pane" class="review-pane">
+        <div id="review-stream-host" class="review-stream"></div>
+        <div id="global-bar-host" class="global-bar-host" hidden></div>
+      </main>
+      <div id="split-resizer" class="split-resizer" title="拖动调整宽度，拖到边缘可收起一侧，双击恢复均分">
+        <button id="divider-sync-btn" class="divider-sync-btn" data-action="sync-to-pdf" aria-label="在 PDF 中定位当前改动" title="在 PDF 中定位当前改动（P）">
+          ${icon('arrowRight', 13)}
+        </button>
+      </div>
+      <aside id="pdf-pane" class="pdf-pane">
+        <div id="pdf-status-bar" class="pdf-status-bar" hidden></div>
+        <div id="pdf-scroll-host" class="pdf-scroll-container"></div>
+        <div id="pdf-floating-bar" class="pdf-floating-bar"></div>
+      </aside>
+      <button id="edge-restore-right" class="edge-restore-tab right hidden" data-action="restore-split" title="展开 PDF（也可以向左拖）">
+        ${icon('chevronLeft', 14)}<span class="tab-label">PDF</span>
+      </button>
+      <div id="snap-hint-pill" class="snap-hint-pill"></div>
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    </div>
+    <div id="comment-popover" class="popover cmt-popover" role="dialog" aria-label="批注" hidden></div>
+    <div id="mention-popover" class="popover mention-popover" role="listbox" aria-label="选择要联系的 Bot" hidden></div>
+    <div id="compare-popover" class="popover compare-popover" role="menu" aria-label="切换对比版本" hidden></div>
+    <div id="sync-modal-host" class="sync-modal-backdrop" hidden></div>
+    <div id="shortcuts-popover" class="popover" role="dialog" aria-label="快捷键" hidden>
+      <dl class="shortcut-list">
+        <dt><span class="kbd">J</span><span class="kbd">K</span></dt><dd>下一处 / 上一处</dd>
+        <dt><span class="kbd">A</span></dt><dd>采纳，并跳到下一处未处理</dd>
+        <dt><span class="kbd">R</span></dt><dd>撤回这处修改</dd>
+        <dt><span class="kbd">C</span></dt><dd>写修改意见</dd>
+        <dt><span class="kbd">E</span></dt><dd>直接编辑修订稿（左右对照）</dd>
+        <dt><span class="kbd">⌘</span><span class="kbd">↵</span></dt><dd>发送意见</dd>
+        <dt><span class="kbd">P</span></dt><dd>在 PDF 中定位</dd>
+        <dt><span class="kbd">Esc</span></dt><dd>收起输入框或弹层</dd>
+      </dl>
+    </div>
+  `
+
+  topbarHostEl = document.getElementById('topbar-host')
+  compareBarHostEl = document.getElementById('compare-bar-host')
+  notesDrawerHostEl = document.getElementById('notes-drawer-host')
+  workspaceEl = document.getElementById('workspace')
+  reviewPaneEl = document.getElementById('review-pane')
+  reviewStreamHostEl = document.getElementById('review-stream-host')
+  globalBarHostEl = document.getElementById('global-bar-host')
+  syncModalHostEl = document.getElementById('sync-modal-host')
+  comparePopoverEl = document.getElementById('compare-popover')
+  splitResizerEl = document.getElementById('split-resizer')
+  dividerSyncBtnEl = document.getElementById('divider-sync-btn') as HTMLButtonElement | null
+  pdfPaneEl = document.getElementById('pdf-pane')
+  pdfStatusBarEl = document.getElementById('pdf-status-bar')
+  pdfScrollHostEl = document.getElementById('pdf-scroll-host')
+  pdfFloatingBarEl = document.getElementById('pdf-floating-bar')
+  edgeRestoreLeftEl = document.getElementById('edge-restore-left') as HTMLButtonElement | null
+  edgeRestoreRightEl = document.getElementById('edge-restore-right') as HTMLButtonElement | null
+  snapHintPillEl = document.getElementById('snap-hint-pill')
+  toastEl = document.getElementById('toast')
+  shortcutsPopoverEl = document.getElementById('shortcuts-popover')
+  commentPopoverEl = document.getElementById('comment-popover')
+  mentionPopoverEl = document.getElementById('mention-popover')
+
+  mentionPopoverEl?.addEventListener('mousedown', (ev) => {
+    const target = ev.target as HTMLElement | null
+    const btn = target?.closest('[data-mention-bot]') as HTMLElement | null
+    if (!btn?.dataset.mentionBot) return
+    ev.preventDefault()
+    const bot = availableBots.find((b) => b.id === btn.dataset.mentionBot)
+    if (bot) applyMentionSelection(bot)
+  })
+  mentionPopoverEl?.addEventListener('mousemove', (ev) => {
+    const target = ev.target as HTMLElement | null
+    const btn = target?.closest('[data-mention-idx]') as HTMLElement | null
+    if (!btn || !mentionState) return
+    const idx = Number(btn.dataset.mentionIdx)
+    if (Number.isFinite(idx) && idx !== mentionState.activeIdx) {
+      mentionState.activeIdx = idx
+      mentionPopoverEl?.querySelectorAll('.mention-item').forEach((el, i) => {
+        el.classList.toggle('active', i === idx)
+        el.setAttribute('aria-selected', String(i === idx))
+      })
+    }
+  })
+  reviewPaneEl?.addEventListener('scroll', () => {
+    if (mentionState) closeMentionPopover()
+  })
+
+  if (pdfScrollHostEl) {
+    pdfViewer = new ContinuousPdfViewer(pdfScrollHostEl, {
+      onStateChange: (st) => {
+        pdfCurrentPage = st.currentPage
+        pdfPageCount = st.pageCount
+        pdfZoom = st.zoom
+        pdfLoading = st.loading
+        renderPdfFloatingBar()
+      }
+    })
+    pdfViewer.setWarmTint(pdfWarmTint)
+  }
+
+  setupResizer()
+  applyPaneLayout()
+  renderPdfFloatingBar()
+}
+
+function setPaneMode(mode: PaneMode): void {
+  paneMode = mode
+  applyPaneLayout()
+  renderTopbar()
+  if (mode !== 'review-only') {
+    pdfViewer?.handlePaneRevealed()
+    void ensurePdfLoaded(false)
+  }
+}
+
+function applyPaneLayout(): void {
+  if (!reviewPaneEl || !pdfPaneEl || !splitResizerEl) return
+  const showReview = paneMode !== 'pdf-only'
+  const showPdf = paneMode !== 'review-only'
+  reviewPaneEl.classList.toggle('hidden', !showReview)
+  reviewPaneEl.classList.toggle('full-width', paneMode === 'review-only')
+  reviewPaneEl.style.flex = paneMode === 'split' ? `0 0 ${splitPercent}%` : ''
+  pdfPaneEl.classList.toggle('hidden', !showPdf)
+  pdfPaneEl.classList.toggle('full-width', paneMode === 'pdf-only')
+  pdfPaneEl.style.flex = paneMode === 'split' ? '1 1 auto' : ''
+  splitResizerEl.classList.toggle('hidden', paneMode !== 'split')
+  edgeRestoreLeftEl?.classList.toggle('hidden', paneMode !== 'pdf-only')
+  edgeRestoreRightEl?.classList.toggle('hidden', paneMode !== 'review-only')
+}
+
+function setupResizer(): void {
+  if (!workspaceEl || !splitResizerEl) return
+  let dragging = false
+  let pendingSnap: 'hide-left' | 'hide-right' | null = null
+  let lastValidSplit = splitPercent
+
+  const showSnapHint = (text: string | null) => {
+    if (!snapHintPillEl) return
+    snapHintPillEl.textContent = text ?? ''
+    snapHintPillEl.classList.toggle('visible', Boolean(text))
+    splitResizerEl?.classList.toggle('snap-warning', Boolean(text))
+  }
+
+  const beginDrag = () => {
+    dragging = true
+    pendingSnap = null
+    lastValidSplit = splitPercent
+    splitResizerEl?.classList.add('dragging')
+    document.body.style.userSelect = 'none'
+    document.body.style.cursor = 'col-resize'
+  }
+
+  splitResizerEl.addEventListener('mousedown', (ev) => {
+    if ((ev.target as HTMLElement | null)?.closest('#divider-sync-btn')) return
+    ev.preventDefault()
+    beginDrag()
+  })
+
+  splitResizerEl.addEventListener('dblclick', (ev) => {
+    if ((ev.target as HTMLElement | null)?.closest('#divider-sync-btn')) return
+    splitPercent = 50
+    setPaneMode('split')
+  })
+
+  const startEdgePull = (side: 'left' | 'right', ev: MouseEvent) => {
+    const startX = ev.clientX
+    let moved = false
+    const onMove = (m: MouseEvent) => {
+      if (moved || Math.abs(m.clientX - startX) < 10) return
+      moved = true
+      splitPercent = side === 'left' ? 24 : 76
+      setPaneMode('split')
+      beginDrag()
+      lastValidSplit = 52
+    }
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
+  edgeRestoreLeftEl?.addEventListener('mousedown', (ev) => startEdgePull('left', ev))
+  edgeRestoreRightEl?.addEventListener('mousedown', (ev) => startEdgePull('right', ev))
+
+  window.addEventListener('mousemove', (ev) => {
+    if (!dragging || !workspaceEl || !reviewPaneEl) return
+    const rect = workspaceEl.getBoundingClientRect()
+    if (rect.width <= 0) return
+    const offsetX = ev.clientX - rect.left
+    const rawPct = (offsetX / rect.width) * 100
+    if (rawPct < 13 || offsetX < 105) {
+      pendingSnap = 'hide-left'
+      reviewPaneEl.style.flex = '0 0 12%'
+      showSnapHint('松开后收起审阅栏')
+    } else if (rawPct > 87 || rect.width - offsetX < 105) {
+      pendingSnap = 'hide-right'
+      reviewPaneEl.style.flex = '0 0 88%'
+      showSnapHint('松开后收起 PDF')
+    } else {
+      pendingSnap = null
+      showSnapHint(null)
+      splitPercent = Math.max(14, Math.min(86, Math.round(rawPct * 10) / 10))
+      lastValidSplit = splitPercent
+      reviewPaneEl.style.flex = `0 0 ${splitPercent}%`
+    }
+  })
+
+  window.addEventListener('mouseup', () => {
+    if (!dragging) return
+    dragging = false
+    document.body.style.userSelect = ''
+    document.body.style.cursor = ''
+    splitResizerEl?.classList.remove('dragging')
+    showSnapHint(null)
+    if (pendingSnap) {
+      splitPercent = Math.max(25, Math.min(75, lastValidSplit))
+      setPaneMode(pendingSnap === 'hide-left' ? 'pdf-only' : 'review-only')
+    } else {
+      pdfViewer?.handlePaneRevealed()
+    }
+    pendingSnap = null
+  })
+}
+
+function renderPdfFloatingBar(): void {
+  if (!pdfFloatingBarEl) return
+  const zoomPct = Math.round(pdfZoom * 100)
+  pdfFloatingBarEl.innerHTML = [
+    `<div class="seg text" role="group" aria-label="PDF 版本">`,
+    `<button class="seg-btn ${pdfKind === 'original' ? 'active' : ''}" data-pdf-kind="original" title="改动之前的原稿，标出协作者批注">原稿</button>`,
+    `<button class="seg-btn ${pdfKind === 'diff' ? 'active' : ''}" data-pdf-kind="diff" title="带修订标记的 PDF">Diff</button>`,
+    `<button class="seg-btn ${pdfKind === 'clean' ? 'active' : ''}" data-pdf-kind="clean" title="修改后的干净 PDF">修订</button>`,
+    `</div><span class="tool-sep"></span>`,
+    iconBtn('chevronUp', '上一页', 'data-action="pdf-prev"', { disabled: pdfCurrentPage <= 1 || pdfLoading }),
+    `<span class="pdf-page-num">${pdfPageCount > 0 ? `${pdfCurrentPage} / ${pdfPageCount}` : '–'}</span>`,
+    iconBtn('chevronDown', '下一页', 'data-action="pdf-next"', {
+      disabled: pdfCurrentPage >= pdfPageCount || pdfLoading
+    }),
+    `<span class="tool-sep"></span>`,
+    iconBtn('minus', '缩小', 'data-action="pdf-zoom-out"'),
+    `<button class="pdf-zoom-num" data-action="pdf-zoom-reset" title="恢复适应宽度">${zoomPct}%</button>`,
+    iconBtn('plus', '放大', 'data-action="pdf-zoom-in"'),
+    `<span class="tool-sep"></span>`,
+    iconBtn('link', pdfAutoFollow ? '跟随左侧：开' : '跟随左侧：关', 'data-action="pdf-toggle-follow"', {
+      pressed: pdfAutoFollow
+    }),
+    iconBtn('moon', pdfWarmTint ? '护眼纸色：开' : '护眼纸色：关', 'data-action="pdf-toggle-tint"', {
+      pressed: pdfWarmTint
+    }),
+    iconBtn('external', '用系统阅读器打开', 'data-action="pdf-open-ext"')
+  ].join('')
+}
+
+/* ---------------------------------------------------------------- render */
+
+function renderStateHtml(h: ReviewHunk): string {
+  const job = getLatestJobForHunk(h.hunkId)
+  const badges: string[] = []
+  if (h.reopenedAfterEdit) badges.push(`<span class="state warn"><span class="dot"></span>已更新·待复核</span>`)
+  if (h.sourceKind === 'untracked') badges.push(`<span class="tag-pill info">未跟踪新文件</span>`)
+  else if (h.isDeletedFile) badges.push(`<span class="tag-pill danger">已删除</span>`)
+  else if (h.sourceKind === 'free-edit') badges.push(`<span class="tag-pill neutral">自由修改</span>`)
+
+  if (job?.status === 'queued') badges.push(`<span class="state run"><span class="dot"></span>排队中</span>`)
+  else if (job?.status === 'running') badges.push(`<span class="state run"><span class="dot"></span>Bot 修改中</span>`)
+  else if (readyProposal(h)) badges.push(`<span class="state ok"><span class="dot"></span>新版本待确认</span>`)
+  else if (job?.status === 'failed') badges.push(`<span class="state danger"><span class="dot"></span>修改失败</span>`)
+  else if (h.status === 'accepted') badges.push(`<span class="state ok"><span class="dot"></span>已采纳</span>`)
+  else if (h.status === 'reverted') badges.push(`<span class="state danger"><span class="dot"></span>已撤回</span>`)
+  return badges.join('')
+}
+
+function renderRationaleHtml(h: ReviewHunk): string {
+  if (h.feedbackItems.length === 0) return ''
+  const primary = h.feedbackItems[0]
+  const decision = h.needsDecision && h.status === 'pending'
+  const headline = primary.needsDecision ? primary.decisionTag || primary.rationale : primary.rationale
+  const row = (k: string, v?: string) =>
+    v ? `<span class="feedback-k">${k}</span><span class="feedback-v">${renderNoteWithMath(v)}</span>` : ''
+  const blocks = h.feedbackItems
+    .map(
+      (f) =>
+        `<div class="feedback-block">` +
+        `<span class="feedback-k">来源</span><span class="feedback-v">${escapeHtml(f.id)}，${escapeHtml(f.author)}：${renderNoteWithMath(f.source)}</span>` +
+        row('修改说明', f.rationale) +
+        row('分歧点', f.decisionDetail) +
+        row('默认处理', f.defaultHandling) +
+        row('改判参考', f.overrideHint) +
+        row('请导师确认', f.verifyWithAdvisor) +
+        `</div>`
+    )
+    .join('')
+  return (
+    `<details class="rationale${decision ? ' decision' : ''}" data-rationale-hunk="${escapeHtml(h.hunkId)}"${openRationaleIds.has(h.hunkId) ? ' open' : ''}>` +
+    `<summary>${decision ? '<span class="rationale-flag">待拍板</span>' : ''}` +
+    `<span class="rationale-text">${renderNoteWithMath(headline)}</span>` +
+    `${h.feedbackItems.length > 1 ? `<span class="tab-count">${h.feedbackItems.length} 条</span>` : ''}` +
+    `${icon('chevronDown', 14, 'chev')}</summary>` +
+    `<div class="rationale-details">${blocks}</div></details>`
+  )
+}
+
+function renderDiffHtml(h: ReviewHunk): string {
+  const modeCls = typoMode === 'prose' ? 'prose-mode' : 'code-mode'
+  if (diffMode === 'split') {
+    const id = escapeHtml(h.hunkId)
+    const endLine = h.newStart + Math.max(1, h.newLines) - 1
+    const marks = commentsForHunk(h.hunkId)
+      .filter((c) => c.hunkOldStart !== undefined && c.hunkOldEnd !== undefined)
+      .map((c) => ({ id: c.id, start: c.hunkOldStart!, end: c.hunkOldEnd! }))
+    const editing = editingHunkIds.has(h.hunkId)
+    const saving = savingEditIds.has(h.hunkId)
+    const draft = inlineEditDrafts.get(h.hunkId) ?? h.newText
+    const rightAction = editing
+      ? `<span class="split-editing-badge">${saving ? '保存中…' : '编辑中'}</span>`
+      : `<button class="split-edit-btn" data-action="start-inline-edit" data-hunk="${id}" title="直接编辑这段修订稿（双击右侧或按 E）">${icon('pencil', 12)}<span>编辑</span></button>`
+    const rightBody = editing
+      ? `<div class="inline-edit-wrap">` +
+        `<textarea class="inline-edit-area" data-inline-edit="${id}" spellcheck="false" aria-label="直接编辑 ${id} 修订稿"${saving ? ' disabled' : ''}>${escapeHtml(draft)}</textarea>` +
+        `<div class="inline-edit-foot">` +
+        `<span class="inline-edit-hint">⌘S 保存 · Esc 取消</span>` +
+        `<div class="action-group">` +
+        `<button class="btn quiet" data-action="cancel-inline-edit" data-hunk="${id}"${saving ? ' disabled' : ''}>取消</button>` +
+        `<button class="btn primary" data-action="save-inline-edit" data-hunk="${id}"${saving ? ' disabled' : ''}>${saving ? `${icon('loader', 13, 'spin')}保存中` : `${icon('check', 13)}保存`}</button>` +
+        `</div></div></div>`
+      : `<div class="diff-text ${modeCls} split-col-editable" data-split-editable="${id}" title="双击直接编辑修订稿">${renderDiffSideHtml(h.wordDiff, 'new', typoMode)}</div>`
+    return (
+      `<div class="split-diff">` +
+      `<div class="split-col"><div class="split-col-head"><div class="split-col-label">原稿 L${h.oldStart}</div></div><div class="diff-text ${modeCls}">${renderDiffSideHtml(h.wordDiff, 'old', typoMode, { oldText: h.oldText, marks })}</div></div>` +
+      `<div class="split-col"><div class="split-col-head"><div class="split-col-label">修订 L${h.newStart}${endLine > h.newStart ? `–${endLine}` : ''}</div>${rightAction}</div>${rightBody}</div>` +
+      `</div>`
+    )
+  }
+  // Raw neighbouring source only helps when reading source; prose mode stays clean.
+  const showCtx = typoMode === 'code'
+  const before = showCtx && h.contextBefore.trim() ? `<div class="diff-context before">${escapeHtml(h.contextBefore.trim())}</div>` : ''
+  const after = showCtx && h.contextAfter.trim() ? `<div class="diff-context after">${escapeHtml(h.contextAfter.trim())}</div>` : ''
+  return (
+    `<div>${before}<div class="diff-text ${modeCls}">${renderDiffInlineHtml(h.wordDiff, {
+      hunkId: h.hunkId,
+      mode: typoMode,
+      allowFold: true,
+      expanded: expandedLongDiffIds.has(h.hunkId)
+    })}</div>${after}</div>`
+  )
+}
+
+function renderProposalHtml(h: ReviewHunk): string {
+  const proposal = readyProposal(h)
+  const job = getLatestJobForHunk(h.hunkId)
+  const id = escapeHtml(h.hunkId)
+  if (proposal) {
+    const modeCls = typoMode === 'prose' ? 'prose-mode' : 'code-mode'
+    const pDiff = proposal.structuralMode ? [] : computeWordDiff(h.newText, proposal.proposedText)
+    const primaryBtn = proposal.structuralMode
+      ? `<button class="btn primary" data-action="refresh">${icon('refresh', 14)}重新读取改动</button>`
+      : `<button class="btn primary" data-action="apply-one" data-hunk="${id}"${isApplying ? ' disabled' : ''}>${icon('fileCheck', 14)}写入 .tex</button>`
+    return (
+      `<section class="proposal">` +
+      `<div class="proposal-head"><div class="proposal-title"><strong>新版本</strong><span class="proposal-quote">回应：${escapeHtml(proposal.comment)}</span></div>` +
+      `<div class="action-group">${primaryBtn}<button class="btn quiet" data-action="discard-proposal" data-hunk="${id}" data-job="${escapeHtml(proposal.jobId)}">丢弃</button></div></div>` +
+      (proposal.rationale ? `<div class="proposal-note">${renderNoteWithMath(proposal.rationale)}</div>` : '') +
+      (proposal.warnings.length > 0
+        ? `<div class="proposal-warn">注意：${escapeHtml(proposal.warnings.join('；'))}</div>`
+        : '') +
+      (!proposal.structuralMode
+        ? `<div class="diff-text ${modeCls}">${renderDiffInlineHtml(pDiff, {
+            hunkId: `${h.hunkId}_prop`,
+            mode: typoMode,
+            allowFold: false,
+            expanded: true
+          })}</div>`
+        : '') +
+      `</section>`
+    )
+  }
+  if (job?.status === 'failed' && job.error) {
+    return `<div class="job-error">Bot 没有完成这次修改：${escapeHtml(job.error)}。可以调整意见后重新发送。</div>`
+  }
+  return ''
+}
+
+function renderComposerHtml(h: ReviewHunk): string {
+  if (!openComposerIds.has(h.hunkId)) return ''
+  const id = escapeHtml(h.hunkId)
+  const runner = composerRunner.get(h.hunkId) ?? ''
+  const optsOpen = composerOptsOpen.has(h.hunkId)
+  const chipsHtml = renderMentionChipsHtml(h.draftComment)
+  const opt = (v: string, label: string) =>
+    `<option value="${v}"${runner === v ? ' selected' : ''}>${label}</option>`
+  return (
+    `<div class="composer">` +
+    `<textarea data-comment-input="${id}" aria-label="${id} 的修改意见" placeholder="想怎么改？输入 @ 可指定其他 Bot 协作确认，按 ⌘↵ 发送。">${escapeHtml(h.draftComment)}</textarea>` +
+    `<div class="composer-mentions" data-mention-chips="${id}"${chipsHtml ? '' : ' hidden'}>${chipsHtml}</div>` +
+    `<div class="composer-foot">` +
+    `<div class="action-group">` +
+    iconBtn('atSign', '@ 其他 Bot 协作确认（输入 @ 也可唤起）', `data-action="insert-mention" data-hunk="${id}"`) +
+    iconBtn('sliders', optsOpen ? '收起发送选项' : '发送选项', `data-action="toggle-composer-opts" data-hunk="${id}"`, { pressed: optsOpen }) +
+    `<div class="composer-opts"${optsOpen ? '' : ' hidden'}>` +
+    `<select data-runner="${id}" aria-label="由谁修改">${opt('', '默认 Bot')}${opt('orca-bot', 'Orca Bot')}${opt('claude', 'Claude Code')}${opt('codex', 'Codex')}</select>` +
+    `<label><input type="checkbox" data-structural="${id}"${composerStructural.has(h.hunkId) ? ' checked' : ''} />跨段落大改，直接改工作树</label>` +
+    `</div></div>` +
+    `<div class="action-group"><button class="btn quiet" data-action="close-composer" data-hunk="${id}">取消</button>` +
+    `<button class="btn primary" data-action="dispatch-refine" data-hunk="${id}">${icon('send', 13)}发送</button></div>` +
+    `</div></div>`
+  )
+}
+
+function renderCommentPill(h: ReviewHunk): string {
+  const list = commentsForHunk(h.hunkId)
+  if (list.length === 0) return ''
+  const hint = diffMode === 'split' ? '查看批注' : '查看批注（切到左右对照可在原文上看到标记）'
+  return `<button class="cmt-pill" data-action="hunk-comments" data-hunk="${escapeHtml(h.hunkId)}" title="${hint}" aria-label="${list.length} 条批注">${icon('message', 12)}${list.length}</button>`
+}
+
+function formatCommentTime(ts: number): string {
+  if (!ts) return ''
+  return new Date(ts).toLocaleString('zh-CN', {
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  })
+}
+
+function renderCommentItemHtml(c: ReviewComment, opts: { inHunkId?: string | null }): string {
+  const [first, ...replies] = c.messages
+  const anchor = c.text.replace(/\s+/g, ' ').trim()
+  const anchorShort = anchor.length > 90 ? `${anchor.slice(0, 90)}…` : anchor
+  const gotoHunk =
+    c.hunkId && c.hunkId !== opts.inHunkId
+      ? `<button class="btn quiet" data-action="comment-goto-hunk" data-hunk="${escapeHtml(c.hunkId)}">${icon('arrowRight', 13)}${escapeHtml(c.hunkId)}</button>`
+      : ''
+  return (
+    `<article class="cmt-item">` +
+    `<div class="cmt-meta"><strong>${escapeHtml(first.author)}</strong><time>${formatCommentTime(first.timestamp)}</time></div>` +
+    `<p class="cmt-body">${escapeHtml(first.content)}</p>` +
+    replies
+      .map(
+        (r) =>
+          `<div class="cmt-reply"><span class="cmt-reply-author">${escapeHtml(r.author)}</span>${escapeHtml(r.content)}</div>`
+      )
+      .join('') +
+    `<div class="cmt-anchor" title="${escapeHtml(anchor)}"><span class="cmt-line">L${c.lineStart}</span><code>${escapeHtml(anchorShort)}</code></div>` +
+    `<div class="cmt-actions">${gotoHunk}<button class="btn quiet" data-action="comment-show-pdf" data-cmt-id="${escapeHtml(c.id)}">${icon('locate', 13)}在原稿 PDF 中看</button></div>` +
+    `</article>`
+  )
+}
+
+function hideCommentPopover(): void {
+  if (commentPopoverEl) commentPopoverEl.hidden = true
+}
+
+function showCommentPopover(ids: string[], anchorEl: HTMLElement): void {
+  if (!commentPopoverEl) return
+  const list = ids.map((id) => comments.find((c) => c.id === id)).filter((c): c is ReviewComment => Boolean(c))
+  if (list.length === 0) return
+  const card = anchorEl.closest('[data-hunk-card]') as HTMLElement | null
+  commentPopoverEl.innerHTML =
+    `<div class="cmt-pop-head"><span>${list.length > 1 ? `${list.length} 条批注` : '批注'}</span>${iconBtn('x', '关闭', 'data-action="close-comment-popover"')}</div>` +
+    `<div class="cmt-pop-list">${list.map((c) => renderCommentItemHtml(c, { inHunkId: card?.dataset.hunkCard ?? null })).join('')}</div>`
+  commentPopoverEl.hidden = false
+  const r = anchorEl.getBoundingClientRect()
+  const pw = Math.min(380, window.innerWidth - 16)
+  commentPopoverEl.style.width = `${pw}px`
+  const left = Math.max(8, Math.min(window.innerWidth - pw - 8, r.left))
+  commentPopoverEl.style.left = `${left}px`
+  commentPopoverEl.style.right = 'auto'
+  const h = commentPopoverEl.offsetHeight
+  const below = r.bottom + 8
+  commentPopoverEl.style.top = `${below + h > window.innerHeight - 8 ? Math.max(8, r.top - h - 8) : below}px`
+}
+
+function isHunkCollapsed(h: ReviewHunk): boolean {
+  return (
+    h.status === 'accepted' &&
+    !expandedAcceptedIds.has(h.hunkId) &&
+    !readyProposal(h) &&
+    !isRunning(h) &&
+    !editingHunkIds.has(h.hunkId) &&
+    !openComposerIds.has(h.hunkId)
+  )
+}
+
+function renderCardHtml(h: ReviewHunk, multiFile: boolean): string {
+  const job = getLatestJobForHunk(h.hunkId)
+  const running = isRunning(h)
+  const proposal = readyProposal(h)
+  const isCollapsed = isHunkCollapsed(h)
+  const id = escapeHtml(h.hunkId)
+  const classes = [
+    'hunk-card',
+    focusedHunkId === h.hunkId ? 'focused' : '',
+    h.status === 'accepted' ? 'accepted' : '',
+    h.status === 'reverted' ? 'reverted' : '',
+    isCollapsed ? 'collapsed' : ''
+  ]
+    .filter(Boolean)
+    .join(' ')
+
+  const fileName = h.file.split('/').pop() || h.file
+  const endLine = h.newStart + Math.max(1, h.newLines) - 1
+  const lineRange = `L${h.newStart}${endLine > h.newStart ? `–${endLine}` : ''}`
+  const refs = h.feedbackItems.map((f) => escapeHtml(f.id)).join(' ')
+
+  const ro = Boolean(currentDoc?.isReadOnly)
+  const acceptBtn =
+    h.status === 'accepted'
+      ? `<button class="btn is-on" data-action="set-status" data-hunk="${id}" data-status="pending" title="取消采纳"${ro ? ' disabled' : ''}>${icon('check', 14)}已采纳</button>`
+      : `<button class="btn" data-action="set-status" data-hunk="${id}" data-status="accepted"${ro ? ' disabled' : ''}>${icon('check', 14)}采纳<span class="kbd">A</span></button>`
+  const revertBtn =
+    h.status === 'reverted'
+      ? `<button class="btn is-off-danger" data-action="set-status" data-hunk="${id}" data-status="pending" title="恢复修改"${ro ? ' disabled' : ''}>${icon('undo', 14)}已撤回</button>`
+      : `<button class="btn quiet" data-action="set-status" data-hunk="${id}" data-status="reverted"${ro ? ' disabled' : ''}>${icon('undo', 14)}撤回<span class="kbd">R</span></button>`
+  const commentBtn = `<button class="btn quiet" data-action="toggle-composer" data-hunk="${id}" aria-expanded="${openComposerIds.has(h.hunkId)}"${ro ? ' disabled' : ''}>${icon('message', 14)}提意见<span class="kbd">C</span></button>`
+
+  const selectedHunk = selectedHunkIds.has(h.hunkId)
+  return (
+    `<article class="${classes}${selectedHunk ? ' batch-selected' : ''}" data-hunk-card="${id}">` +
+    `<div class="hunk-header" data-action="focus-hunk" data-hunk="${id}">` +
+    `<div class="hunk-meta">` +
+    (!ro
+      ? `<label class="batch-check" title="勾选以打包派发给 Bot"><input type="checkbox" data-select-hunk="${id}"${selectedHunk ? ' checked' : ''} /></label>`
+      : '') +
+    `<span class="hunk-id">${id}</span>` +
+    (refs ? `<span class="hunk-refs">${refs}</span>` : '') +
+    `<span class="hunk-lines" title="${escapeHtml(h.file)}">${multiFile ? `${escapeHtml(fileName)} ` : ''}${lineRange}</span>` +
+    renderStateHtml(h) +
+    renderCommentPill(h) +
+    `</div><div class="hunk-tools">` +
+    iconBtn('locate', '在 PDF 中定位（P）', `data-action="jump-pdf-hunk" data-hunk="${id}"`) +
+    iconBtn('code', '打开源码', `data-action="open-tex" data-file="${escapeHtml(h.file)}"`) +
+    (h.status === 'accepted' && !proposal && !running
+      ? iconBtn(isCollapsed ? 'chevronDown' : 'chevronUp', isCollapsed ? '展开' : '收起', `data-action="toggle-collapse" data-hunk="${id}"`)
+      : '') +
+    `</div></div>` +
+    `<div class="hunk-body">` +
+    renderRationaleHtml(h) +
+    renderDiffHtml(h) +
+    renderProposalHtml(h) +
+    `<div class="hunk-actions"><div class="action-group">${acceptBtn}${revertBtn}${commentBtn}</div>` +
+    (running && job ? `<button class="btn quiet" data-action="cancel-job" data-job="${escapeHtml(job.jobId)}">停止 Bot</button>` : '') +
+    `</div>` +
+    renderComposerHtml(h) +
+    `</div></article>`
+  )
+}
+
+function renderGlobalBar(): void {
+  if (!globalBarHostEl) return
+  if (!currentDoc || !currentDoc.worktreePath || currentDoc.isReadOnly) {
+    globalBarHostEl.hidden = true
+    globalBarHostEl.innerHTML = ''
+    return
+  }
+  const doc = currentDoc
+  const snaps = doc.recentSnapshots ?? []
+  const activeGlobalJobs = jobs.filter(
+    (j) => j.worktreePath === doc.worktreePath && j.kind && j.kind !== 'hunk' && (j.status === 'running' || j.status === 'queued')
+  )
+  const selCount = selectedHunkIds.size + selectedImageIds.size
+  const selChips =
+    selCount > 0
+      ? `<div class="global-sel-bar">` +
+        `<span class="global-sel-label">已勾选打包（${selCount}）：</span>` +
+        [...selectedHunkIds].map((id) => `<span class="tag-pill info">${escapeHtml(id)}</span>`).join('') +
+        [...selectedImageIds].map((id) => `<span class="tag-pill info">${escapeHtml(id)}</span>`).join('') +
+        `<button class="btn quiet sm" data-action="clear-batch-sel">清空选择</button>` +
+        `</div>`
+      : ''
+
+  const runningBanner =
+    activeGlobalJobs.length > 0
+      ? `<div class="global-running-bar">` +
+        `<span>${icon('loader', 13, 'spin')}Bot 正在工作树（${escapeHtml(doc.branch)}）执行：${escapeHtml(activeGlobalJobs[0].comment.slice(0, 60))}</span>` +
+        `<button class="btn quiet sm" data-action="cancel-job" data-job="${escapeHtml(activeGlobalJobs[0].jobId)}">停止</button>` +
+        `</div>`
+      : ''
+
+  const snapDrawer =
+    showSnapshotsDrawer && snaps.length > 0
+      ? `<div class="snapshot-drawer">` +
+        `<div class="snapshot-drawer-head"><span>派发前安全快照（隐藏 Git 快照 · 不污染分支提交历史）</span>${iconBtn('x', '收起', 'data-action="toggle-snapshots"')}</div>` +
+        `<ul class="snapshot-list">` +
+        snaps
+          .slice(0, 8)
+          .map(
+            (s) =>
+              `<li>` +
+              `<div class="snap-info"><strong>${escapeHtml(s.label)}</strong>` +
+              `<span class="snap-meta">${formatCommentTime(s.createdAt)}${s.deltaSummary ? ` · ${escapeHtml(s.deltaSummary)}` : ''}${s.restoredAt ? ' · 已回退过' : ''}</span></div>` +
+              `<button class="btn quiet sm" data-action="restore-snapshot" data-snap="${escapeHtml(s.snapshotId)}"${isRestoringSnapshot ? ' disabled' : ''}>${icon('history', 12)}一键回退</button>` +
+              `</li>`
+          )
+          .join('') +
+        `</ul></div>`
+      : ''
+
+  const mentionChips = renderMentionChipsHtml(globalInstructionDraft)
+
+  globalBarHostEl.hidden = false
+  globalBarHostEl.innerHTML =
+    snapDrawer +
+    runningBanner +
+    selChips +
+    `<div class="global-input-row">` +
+    `<span class="global-bind-badge" title="所有指令强绑定到：${escapeHtml(doc.worktreePath)}">${icon('sparkles', 13)}${escapeHtml(doc.branch)}</span>` +
+    `<textarea class="global-textarea" data-global-input rows="1" placeholder="${
+      selCount > 0
+        ? `给已勾选的 ${selCount} 处下达统一修改指令（支持 @协作 Bot，⌘↵ 发送，派发前自动存快照）…`
+        : '向 Bot 发全局/未改动段落指令（强绑定当前分支，支持 @协作 Bot，⌘↵ 发送，自动存快照）…'
+    }">${escapeHtml(globalInstructionDraft)}</textarea>` +
+    (snaps.length > 0
+      ? `<button class="btn quiet sm" data-action="toggle-snapshots" title="查看并一键回退派发前安全快照">${icon('history', 13)}快照 ${snaps.length}</button>`
+      : '') +
+    `<button class="btn primary sm" data-action="dispatch-global"${isDispatchingGlobal ? ' disabled' : ''}>` +
+    `${isDispatchingGlobal ? `${icon('loader', 12, 'spin')}派发中` : `${icon('send', 12)}${selCount > 0 ? `打包派发 (${selCount})` : '发送指令'}`}</button>` +
+    `</div>` +
+    (mentionChips ? `<div class="composer-mentions global-mentions">${mentionChips}</div>` : '')
+}
+
+function closeCompareMenu(): void {
+  openCompareMenu = null
+  if (comparePopoverEl) comparePopoverEl.hidden = true
+  renderCompareBar()
+}
+
+function positionComparePopover(anchorEl: HTMLElement): void {
+  if (!comparePopoverEl) return
+  const r = anchorEl.getBoundingClientRect()
+  const w = Math.min(340, window.innerWidth - 20)
+  comparePopoverEl.style.width = `${w}px`
+  const left = Math.max(10, Math.min(window.innerWidth - w - 10, r.left))
+  comparePopoverEl.style.left = `${left}px`
+  comparePopoverEl.style.top = `${r.bottom + 6}px`
+}
+
+function openCompareDropdown(kind: 'base' | 'target', anchorEl: HTMLElement): void {
+  if (!currentDoc || isSwitchingBranch) return
+  if (openCompareMenu === kind) {
+    closeCompareMenu()
+    return
+  }
+  openCompareMenu = kind
+  customBaseInputDraft = currentDoc.customBaseRef || ''
+  renderCompareBar()
+  renderComparePopover(anchorEl)
+}
+
+function renderComparePopover(anchorEl?: HTMLElement): void {
+  if (!comparePopoverEl || !currentDoc || !openCompareMenu) {
+    if (comparePopoverEl) comparePopoverEl.hidden = true
+    return
+  }
+  const doc = currentDoc
+  const defBr = doc.defaultBranch || 'main'
+  const baseMode = doc.baseMode || 'merge-base'
+  const branches = doc.availableBranches ?? []
+
+  if (openCompareMenu === 'base') {
+    const defBranchInfo = branches.find((b) => b.name === defBr)
+    const mbHasNewMain = Boolean(doc.baseLabel && doc.baseLabel.includes('有新提交'))
+    const item = (opts: {
+      mode: string
+      customRef?: string
+      title: string
+      desc: string
+      meta?: string
+      badge?: string
+      active: boolean
+    }) =>
+      `<button type="button" class="compare-menu-item${opts.active ? ' active' : ''}" role="menuitemradio" aria-checked="${opts.active}" ` +
+      `data-action="pick-base" data-base-mode="${escapeHtml(opts.mode)}"${opts.customRef ? ` data-custom-ref="${escapeHtml(opts.customRef)}"` : ''}>` +
+      `<span class="cm-check">${opts.active ? icon('check', 13) : ''}</span>` +
+      `<div class="cm-body">` +
+      `<div class="cm-top"><span class="cm-title">${escapeHtml(opts.title)}</span>` +
+      (opts.badge ? `<span class="cm-pill warn">${escapeHtml(opts.badge)}</span>` : '') +
+      (opts.meta ? `<span class="cm-sha">${escapeHtml(opts.meta)}</span>` : '') +
+      `</div><div class="cm-desc">${escapeHtml(opts.desc)}</div></div></button>`
+
+    const otherBranches = branches.filter((b) => b.name !== defBr && b.name !== doc.branch)
+    comparePopoverEl.innerHTML =
+      `<div class="cm-head">对比基线（左端原稿）</div>` +
+      `<div class="cm-list">` +
+      item({
+        mode: 'merge-base',
+        title: `分叉点 (${defBr})`,
+        desc: `从 ${defBr} 切出本分支时的原稿状态（推荐，不受 ${defBr} 后续提交干扰）`,
+        meta: baseMode === 'merge-base' ? doc.baseCommit.slice(0, 7) : undefined,
+        badge: mbHasNewMain ? `${defBr} 有新提交` : undefined,
+        active: baseMode === 'merge-base'
+      }) +
+      item({
+        mode: 'default-branch',
+        title: `最新 ${defBr}`,
+        desc: `严格对照 ${defBr} 分支最新提交（含最近拉取的线上改动）`,
+        meta: defBranchInfo?.headCommit,
+        active: baseMode === 'default-branch'
+      }) +
+      (doc.changelogPath
+        ? item({
+            mode: 'changelog',
+            title: '台账 Base Commit',
+            desc: '以当前轮次 changelog.md 记录的基线提交为准',
+            active: baseMode === 'changelog'
+          })
+        : '') +
+      (otherBranches.length > 0
+        ? `<div class="cm-sep">对比其他本地分支</div>` +
+          otherBranches
+            .map((b) =>
+              item({
+                mode: 'custom',
+                customRef: b.name,
+                title: b.name,
+                desc: b.worktreePath ? '独立 Worktree 分支' : '本地分支',
+                meta: b.headCommit,
+                active: baseMode === 'custom' && doc.customBaseRef === b.name
+              })
+            )
+            .join('')
+        : '') +
+      `</div>` +
+      `<div class="cm-custom-row">` +
+      `<input type="text" class="cm-custom-input" data-custom-base-input value="${escapeHtml(customBaseInputDraft)}" placeholder="或输入任意 Commit SHA / Tag…" />` +
+      `<button type="button" class="btn quiet sm" data-action="apply-custom-base">应用</button>` +
+      `</div>`
+  } else {
+    const list =
+      branches.length > 0
+        ? branches
+        : [
+            {
+              name: doc.branch,
+              ref: doc.branch,
+              isDefault: doc.branch === defBr,
+              isCurrent: true,
+              headCommit: doc.headCommit,
+              worktreePath: doc.isReadOnly ? null : doc.worktreePath,
+              workspaceId: null,
+              isMainWorktree: false,
+              isDirty: false
+            }
+          ]
+    comparePopoverEl.innerHTML =
+      `<div class="cm-head">切换目标版本（右端工作树 / 分支）</div>` +
+      `<div class="cm-list">` +
+      list
+        .map((b) => {
+          const active = b.name === doc.branch
+          const pills: string[] = []
+          if (b.isMainWorktree) pills.push(`<span class="cm-pill neutral">主仓</span>`)
+          else if (b.worktreePath) pills.push(`<span class="cm-pill ok">Worktree</span>`)
+          else pills.push(`<span class="cm-pill warn">只读</span>`)
+          if (b.isDirty) pills.push(`<span class="cm-pill warn">未提交 ${b.dirtyCount ?? 1}</span>`)
+          const subParts: string[] = []
+          if (b.worktreePath) subParts.push('可编辑、编译与派发 Bot')
+          else subParts.push('普通分支只读对比，切入后可一键建 Worktree')
+          if (b.aheadCount) subParts.push(`领先 ${defBr} ${b.aheadCount} 次提交`)
+          return (
+            `<button type="button" class="compare-menu-item${active ? ' active' : ''}" role="menuitemradio" aria-checked="${active}" ` +
+            `data-action="pick-target" data-branch="${escapeHtml(b.name)}">` +
+            `<span class="cm-check">${active ? icon('check', 13) : ''}</span>` +
+            `<div class="cm-body">` +
+            `<div class="cm-top"><span class="cm-title mono">${escapeHtml(b.name)}</span>` +
+            pills.join('') +
+            (b.headCommit ? `<span class="cm-sha">${escapeHtml(b.headCommit)}</span>` : '') +
+            `</div><div class="cm-desc">${escapeHtml(subParts.join(' · '))}</div></div></button>`
+          )
+        })
+        .join('') +
+      `</div>`
+  }
+
+  comparePopoverEl.hidden = false
+  if (anchorEl) positionComparePopover(anchorEl)
+}
+
+async function switchBaseComparison(
+  nextBaseMode: 'merge-base' | 'default-branch' | 'changelog' | 'custom',
+  customBaseRef?: string
+): Promise<void> {
+  if (!currentDoc || isSwitchingBranch) return
+  closeCompareMenu()
+  isSwitchingBranch = true
+  renderCompareBar()
+  try {
+    const res = await orca.plugin.request('studio.switchComparison', {
+      worktreePath: currentDoc.worktreePath,
+      targetBranch: currentDoc.branch,
+      targetWorktreePath: currentDoc.isReadOnly ? null : currentDoc.worktreePath,
+      baseMode: nextBaseMode,
+      customBaseRef
+    })
+    if (!res.ok || !res.document) {
+      showToast(`切换基线失败：${res.error || '无效的 Commit 或分支'}`, 'error')
+      return
+    }
+    applyCommentDrafts(res.document)
+    currentDoc = res.document
+    imageAssetsCache.clear()
+    pdfMatchCache.clear()
+    focusedHunkId = currentDoc.hunks[0]?.hunkId ?? null
+    render()
+    void loadComments()
+    if (paneMode !== 'review-only' && !getActivePdfPath()) {
+      void pdfViewer?.showMessage('已切换基线，如需查看 PDF 请点顶栏「编译 PDF」。')
+    }
+    showToast(`已切换对比基线：${currentDoc.baseLabel || currentDoc.baseCommit.slice(0, 7)}`)
+  } finally {
+    isSwitchingBranch = false
+    renderCompareBar()
+  }
+}
+
+async function switchTargetBranch(nextBranch: string): Promise<void> {
+  if (!currentDoc || isSwitchingBranch) return
+  closeCompareMenu()
+  if (nextBranch === currentDoc.branch) return
+  const branchInfo = (currentDoc.availableBranches ?? []).find((b) => b.name === nextBranch)
+  isSwitchingBranch = true
+  renderCompareBar()
+  try {
+    const res = await orca.plugin.request('studio.switchComparison', {
+      worktreePath: currentDoc.repoRoot || currentDoc.worktreePath,
+      targetBranch: nextBranch,
+      targetWorktreePath: branchInfo?.worktreePath ?? null,
+      baseMode: currentDoc.baseMode || 'merge-base',
+      customBaseRef: currentDoc.customBaseRef
+    })
+    if (!res.ok || !res.document) {
+      showToast(`切换分支失败：${res.error || '未知错误'}`, 'error')
+      return
+    }
+    const prevBranch = currentDoc?.branch
+    applyCommentDrafts(res.document)
+    currentDoc = res.document
+    editingHunkIds.clear()
+    inlineEditDrafts.clear()
+    openComposerIds.clear()
+    selectedHunkIds.clear()
+    selectedImageIds.clear()
+    imageAssetsCache.clear()
+    pdfMatchCache.clear()
+    focusedHunkId =
+      (currentDoc.hunks.find((h) => h.status === 'pending') ?? currentDoc.hunks[0])?.hunkId ?? null
+    syncWorktreeWatcher(currentDoc.worktreePath, Boolean(currentDoc.isReadOnly))
+    render()
+    void loadComments()
+    void orca.plugin
+      .request('studio.getJobs', { worktreePath: currentDoc.worktreePath })
+      .then((jr) => {
+        applyIncomingJobs(jr.jobs)
+        render()
+      })
+      .catch(() => {})
+    if (paneMode !== 'review-only' && prevBranch !== currentDoc.branch) {
+      if (getActivePdfPath()) {
+        void ensurePdfLoaded(true)
+      } else {
+        void pdfViewer?.showMessage(`分支 ${currentDoc.branch} 尚未编译 PDF，请点顶栏「编译 PDF」。`)
+      }
+    }
+    const imgCount = currentDoc.imageChanges?.length ?? 0
+    showToast(
+      `已切换到 ${currentDoc.branch}${currentDoc.isReadOnly ? '（只读对比）' : ''}，共 ${currentDoc.hunks.length} 处文字改动` +
+        (imgCount > 0 ? `、${imgCount} 张图片变化` : '')
+    )
+  } finally {
+    isSwitchingBranch = false
+    renderCompareBar()
+  }
+}
+
+function renderCompareBar(): void {
+  if (!compareBarHostEl) return
+  if (!currentDoc || !currentDoc.worktreePath) {
+    compareBarHostEl.hidden = true
+    compareBarHostEl.innerHTML = ''
+    return
+  }
+  const doc = currentDoc
+  const defBr = doc.defaultBranch || 'main'
+  const baseMode = doc.baseMode || 'merge-base'
+  const branches = doc.availableBranches ?? []
+  const curBranchInfo = branches.find((b) => b.name === doc.branch)
+
+  const baseShortLabel =
+    baseMode === 'default-branch'
+      ? `最新 ${defBr}`
+      : baseMode === 'changelog'
+        ? '台账基线'
+        : baseMode === 'custom' && doc.customBaseRef
+          ? doc.customBaseRef.slice(0, 14)
+          : `分叉点 (${defBr})`
+
+  const targetRoleTag = doc.isReadOnly
+    ? `<span class="picker-tag warn">只读</span>`
+    : curBranchInfo?.isMainWorktree
+      ? `<span class="picker-tag neutral">主仓</span>`
+      : `<span class="picker-tag ok">WT</span>`
+
+  const isDefaultBranch = doc.branch === defBr
+  const closeoutTools = doc.isReadOnly
+    ? `<span class="ro-pill">${icon('alert', 12)}只读对比</span>` +
+      `<button class="btn primary sm" data-action="create-worktree"${isCreatingWorktree ? ' disabled' : ''}>` +
+      `${isCreatingWorktree ? `${icon('loader', 12, 'spin')}创建中` : `${icon('branch', 12)}创建 Worktree 以编辑`}</button>`
+    : `<span class="live-dot" title="已开启工作树静默监听：主聊天或外部修改会自动同步">${icon('refresh', 11)}实时同步</span>` +
+      `<span class="tool-sep"></span>` +
+      `<button class="btn quiet sm" data-action="git-commit-wt"${isGitClosing ? ' disabled' : ''} title="在当前工作树做一次本地整理提交">${icon('gitCommit', 12)}提交</button>` +
+      (!isDefaultBranch
+        ? `<button class="btn quiet sm" data-action="git-merge-main"${isGitClosing ? ' disabled' : ''} title="将当前分支合并到本地 ${escapeHtml(defBr)}（带冲突保护）">${icon('gitMerge', 12)}合入 ${escapeHtml(defBr)}</button>`
+        : '') +
+      `<button class="btn sm sync-trigger" data-action="open-sync-modal" title="推送前强制只读拉取防覆盖，确认后增量同步到 Overleaf / 科技云 / 中科大 LaTeX">${icon('cloudUpload', 12)}同步线上</button>`
+
+  compareBarHostEl.hidden = false
+  compareBarHostEl.innerHTML =
+    `<div class="compare-group">` +
+    `<div class="compare-rail">` +
+    `<button type="button" class="compare-picker-btn${openCompareMenu === 'base' ? ' open' : ''}" data-action="open-base-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'base'}"${isSwitchingBranch ? ' disabled' : ''} title="点击切换对比基线（原稿版本）">` +
+    `<span class="picker-k">原稿</span>` +
+    `<span class="picker-v">${escapeHtml(baseShortLabel)}</span>` +
+    `<span class="picker-sha">${escapeHtml(doc.baseCommit.slice(0, 7))}</span>` +
+    `${icon('chevronDown', 12, 'picker-chev')}` +
+    `</button>` +
+    `<span class="compare-arrow">${icon('arrowRight', 13)}</span>` +
+    `<button type="button" class="compare-picker-btn${openCompareMenu === 'target' ? ' open' : ''}" data-action="open-target-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'target'}"${isSwitchingBranch ? ' disabled' : ''} title="点击切换本论文的其他分支或 Worktree">` +
+    `${icon('branch', 12, 'picker-ico')}` +
+    `<span class="picker-v mono">${escapeHtml(doc.branch)}</span>` +
+    targetRoleTag +
+    `<span class="picker-sha">${escapeHtml(doc.headCommit || 'WT')}</span>` +
+    `${icon('chevronDown', 12, 'picker-chev')}` +
+    `</button>` +
+    `</div>` +
+    `</div>` +
+    `<div class="compare-right">${closeoutTools}</div>`
+}
+
+function hydratePlatformDraft(platformId: string): void {
+  syncActivePlatformId = platformId
+  const p = syncPlatforms.find((x) => x.id === platformId) ?? syncPlatforms[0]
+  if (!p) return
+  syncActivePlatformId = p.id
+  syncCookieModeDraft = p.cookieMode
+  syncCookieFileDraft = p.cookieFilePath ?? ''
+  syncInlineCookieDraft = ''
+}
+
+async function openSyncModal(): Promise<void> {
+  if (!currentDoc) return
+  showSyncModal = true
+  syncPreflight = null
+  syncSelectedFiles.clear()
+  renderSyncModal()
+  try {
+    const res = await orca.plugin.request('studio.getSyncConfig', { worktreePath: currentDoc.worktreePath })
+    if (res.ok) {
+      syncPlatforms = res.platforms
+      syncBinding = res.binding
+      syncProjectUrlDraft = res.binding?.projectUrl ?? ''
+      showSyncSettingsSection = !res.binding || !res.binding.cookieConfigured
+      const matched = res.binding
+        ? syncPlatforms.find((p) => p.baseUrl.toLowerCase() === res.binding!.baseUrl.toLowerCase())
+        : null
+      hydratePlatformDraft(matched?.id ?? syncPlatforms[0]?.id ?? 'cstcloud')
+    }
+  } catch (err) {
+    showToast(`读取同步配置失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+  }
+  renderSyncModal()
+}
+
+function renderSyncModal(): void {
+  if (!syncModalHostEl) return
+  if (!showSyncModal || !currentDoc) {
+    syncModalHostEl.hidden = true
+    syncModalHostEl.innerHTML = ''
+    return
+  }
+  const doc = currentDoc
+  const curPlat = syncPlatforms.find((p) => p.id === syncActivePlatformId) ?? syncPlatforms[0]
+  const bindingBanner = syncBinding
+    ? `<div class="sync-binding-summary">` +
+      `<div class="sync-binding-main">` +
+      `<span class="tag-pill info">${escapeHtml(syncBinding.platformLabel)}</span>` +
+      `<code class="sync-url-code">${escapeHtml(syncBinding.projectUrl)}</code>` +
+      (syncBinding.source === 'cstcloud-config' ? `<span class="tag-pill neutral">自动识别自已有脚本配置</span>` : '') +
+      `</div>` +
+      `<div class="sync-binding-sub">` +
+      `<span class="${syncBinding.cookieConfigured ? 'sync-ok' : 'sync-warn'}">凭据：${escapeHtml(syncBinding.cookieSourceLabel || '未配置')}</span>` +
+      `<button class="btn quiet sm" data-action="toggle-sync-settings">${icon('settings', 12)}${showSyncSettingsSection ? '收起配置' : '配置链接与 Cookie'}</button>` +
+      `</div></div>`
+    : `<div class="sync-binding-summary">` +
+      `<span class="sync-warn">尚未绑定线上项目链接（支持 Overleaf / 科技云 LaTeX / 中国科大 LaTeX）</span>` +
+      `<button class="btn quiet sm" data-action="toggle-sync-settings">${icon('settings', 12)}立即配置</button>` +
+      `</div>`
+
+  const settingsHtml = showSyncSettingsSection
+    ? `<section class="sync-settings-box">` +
+      `<div class="sync-field">` +
+      `<label>本篇论文线上项目 URL（${escapeHtml(doc.paperSlug)}）</label>` +
+      `<input type="url" class="sync-input" data-sync-project-url value="${escapeHtml(syncProjectUrlDraft)}" placeholder="例如 https://latex.cstcloud.cn/project/65f... 或 https://www.overleaf.com/project/..." />` +
+      `</div>` +
+      `<div class="sync-field-row">` +
+      `<div class="sync-field">` +
+      `<label>平台级凭据设置（按站点复用）</label>` +
+      `<select class="sync-input" data-sync-platform-select>` +
+      syncPlatforms
+        .map(
+          (p) =>
+            `<option value="${escapeHtml(p.id)}"${p.id === syncActivePlatformId ? ' selected' : ''}>${escapeHtml(p.label)}（${escapeHtml(p.baseUrl)}）</option>`
+        )
+        .join('') +
+      `</select></div>` +
+      `<div class="sync-field">` +
+      `<label>Cookie 存储方式</label>` +
+      `<select class="sync-input" data-sync-cookie-mode>` +
+      `<option value="file"${syncCookieModeDraft === 'file' ? ' selected' : ''}>本机 0600 Cookie 文件（推荐，与已有脚本共用）</option>` +
+      `<option value="inline"${syncCookieModeDraft === 'inline' ? ' selected' : ''}>插件加密内联存储（OS Keyring / 0600 隔离）</option>` +
+      `</select></div>` +
+      `</div>` +
+      (syncCookieModeDraft === 'file'
+        ? `<div class="sync-field"><label>本地 Cookie 文件路径（要求 chmod 600）</label>` +
+          `<input type="text" class="sync-input" data-sync-cookie-file value="${escapeHtml(syncCookieFileDraft)}" placeholder="~/.config/researchos/cstcloud_latex.cookie" /></div>`
+        : `<div class="sync-field"><label>粘贴该平台 Cookie（${curPlat?.hasInlineCookie ? '已加密保存，留空保持不变' : '首次填写，保存后不会回显明文'}）</label>` +
+          `<input type="password" class="sync-input" data-sync-inline-cookie value="${escapeHtml(syncInlineCookieDraft)}" placeholder="overleaf.sid=...; ..." autocomplete="off" /></div>`) +
+      `<div class="sync-settings-foot">` +
+      `<span class="inline-edit-hint">Cookie 严禁写入论文目录、.revise-review.json 或日志</span>` +
+      `<button class="btn primary sm" data-action="save-sync-config"${syncSavingConfig ? ' disabled' : ''}>${syncSavingConfig ? '保存中…' : '保存配置'}</button>` +
+      `</div></section>`
+    : ''
+
+  let preflightHtml = ''
+  if (syncPreflightBusy) {
+    preflightHtml = `<div class="sync-loading">${icon('loader', 15, 'spin')}正在先只读拉取线上最新版本与批注，检测合作者并发修改…</div>`
+  } else if (syncPreflight) {
+    if (syncPreflight.blocked) {
+      preflightHtml =
+        `<div class="sync-block-box">` +
+        `<div class="sync-block-title">${icon('alert', 15)}推送前强检已拦截（防止覆盖线上改动）</div>` +
+        `<p>${escapeHtml(syncPreflight.blockReason || syncPreflight.error || '请先检查线上最新状态')}</p>` +
+        (syncPreflight.upstreamChangedFiles.length > 0
+          ? `<div class="sync-upstream-list">线上变动文件：${syncPreflight.upstreamChangedFiles.map((f) => `<code>${escapeHtml(f)}</code>`).join(' ')}</div>`
+          : '') +
+        `<div class="action-group">` +
+        (syncPreflight.upstreamChangedFiles.length > 0
+          ? `<button class="btn primary sm" data-action="sync-switch-latest-main">切到「最新 ${escapeHtml(doc.defaultBranch || 'main')}」对照合并</button>`
+          : '') +
+        (syncPreflight.newCommentsCount > 0
+          ? `<button class="btn sm" data-action="sync-view-comments">查看新增批注（${syncPreflight.newCommentsCount}）</button>`
+          : '') +
+        `</div></div>`
+    } else {
+      const pendingTotal = syncPreflight.pendingHunksCount + syncPreflight.pendingImagesCount
+      const pendingWarn =
+        pendingTotal > 0
+          ? `<div class="sync-pending-warn">${icon('alert', 13)}当前还有 ${syncPreflight.pendingHunksCount} 处文字与 ${syncPreflight.pendingImagesCount} 张图片尚未标记采纳/撤回（确认无误仍可继续推送）。</div>`
+          : `<div class="sync-pass-note">${icon('check', 13)}推送前线上只读强检通过：无合作者并发改动、无新增未读批注。</div>`
+
+      const actRows =
+        syncPreflight.actions.length === 0
+          ? `<div class="sync-empty">当前工作树与线上基线没有需要推送的变更文件。</div>`
+          : `<ul class="sync-action-list">` +
+            syncPreflight.actions
+              .map((a) => {
+                const checked = syncSelectedFiles.has(a.file)
+                const badgeCls = a.action === 'delete' ? 'danger' : a.action === 'add' ? 'info' : 'neutral'
+                const badgeTxt = a.action === 'delete' ? '删除' : a.action === 'add' ? '新增' : '更新'
+                return (
+                  `<li><label class="sync-file-row">` +
+                  `<input type="checkbox" data-sync-file="${escapeHtml(a.file)}"${checked ? ' checked' : ''} />` +
+                  `<span class="tag-pill ${badgeCls}">${badgeTxt}</span>` +
+                  `<span class="tag-pill neutral">${a.kind === 'binary' ? '图片/二进制' : '文本'}</span>` +
+                  `<code>${escapeHtml(a.remotePath)}</code>` +
+                  `<span class="other-file-size">${formatBytes(a.sizeBytes)}</span>` +
+                  `</label></li>`
+                )
+              })
+              .join('') +
+            `</ul>`
+
+      const hasDeletes = syncPreflight.actions.some((a) => a.action === 'delete' && syncSelectedFiles.has(a.file))
+      preflightHtml =
+        pendingWarn +
+        actRows +
+        (syncPreflight.actions.length > 0
+          ? `<div class="sync-push-opts">` +
+            (hasDeletes
+              ? `<label><input type="checkbox" data-sync-allow-delete${syncAllowDelete ? ' checked' : ''} />我确认同步删除上述选中的远程文件</label>`
+              : '') +
+            (doc.branch !== (doc.defaultBranch || 'main')
+              ? `<label><input type="checkbox" data-sync-merge-after${syncMergeAfter ? ' checked' : ''} />推送成功后自动将 ${escapeHtml(doc.branch)} 合并到本地 ${escapeHtml(doc.defaultBranch || 'main')}</label>`
+              : '') +
+            `</div>`
+          : '')
+    }
+  }
+
+  const canPush = Boolean(syncPreflight && syncPreflight.ok && !syncPreflight.blocked && syncSelectedFiles.size > 0 && !syncPushBusy)
+
+  syncModalHostEl.hidden = false
+  syncModalHostEl.innerHTML =
+    `<div class="sync-modal" role="dialog" aria-label="同步到线上 LaTeX 平台">` +
+    `<div class="sync-modal-head"><strong>${icon('cloudUpload', 15)}同步到 Overleaf / 科技云 / 中科大 LaTeX</strong>${iconBtn('x', '关闭', 'data-action="close-sync-modal"')}</div>` +
+    `<div class="sync-modal-body">${bindingBanner}${settingsHtml}${preflightHtml}</div>` +
+    `<div class="sync-modal-foot">` +
+    `<button class="btn quiet" data-action="run-sync-preflight"${syncPreflightBusy || syncPushBusy ? ' disabled' : ''}>${
+      syncPreflightBusy ? `${icon('loader', 13, 'spin')}强检中` : `${icon('refresh', 13)}拉取线上强检并预览清单`
+    }</button>` +
+    `<div class="action-group">` +
+    `<button class="btn quiet" data-action="close-sync-modal">取消</button>` +
+    `<button class="btn primary" data-action="confirm-sync-push"${canPush ? '' : ' disabled'}>${
+      syncPushBusy ? `${icon('loader', 13, 'spin')}同步中…` : `${icon('cloudUpload', 13)}确认增量推送（${syncSelectedFiles.size}）`
+    }</button>` +
+    `</div></div></div>`
+}
+
+function renderOtherFilesSection(doc: ReviewDocument): string {
+  const list = doc.otherFiles ?? []
+  if (list.length === 0) return ''
+  const kindLabel = (k: string) =>
+    k === 'added' ? '新增' : k === 'deleted' ? '删除' : k === 'renamed' ? '重命名' : '修改'
+  const fmtSize = (n?: number) => {
+    if (n === undefined) return ''
+    if (n < 1024) return `${n} B`
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`
+  }
+  return (
+    `<section class="other-files-card">` +
+    `<button class="other-files-head" data-action="toggle-other-files" aria-expanded="${showOtherFiles}">` +
+    `<span>${icon('file', 14)}其他非忽略文件变更（${list.length}）</span>` +
+    `${icon(showOtherFiles ? 'chevronUp' : 'chevronDown', 14)}` +
+    `</button>` +
+    (showOtherFiles
+      ? `<ul class="other-files-list">` +
+        list
+          .map(
+            (f) =>
+              `<li><span class="tag-pill ${f.changeKind === 'deleted' ? 'danger' : f.changeKind === 'added' ? 'info' : 'neutral'}">${kindLabel(f.changeKind)}</span>` +
+              `<code class="other-file-path">${escapeHtml(f.oldFile ? `${f.oldFile} → ${f.file}` : f.file)}</code>` +
+              (f.isUntracked ? `<span class="tag-pill info">未跟踪</span>` : '') +
+              `<span class="other-file-size">${fmtSize(f.sizeBytes)}</span>` +
+              `</li>`
+          )
+          .join('') +
+        `</ul>`
+      : '') +
+    `</section>`
+  )
+}
+
+function renderTopbar(): void {
+  if (!topbarHostEl) return
+  if (!currentDoc || !currentDoc.worktreePath) {
+    topbarHostEl.innerHTML = `<div class="topbar-left"><span class="paper-title">LaTeX 审阅台</span></div>`
+    return
+  }
+  const doc = currentDoc
+  const images = doc.imageChanges ?? []
+  const total = doc.hunks.length + images.length
+  const handled =
+    doc.hunks.filter((h) => h.status !== 'pending').length +
+    images.filter((im) => im.status !== 'pending').length
+  const pct = Math.round((handled / Math.max(1, total)) * 100)
+  const readyCount = doc.hunks.filter((h) => readyProposal(h)).length
+  const extraNotesCount = doc.unmatchedDecisions.length + doc.verifyWithAdvisor.length
+  const count = (k: FilterKind) =>
+    doc.hunks.filter((h) => matchesFilter(h, k)).length +
+    images.filter((im) => matchesImageFilter(im, k)).length
+  const tab = (k: FilterKind, label: string, extraCls = '') =>
+    `<button class="tab ${filter === k ? 'active' : ''} ${extraCls}" data-filter="${k}" aria-pressed="${filter === k}">${label}<span class="tab-count">${count(k)}</span></button>`
+  const activeCount = count('active')
+  const decisionCount = count('decision')
+  const imageCount = images.length
+
+  topbarHostEl.innerHTML =
+    `<div class="topbar-left">` +
+    `<span class="paper-title">${escapeHtml(doc.paperSlug)}</span>` +
+    `<span class="paper-branch">${escapeHtml(doc.iterationTag)}，${escapeHtml(doc.branch)}</span>` +
+    `<span class="progress-inline" title="已采纳或撤回 ${handled} 处，共 ${total} 处"><span class="progress-track"><span class="progress-fill" style="width:${pct}%"></span></span>${handled}/${total}</span>` +
+    `</div>` +
+    `<nav class="tabs" aria-label="筛选改动">` +
+    tab('all', '全部') +
+    tab('pending', '未处理') +
+    (imageCount > 0 || filter === 'images' ? tab('images', '图片') : '') +
+    tab('decision', '待拍板', decisionCount > 0 ? 'warn' : '') +
+    (activeCount > 0 || filter === 'active' ? tab('active', '二次修改') : '') +
+    `</nav>` +
+    `<div class="topbar-right">` +
+    (readyCount > 0
+      ? `<button class="btn primary" data-action="apply-all"${isApplying ? ' disabled' : ''}>${isApplying ? `${icon('loader', 14, 'spin')}写入中` : `${icon('fileCheck', 14)}写入全部新版本 ${readyCount}`}</button><span class="tool-sep"></span>`
+      : '') +
+    `<button class="btn quiet" data-action="recompile-pdf"${isCompiling ? ' disabled' : ''} title="重新编译 clean 与 diff 两份 PDF">${isCompiling ? `${icon('loader', 14, 'spin')}编译中` : `${icon('play', 12)}编译 PDF`}</button>` +
+    `<span class="tool-sep"></span>` +
+    `<div class="seg" role="group" aria-label="对比方式">` +
+    iconBtn('rows', '行内对比', 'data-diff-mode="inline"', { pressed: diffMode === 'inline' }) +
+    iconBtn('columns', '左右对照', 'data-diff-mode="split"', { pressed: diffMode === 'split' }) +
+    `</div>` +
+    `<div class="seg" role="group" aria-label="显示方式" style="margin-left:4px">` +
+    iconBtn('type', '排版后的正文', 'data-typo-mode="prose"', { pressed: typoMode === 'prose' }) +
+    iconBtn('code', 'LaTeX 源码', 'data-typo-mode="code"', { pressed: typoMode === 'code' }) +
+    `</div>` +
+    `<span class="tool-sep"></span>` +
+    (comments.length > 0
+      ? iconBtn('message', `协作者批注（${comments.length}）`, 'data-action="toggle-comments"', {
+          pressed: showCommentsDrawer,
+          badge: comments.length
+        })
+      : '') +
+    (extraNotesCount > 0
+      ? iconBtn('flag', `未落到原稿的事项（${extraNotesCount}）`, 'data-action="toggle-notes"', {
+          pressed: showNotesDrawer,
+          badge: extraNotesCount
+        })
+      : '') +
+    iconBtn('refresh', '重新读取工作树改动', 'data-action="refresh"') +
+    iconBtn('keyboard', '快捷键', 'data-action="toggle-shortcuts" id="shortcuts-btn"', {
+      pressed: shortcutsPopoverEl ? !shortcutsPopoverEl.hidden : false
+    }) +
+    iconBtn('panelRight', paneMode === 'review-only' ? '显示 PDF' : '收起 PDF', 'data-action="toggle-pdf"', {
+      pressed: paneMode !== 'review-only'
+    }) +
+    `</div>`
+}
+
+function renderNotesDrawer(): void {
+  if (!notesDrawerHostEl || !currentDoc) return
+  const doc = currentDoc
+  if (showCommentsDrawer && comments.length > 0) {
+    notesDrawerHostEl.innerHTML =
+      `<div class="notes-drawer"><div class="notes-head"><span>协作者批注 ${comments.length}</span>${iconBtn('x', '收起', 'data-action="toggle-comments"')}</div>` +
+      `<div class="cmt-drawer-list">${comments.map((c) => renderCommentItemHtml(c, { inHunkId: null })).join('')}</div></div>`
+    return
+  }
+  if (!showNotesDrawer || doc.unmatchedDecisions.length + doc.verifyWithAdvisor.length === 0) {
+    notesDrawerHostEl.innerHTML = ''
+    return
+  }
+  notesDrawerHostEl.innerHTML =
+    `<div class="notes-drawer"><div class="notes-head"><span>未落到原稿的事项</span>${iconBtn('x', '收起', 'data-action="toggle-notes"')}</div>` +
+    `<ul class="notes-list">` +
+    doc.unmatchedDecisions
+      .map(
+        (u) =>
+          `<li><strong>${escapeHtml(u.id)}</strong>（${escapeHtml(u.decisionTag || u.status)}）：${renderNoteWithMath(u.decisionDetail || u.rationale)}</li>`
+      )
+      .join('') +
+    doc.verifyWithAdvisor.map((v) => `<li>请导师确认：${renderNoteWithMath(v)}</li>`).join('') +
+    `</ul></div>`
+}
+
+function autoSizeInlineTextarea(ta: HTMLTextAreaElement): void {
+  ta.style.height = 'auto'
+  const h = Math.max(96, Math.min(460, ta.scrollHeight + 4))
+  ta.style.height = `${h}px`
+}
+
+function render(): void {
+  const root = document.getElementById('root')
+  if (!root) return
+  mountShell(root)
+
+  // Preserve the caret in an open comment box or inline editor across background re-renders.
+  const active = document.activeElement as HTMLTextAreaElement | null
+  const activeCommentId = active?.dataset?.commentInput ?? null
+  const activeInlineEditId = active?.dataset?.inlineEdit ?? null
+  const activeGlobalInput = Boolean(active?.hasAttribute('data-global-input'))
+  const selStart = activeCommentId || activeInlineEditId || activeGlobalInput ? active!.selectionStart : 0
+  const selEnd = activeCommentId || activeInlineEditId || activeGlobalInput ? active!.selectionEnd : 0
+  const activeTaScrollTop = activeInlineEditId ? active!.scrollTop : 0
+  const prevScrollTop = reviewPaneEl ? reviewPaneEl.scrollTop : 0
+
+  renderTopbar()
+  renderCompareBar()
+  renderGlobalBar()
+  renderPdfStatusBar()
+  applyPaneLayout()
+  renderNotesDrawer()
+
+  if (!reviewStreamHostEl) return
+  if (!currentDoc || !currentDoc.worktreePath) {
+    reviewStreamHostEl.innerHTML =
+      `<div class="empty-state"><h3>还没有审阅数据</h3>` +
+      `<p>在右侧「LaTeX 审阅台」面板里选一个论文分支或工作树，点「打开审阅台」。</p></div>`
+    return
+  }
+
+  const doc = currentDoc
+  const multiFile = new Set(doc.hunks.map((h) => h.file)).size > 1
+  const visible = filterHunks(doc)
+  const visibleImages = (doc.imageChanges ?? []).filter((im) => matchesImageFilter(im, filter))
+  const otherHtml = filter === 'all' || filter === 'pending' ? renderOtherFilesSection(doc) : ''
+  if (visible.length === 0 && visibleImages.length === 0 && !otherHtml) {
+    const copy: Record<FilterKind, string> = {
+      all: `当前分支（${escapeHtml(doc.branch)}）与基线（${escapeHtml(doc.baseLabel || doc.baseCommit.slice(0, 7))}）之间没有改动。`,
+      pending: '每一处都已经处理过了。',
+      images: '没有检测到图片文件变化。',
+      decision: '没有需要你拍板或复核的地方了。',
+      active: '目前没有 Bot 在做二次修改。'
+    }
+    reviewStreamHostEl.innerHTML =
+      `<div class="empty-state"><h3>${copy[filter]}</h3>` +
+      (filter !== 'all' ? `<button class="btn" data-filter="all">查看全部</button>` : '') +
+      `</div>`
+  } else {
+    reviewStreamHostEl.innerHTML =
+      visible.map((h) => renderCardHtml(h, multiFile)).join('') +
+      visibleImages.map((im) => renderImageCardHtml(doc, im)).join('') +
+      otherHtml
+  }
+
+  if (reviewPaneEl && prevScrollTop > 0) reviewPaneEl.scrollTop = prevScrollTop
+
+  for (const ta of reviewStreamHostEl.querySelectorAll('textarea[data-inline-edit]')) {
+    autoSizeInlineTextarea(ta as HTMLTextAreaElement)
+  }
+
+  if (activeCommentId) {
+    const ta = document.querySelector(
+      `textarea[data-comment-input="${CSS.escape(activeCommentId)}"]`
+    ) as HTMLTextAreaElement | null
+    if (ta) {
+      ta.focus({ preventScroll: true })
+      ta.setSelectionRange(selStart, selEnd)
+    }
+  } else if (activeInlineEditId) {
+    const ta = document.querySelector(
+      `textarea[data-inline-edit="${CSS.escape(activeInlineEditId)}"]`
+    ) as HTMLTextAreaElement | null
+    if (ta) {
+      ta.focus({ preventScroll: true })
+      ta.setSelectionRange(selStart, selEnd)
+      ta.scrollTop = activeTaScrollTop
+    }
+  } else if (activeGlobalInput) {
+    const ta = document.querySelector('textarea[data-global-input]') as HTMLTextAreaElement | null
+    if (ta) {
+      ta.focus({ preventScroll: true })
+      ta.setSelectionRange(selStart, selEnd)
+    }
+  }
+}
+
+/* --------------------------------------------------------------- actions */
+
+function toggleShortcuts(force?: boolean): void {
+  if (!shortcutsPopoverEl) return
+  const show = force ?? shortcutsPopoverEl.hidden
+  if (show) {
+    const btn = document.getElementById('shortcuts-btn')
+    const r = btn?.getBoundingClientRect()
+    shortcutsPopoverEl.style.top = `${(r?.bottom ?? 44) + 6}px`
+    shortcutsPopoverEl.style.right = `${Math.max(8, window.innerWidth - (r?.right ?? window.innerWidth - 8))}px`
+  }
+  shortcutsPopoverEl.hidden = !show
+  btnPressed('#shortcuts-btn', show)
+}
+
+function btnPressed(selector: string, pressed: boolean): void {
+  document.querySelector(selector)?.setAttribute('aria-pressed', String(pressed))
+}
+
+async function setStatus(hunkId: string, status: 'pending' | 'accepted' | 'reverted'): Promise<void> {
+  if (!currentDoc) return
+  const res = await orca.plugin.request('studio.setHunkStatus', {
+    worktreePath: currentDoc.worktreePath,
+    hunkId,
+    status
+  })
+  if (!res.ok) {
+    showToast(`没能更新 ${hunkId}：${res.error || '工作树里找不到这处修改'}`, 'error')
+    return
+  }
+  if (res.document) {
+    applyCommentDrafts(res.document)
+    currentDoc = res.document
+  }
+  editingHunkIds.delete(hunkId)
+  inlineEditDrafts.delete(hunkId)
+  expandedAcceptedIds.delete(hunkId)
+  render()
+  if (status !== 'pending' && focusedHunkId === hunkId) focusNextPending(hunkId)
+}
+
+function startInlineEdit(hunkId: string): void {
+  if (!currentDoc) return
+  const hunk = currentDoc.hunks.find((h) => h.hunkId === hunkId)
+  if (!hunk) return
+  diffMode = 'split'
+  expandedAcceptedIds.add(hunkId)
+  focusedHunkId = hunkId
+  if (!inlineEditDrafts.has(hunkId)) {
+    inlineEditDrafts.set(hunkId, hunk.newText)
+  }
+  editingHunkIds.add(hunkId)
+  render()
+  const ta = document.querySelector(
+    `textarea[data-inline-edit="${CSS.escape(hunkId)}"]`
+  ) as HTMLTextAreaElement | null
+  if (ta) {
+    autoSizeInlineTextarea(ta)
+    ta.focus({ preventScroll: true })
+    ta.setSelectionRange(ta.value.length, ta.value.length)
+  }
+}
+
+function cancelInlineEdit(hunkId: string): void {
+  if (savingEditIds.has(hunkId)) return
+  editingHunkIds.delete(hunkId)
+  inlineEditDrafts.delete(hunkId)
+  render()
+}
+
+async function saveInlineEdit(hunkId: string): Promise<void> {
+  if (!currentDoc || savingEditIds.has(hunkId)) return
+  const hunk = currentDoc.hunks.find((h) => h.hunkId === hunkId)
+  if (!hunk) return
+  const ta = document.querySelector(
+    `textarea[data-inline-edit="${CSS.escape(hunkId)}"]`
+  ) as HTMLTextAreaElement | null
+  const nextText = (ta?.value ?? inlineEditDrafts.get(hunkId) ?? hunk.newText).replace(/\r\n/g, '\n')
+  if (nextText === hunk.newText && hunk.status !== 'reverted') {
+    editingHunkIds.delete(hunkId)
+    inlineEditDrafts.delete(hunkId)
+    render()
+    return
+  }
+
+  savingEditIds.add(hunkId)
+  render()
+  try {
+    const res = await orca.plugin.request('studio.editHunkText', {
+      worktreePath: currentDoc.worktreePath,
+      hunkId,
+      newText: nextText
+    })
+    if (!res.ok) {
+      showToast(`保存失败：${res.error || '未能写入 .tex 文件'}`, 'error')
+      return
+    }
+    if (res.document) {
+      applyCommentDrafts(res.document)
+      currentDoc = res.document
+    }
+    editingHunkIds.delete(hunkId)
+    inlineEditDrafts.delete(hunkId)
+    for (const k of [...pdfMatchCache.keys()]) {
+      if (k.startsWith(`${hunkId}:`)) pdfMatchCache.delete(k)
+    }
+    showToast(`已保存 ${hunkId} 到 .tex。需要更新预览时点「重编 PDF」。`)
+  } finally {
+    savingEditIds.delete(hunkId)
+    render()
+  }
+}
+
+async function handleAction(el: HTMLElement): Promise<void> {
+  const action = el.dataset.action
+  const hunkId = el.dataset.hunk || ''
+
+  if (action === 'dismiss-toast') {
+    if (toastEl) toastEl.hidden = true
+    return
+  }
+  if (action === 'toggle-shortcuts') {
+    toggleShortcuts()
+    return
+  }
+  if (!currentDoc) return
+
+  switch (action) {
+    case 'toggle-comments':
+      showCommentsDrawer = !showCommentsDrawer
+      if (showCommentsDrawer) showNotesDrawer = false
+      renderNotesDrawer()
+      renderTopbar()
+      return
+    case 'hunk-comments': {
+      const ids = commentsForHunk(hunkId).map((c) => c.id)
+      if (hunkId && hunkId !== focusedHunkId) setFocusedHunk(hunkId, { sync: false })
+      showCommentPopover(ids, el)
+      return
+    }
+    case 'close-comment-popover':
+      hideCommentPopover()
+      return
+    case 'comment-goto-hunk': {
+      hideCommentPopover()
+      if (!hunkId) return
+      const hunk = currentDoc.hunks.find((x) => x.hunkId === hunkId)
+      if (!hunk) return
+      if (!matchesFilter(hunk, filter)) filter = 'all'
+      expandedAcceptedIds.add(hunkId)
+      diffMode = 'split'
+      focusedHunkId = hunkId
+      render()
+      setFocusedHunk(hunkId, { scroll: true, sync: 'auto' })
+      return
+    }
+    case 'comment-show-pdf': {
+      hideCommentPopover()
+      const id = el.dataset.cmtId
+      if (!id) return
+      pendingCommentReveal = id
+      if (paneMode === 'review-only') setPaneMode('split')
+      if (pdfKind !== 'original') {
+        pdfKind = 'original'
+        pdfMatchCache.clear()
+        renderPdfFloatingBar()
+      }
+      await ensurePdfLoaded(false)
+      return
+    }
+    case 'toggle-notes':
+      showNotesDrawer = !showNotesDrawer
+      if (showNotesDrawer) showCommentsDrawer = false
+      renderNotesDrawer()
+      renderTopbar()
+      return
+    case 'toggle-pdf':
+      setPaneMode(paneMode === 'split' ? 'review-only' : 'split')
+      return
+    case 'restore-split':
+      setPaneMode('split')
+      return
+    case 'sync-to-pdf': {
+      if (pdfSyncing) return
+      const target =
+        currentDoc.hunks.find((h) => h.hunkId === focusedHunkId) ||
+        filterHunks(currentDoc)[0] ||
+        currentDoc.hunks[0]
+      if (!target) return
+      setFocusedHunk(target.hunkId, { scroll: true, sync: 'force' })
+      return
+    }
+    case 'jump-pdf-hunk':
+      if (hunkId) setFocusedHunk(hunkId, { sync: 'force' })
+      return
+    case 'expand-long-diff':
+      if (hunkId) {
+        expandedLongDiffIds.add(hunkId)
+        render()
+      }
+      return
+    case 'focus-hunk': {
+      if (!hunkId) return
+      const hunk = currentDoc.hunks.find((x) => x.hunkId === hunkId)
+      if (hunk && isHunkCollapsed(hunk)) {
+        expandedAcceptedIds.add(hunkId)
+        focusedHunkId = hunkId
+        render()
+        return
+      }
+      setFocusedHunk(hunkId, { sync: 'auto' })
+      return
+    }
+    case 'toggle-collapse':
+      if (expandedAcceptedIds.has(hunkId)) expandedAcceptedIds.delete(hunkId)
+      else expandedAcceptedIds.add(hunkId)
+      render()
+      return
+    case 'toggle-composer': {
+      focusedHunkId = hunkId
+      if (openComposerIds.has(hunkId)) {
+        openComposerIds.delete(hunkId)
+        if (mentionState?.hunkId === hunkId) closeMentionPopover()
+      } else {
+        openComposerIds.add(hunkId)
+        void ensureBotsLoaded()
+      }
+      render()
+      const ta = document.querySelector(
+        `textarea[data-comment-input="${CSS.escape(hunkId)}"]`
+      ) as HTMLTextAreaElement | null
+      if (ta) {
+        ta.focus()
+        ta.setSelectionRange(ta.value.length, ta.value.length)
+      }
+      return
+    }
+    case 'insert-mention': {
+      void ensureBotsLoaded()
+      const ta = document.querySelector(
+        `textarea[data-comment-input="${CSS.escape(hunkId)}"]`
+      ) as HTMLTextAreaElement | null
+      if (!ta) return
+      const start = ta.selectionStart ?? ta.value.length
+      const end = ta.selectionEnd ?? ta.value.length
+      const prev = start > 0 ? ta.value[start - 1] : ''
+      const prefix = prev && /[A-Za-z0-9_.-]/.test(prev) ? ' @' : '@'
+      const nextVal = ta.value.slice(0, start) + prefix + ta.value.slice(end)
+      const nextCaret = start + prefix.length
+      ta.value = nextVal
+      ta.focus({ preventScroll: true })
+      ta.setSelectionRange(nextCaret, nextCaret)
+      const hunk = currentDoc.hunks.find((h) => h.hunkId === hunkId)
+      if (hunk) {
+        hunk.draftComment = nextVal
+        commentDrafts.set(draftKey(currentDoc.worktreePath, hunkId), nextVal)
+        persistDraftsSoon()
+      }
+      syncMentionForTextarea(ta)
+      return
+    }
+    case 'toggle-composer-opts':
+      if (composerOptsOpen.has(hunkId)) composerOptsOpen.delete(hunkId)
+      else composerOptsOpen.add(hunkId)
+      render()
+      return
+    case 'close-composer':
+      openComposerIds.delete(hunkId)
+      if (mentionState?.hunkId === hunkId) closeMentionPopover()
+      render()
+      return
+    case 'start-inline-edit':
+      if (hunkId) startInlineEdit(hunkId)
+      return
+    case 'cancel-inline-edit':
+      if (hunkId) cancelInlineEdit(hunkId)
+      return
+    case 'save-inline-edit':
+      if (hunkId) await saveInlineEdit(hunkId)
+      return
+    case 'set-status':
+      await setStatus(hunkId, (el.dataset.status as 'pending' | 'accepted' | 'reverted') || 'accepted')
+      return
+    case 'dispatch-refine': {
+      const hunk = currentDoc.hunks.find((h) => h.hunkId === hunkId)
+      const ta = document.querySelector(
+        `textarea[data-comment-input="${CSS.escape(hunkId)}"]`
+      ) as HTMLTextAreaElement | null
+      const comment = (ta?.value ?? hunk?.draftComment ?? '').trim()
+      if (!comment) {
+        showToast('先写下你希望怎么改。')
+        ta?.focus()
+        return
+      }
+      const runnerVal = (composerRunner.get(hunkId) || '') as RunnerMode | ''
+      const res = await orca.plugin.request('studio.dispatchRefine', {
+        worktreePath: currentDoc.worktreePath,
+        hunkId,
+        comment,
+        structuralMode: composerStructural.has(hunkId),
+        ...(runnerVal ? { runnerOverride: runnerVal } : {})
+      })
+      if (!res.ok) {
+        showToast(`没有发出去：${res.error || 'Bot 暂时不可用'}`, 'error')
+        return
+      }
+      closeMentionPopover()
+      openComposerIds.delete(hunkId)
+      commentDrafts.set(draftKey(currentDoc.worktreePath, hunkId), '')
+      if (hunk) {
+        hunk.draftComment = ''
+      }
+      persistDraftsSoon()
+      if (res.job) applyIncomingJobs([res.job, ...jobs.filter((j) => j.jobId !== res.job!.jobId)])
+      render()
+      const mentioned = findMentionedBotsInText(comment)
+      const mentionHint =
+        mentioned.length > 0 ? `（将联动咨询 ${mentioned.map((b) => `@${b.name}`).join('、')}）` : ''
+      showToast(`已发给 Bot${mentionHint}。${hunkId} 的新版本回来后会出现在这张卡片里。`)
+      return
+    }
+    case 'cancel-job':
+      if (!el.dataset.job) return
+      await orca.plugin.request('studio.cancelJob', { jobId: el.dataset.job })
+      applyIncomingJobs((await orca.plugin.request('studio.getJobs', { worktreePath: currentDoc.worktreePath })).jobs)
+      render()
+      return
+    case 'apply-one': {
+      isApplying = true
+      render()
+      try {
+        const res = await orca.plugin.request('studio.applyProposals', {
+          worktreePath: currentDoc.worktreePath,
+          hunkIds: [hunkId],
+          recompile: false
+        })
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        if (res.appliedCount > 0) {
+          editingHunkIds.delete(hunkId)
+          inlineEditDrafts.delete(hunkId)
+          showToast(`${hunkId} 的新版本已写入 .tex。`)
+        } else showToast(`没有写入：${res.skipped[0]?.reason || res.error || '源码和预期不一致'}`, 'error')
+      } finally {
+        isApplying = false
+        render()
+      }
+      return
+    }
+    case 'img-mode': {
+      const imgId = el.dataset.img
+      const mode = el.dataset.mode as ImageCompareMode | undefined
+      if (imgId && mode) {
+        imageCompareModes.set(imgId, mode)
+        render()
+      }
+      return
+    }
+    case 'set-img-status': {
+      const imgId = el.dataset.img
+      const status = (el.dataset.status as 'pending' | 'accepted' | 'reverted') || 'accepted'
+      if (!imgId) return
+      const res = await orca.plugin.request('studio.setImageStatus', {
+        worktreePath: currentDoc.worktreePath,
+        imageId: imgId,
+        status
+      })
+      if (!res.ok) {
+        showToast(`更新图片 ${imgId} 失败：${res.error || '未知错误'}`, 'error')
+        return
+      }
+      if (res.document) {
+        applyCommentDrafts(res.document)
+        currentDoc = res.document
+      }
+      render()
+      return
+    }
+    case 'toggle-img-composer': {
+      const imgId = el.dataset.img
+      if (!imgId) return
+      if (openImageComposerIds.has(imgId)) openImageComposerIds.delete(imgId)
+      else {
+        openImageComposerIds.add(imgId)
+        void ensureBotsLoaded()
+      }
+      render()
+      return
+    }
+    case 'img-jump-ref': {
+      const relFile = el.dataset.file
+      const snippet = el.dataset.snippet || ''
+      const pdfPath = getActivePdfPath()
+      if (pdfPath && snippet) {
+        if (paneMode === 'review-only') setPaneMode('split')
+        const imgName = snippet.match(/\{([^}]+)\}/)?.[1]?.split('/').pop()?.replace(/\.[^.]+$/, '') || ''
+        const found = await orca.plugin.request('studio.pdfFindText', {
+          pdfPath,
+          snippets: [snippet, imgName].filter((s) => s.length >= 4)
+        })
+        if (found.ok && found.page) {
+          await ensurePdfLoaded(false)
+          pdfViewer?.scrollToAndHighlight(found.page, found.rects || [])
+          return
+        }
+      }
+      if (relFile) {
+        await orca.plugin.request('studio.openTexFile', {
+          worktreePath: currentDoc.worktreePath,
+          relPath: relFile
+        })
+      }
+      return
+    }
+    case 'dispatch-img-refine': {
+      const imgId = el.dataset.img
+      if (!imgId) return
+      const ta = document.querySelector(
+        `textarea[data-img-comment-input="${CSS.escape(imgId)}"]`
+      ) as HTMLTextAreaElement | null
+      const instruction = (ta?.value ?? imageCommentDrafts.get(imgId) ?? '').trim()
+      if (!instruction) {
+        showToast('请先写下希望如何修改这张图。')
+        ta?.focus()
+        return
+      }
+      isDispatchingGlobal = true
+      renderGlobalBar()
+      try {
+        const res = await orca.plugin.request('studio.dispatchGlobal', {
+          worktreePath: currentDoc.worktreePath,
+          instruction,
+          selectedImageIds: [imgId]
+        })
+        if (!res.ok) {
+          showToast(`派发改图失败：${res.error || 'Bot 暂时不可用'}`, 'error')
+          return
+        }
+        openImageComposerIds.delete(imgId)
+        imageCommentDrafts.set(imgId, '')
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        if (res.job) applyIncomingJobs([res.job, ...jobs.filter((j) => j.jobId !== res.job!.jobId)])
+        render()
+        showToast(`已保存安全快照并派发 ${imgId} 给 Bot，完成后审阅台将自动刷新。`)
+      } finally {
+        isDispatchingGlobal = false
+        renderGlobalBar()
+      }
+      return
+    }
+    case 'dispatch-global': {
+      const ta = document.querySelector('textarea[data-global-input]') as HTMLTextAreaElement | null
+      const instruction = (ta?.value ?? globalInstructionDraft).trim()
+      if (!instruction) {
+        showToast('先输入要发给 Bot 的指令。')
+        ta?.focus()
+        return
+      }
+      isDispatchingGlobal = true
+      renderGlobalBar()
+      try {
+        const res = await orca.plugin.request('studio.dispatchGlobal', {
+          worktreePath: currentDoc.worktreePath,
+          instruction,
+          selectedHunkIds: [...selectedHunkIds],
+          selectedImageIds: [...selectedImageIds]
+        })
+        if (!res.ok) {
+          showToast(`指令未发出：${res.error || 'Bot 暂时不可用'}`, 'error')
+          return
+        }
+        globalInstructionDraft = ''
+        selectedHunkIds.clear()
+        selectedImageIds.clear()
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        if (res.job) applyIncomingJobs([res.job, ...jobs.filter((j) => j.jobId !== res.job!.jobId)])
+        render()
+        showToast(`已存派发前安全快照并通知 Bot 在分支 ${currentDoc.branch} 执行，完成后将自动同步新改动。`)
+      } finally {
+        isDispatchingGlobal = false
+        renderGlobalBar()
+      }
+      return
+    }
+    case 'clear-batch-sel':
+      selectedHunkIds.clear()
+      selectedImageIds.clear()
+      render()
+      return
+    case 'toggle-snapshots':
+      showSnapshotsDrawer = !showSnapshotsDrawer
+      renderGlobalBar()
+      return
+    case 'restore-snapshot': {
+      const snapId = el.dataset.snap
+      if (!snapId || isRestoringSnapshot) return
+      const snap = (currentDoc.recentSnapshots ?? []).find((s) => s.snapshotId === snapId)
+      const ok = window.confirm(
+        `确定要将当前工作树（${currentDoc.branch}）一键回退到快照「${snap?.label || snapId}」吗？\n\n这会撤销该次 Bot 指令之后的所有文本与图片改动（不会影响主分支 main）。`
+      )
+      if (!ok) return
+      isRestoringSnapshot = true
+      renderGlobalBar()
+      try {
+        const res = await orca.plugin.request('studio.restoreSnapshot', {
+          worktreePath: currentDoc.worktreePath,
+          snapshotId: snapId
+        })
+        if (!res.ok) {
+          showToast(`回退失败：${res.error || '未知错误'}`, 'error')
+          return
+        }
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        imageAssetsCache.clear()
+        showSnapshotsDrawer = false
+        render()
+        showToast(res.summary || '已回退到所选安全快照。')
+      } finally {
+        isRestoringSnapshot = false
+        renderGlobalBar()
+      }
+      return
+    }
+    case 'open-base-menu':
+      openCompareDropdown('base', el)
+      return
+    case 'open-target-menu':
+      openCompareDropdown('target', el)
+      return
+    case 'pick-base': {
+      const mode = (el.dataset.baseMode as 'merge-base' | 'default-branch' | 'changelog' | 'custom') || 'merge-base'
+      await switchBaseComparison(mode, el.dataset.customRef)
+      return
+    }
+    case 'apply-custom-base': {
+      const inp = comparePopoverEl?.querySelector('input[data-custom-base-input]') as HTMLInputElement | null
+      const ref = (inp?.value ?? customBaseInputDraft).trim()
+      if (!ref) {
+        showToast('请输入有效的 Commit SHA 或分支名。')
+        inp?.focus()
+        return
+      }
+      await switchBaseComparison('custom', ref)
+      return
+    }
+    case 'pick-target': {
+      const br = el.dataset.branch
+      if (br) await switchTargetBranch(br)
+      return
+    }
+    case 'git-commit-wt': {
+      if (isGitClosing) return
+      const acceptedCount = currentDoc.hunks.filter((h) => h.status === 'accepted').length
+      const defaultMsg = `Revise ${currentDoc.paperSlug} (${currentDoc.branch}): ${acceptedCount}/${currentDoc.hunks.length} reviewed`
+      const msg = window.prompt(`在工作树分支 ${currentDoc.branch} 创建本地整理提交（不影响 main）：`, defaultMsg)
+      if (!msg || !msg.trim()) return
+      isGitClosing = true
+      renderCompareBar()
+      try {
+        const res = await orca.plugin.request('studio.gitCommitWorktree', {
+          worktreePath: currentDoc.worktreePath,
+          message: msg.trim()
+        })
+        if (!res.ok) {
+          showToast(`提交未完成：${res.error || '未知错误'}`, 'error')
+          return
+        }
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        render()
+        showToast(res.summary || '本地整理提交已完成。')
+      } finally {
+        isGitClosing = false
+        renderCompareBar()
+      }
+      return
+    }
+    case 'git-merge-main': {
+      if (isGitClosing) return
+      const defBr = currentDoc.defaultBranch || 'main'
+      const ok = window.confirm(
+        `确定要将分支「${currentDoc.branch}」合并到本地主分支「${defBr}」吗？\n\n如果当前工作树还有未提交改动，将自动先整理提交再合并；若合并遇到冲突会自动中止以保护现场。`
+      )
+      if (!ok) return
+      isGitClosing = true
+      renderCompareBar()
+      try {
+        const res = await orca.plugin.request('studio.gitMergeToMain', {
+          worktreePath: currentDoc.worktreePath,
+          commitDirtyFirst: true,
+          commitMessage: `Revise closeout (${currentDoc.branch})`
+        })
+        if (!res.ok) {
+          showToast(`合并未完成：${res.error || '未知错误'}`, 'error')
+          return
+        }
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        render()
+        showToast(res.summary || `已合并到本地 ${defBr}。`)
+      } finally {
+        isGitClosing = false
+        renderCompareBar()
+      }
+      return
+    }
+    case 'open-sync-modal':
+      await openSyncModal()
+      return
+    case 'close-sync-modal':
+      showSyncModal = false
+      renderSyncModal()
+      return
+    case 'toggle-sync-settings':
+      showSyncSettingsSection = !showSyncSettingsSection
+      renderSyncModal()
+      return
+    case 'save-sync-config': {
+      if (syncSavingConfig) return
+      syncSavingConfig = true
+      renderSyncModal()
+      try {
+        const curPlat = syncPlatforms.find((p) => p.id === syncActivePlatformId)
+        const res = await orca.plugin.request('studio.saveSyncConfig', {
+          worktreePath: currentDoc.worktreePath,
+          projectUrl: syncProjectUrlDraft,
+          ...(curPlat
+            ? {
+                platformUpdate: {
+                  id: curPlat.id,
+                  kind: curPlat.kind as PlatformKind,
+                  label: curPlat.label,
+                  baseUrl: curPlat.baseUrl,
+                  cookieMode: syncCookieModeDraft,
+                  cookieFilePath: syncCookieFileDraft,
+                  ...(syncCookieModeDraft === 'inline' && syncInlineCookieDraft.trim()
+                    ? { inlineCookie: syncInlineCookieDraft.trim() }
+                    : {})
+                }
+              }
+            : {})
+        })
+        if (!res.ok) {
+          showToast(`保存同步配置失败：${res.error || '未知错误'}`, 'error')
+          return
+        }
+        syncPlatforms = res.platforms
+        syncBinding = res.binding
+        syncInlineCookieDraft = ''
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        if (res.binding?.cookieConfigured) showSyncSettingsSection = false
+        showToast('平台凭据与论文项目链接已安全保存。')
+      } finally {
+        syncSavingConfig = false
+        renderSyncModal()
+      }
+      return
+    }
+    case 'run-sync-preflight': {
+      if (syncPreflightBusy) return
+      syncPreflightBusy = true
+      syncPreflight = null
+      syncSelectedFiles.clear()
+      renderSyncModal()
+      try {
+        const res = await orca.plugin.request('studio.remoteSyncPreflight', {
+          worktreePath: currentDoc.worktreePath
+        })
+        syncPreflight = res
+        if (res.binding) syncBinding = res.binding
+        if (res.ok && !res.blocked) {
+          for (const a of res.actions) {
+            if (a.action !== 'delete') syncSelectedFiles.add(a.file)
+          }
+        }
+      } catch (err) {
+        syncPreflight = {
+          ok: false,
+          blocked: true,
+          blockReason: err instanceof Error ? err.message : String(err),
+          pulledFresh: false,
+          upstreamChangedFiles: [],
+          newCommentsCount: 0,
+          pendingHunksCount: 0,
+          pendingImagesCount: 0,
+          actions: []
+        }
+      } finally {
+        syncPreflightBusy = false
+        renderSyncModal()
+      }
+      return
+    }
+    case 'sync-switch-latest-main': {
+      showSyncModal = false
+      renderSyncModal()
+      const res = await orca.plugin.request('studio.switchComparison', {
+        worktreePath: currentDoc.worktreePath,
+        targetBranch: currentDoc.branch,
+        targetWorktreePath: currentDoc.worktreePath,
+        baseMode: 'default-branch'
+      })
+      if (res.ok && res.document) {
+        applyCommentDrafts(res.document)
+        currentDoc = res.document
+        render()
+        void loadComments()
+        showToast(`已切换对比基线为最新 ${currentDoc.defaultBranch || 'main'}，请核对合作者线上改动。`)
+      }
+      return
+    }
+    case 'sync-view-comments':
+      showSyncModal = false
+      renderSyncModal()
+      showCommentsDrawer = true
+      showNotesDrawer = false
+      await loadComments()
+      renderNotesDrawer()
+      renderTopbar()
+      return
+    case 'confirm-sync-push': {
+      if (syncPushBusy || syncSelectedFiles.size === 0) return
+      const files = [...syncSelectedFiles]
+      const ok = window.confirm(
+        `确定将选中的 ${files.length} 个文件增量同步到 ${syncBinding?.platformLabel || '线上平台'}（${syncBinding?.projectUrl || ''}）吗？`
+      )
+      if (!ok) return
+      syncPushBusy = true
+      renderSyncModal()
+      try {
+        const res = await orca.plugin.request('studio.remoteSyncPush', {
+          worktreePath: currentDoc.worktreePath,
+          selectedFiles: files,
+          allowDelete: syncAllowDelete,
+          mergeToMainAfter: syncMergeAfter
+        })
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        if (res.ok) {
+          showSyncModal = false
+          renderSyncModal()
+          render()
+          showToast(`线上同步完成：${res.summary}`)
+        } else {
+          showToast(`部分或全部同步失败：${res.error || res.summary}`, 'error')
+        }
+      } finally {
+        syncPushBusy = false
+        renderSyncModal()
+      }
+      return
+    }
+    case 'toggle-other-files':
+      showOtherFiles = !showOtherFiles
+      render()
+      return
+    case 'create-worktree': {
+      if (!currentDoc?.repoRoot || !currentDoc.branch || isCreatingWorktree) return
+      isCreatingWorktree = true
+      renderCompareBar()
+      try {
+        const res = await orca.plugin.request('studio.createWorktree', {
+          repoRoot: currentDoc.repoRoot,
+          branchName: currentDoc.branch
+        })
+        if (!res.ok || !res.document) {
+          showToast(`创建 Worktree 失败：${res.error || '未知错误'}`, 'error')
+          return
+        }
+        applyCommentDrafts(res.document)
+        currentDoc = res.document
+        syncWorktreeWatcher(currentDoc.worktreePath, Boolean(currentDoc.isReadOnly))
+        pdfMatchCache.clear()
+        render()
+        showToast(`已为 ${currentDoc.branch} 创建可编辑 Worktree，现在可以直接编辑或派发 Bot。`)
+      } finally {
+        isCreatingWorktree = false
+        renderCompareBar()
+      }
+      return
+    }
+    case 'apply-all': {
+      isApplying = true
+      render()
+      try {
+        const res = await orca.plugin.request('studio.applyProposals', {
+          worktreePath: currentDoc.worktreePath,
+          recompile: false
+        })
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        if (res.appliedCount > 0) {
+          editingHunkIds.clear()
+          inlineEditDrafts.clear()
+        }
+        showToast(
+          `已写入 ${res.appliedCount} 处新版本（需要更新 PDF 请点顶栏「编译 PDF」）。` +
+            (res.skipped.length > 0 ? `${res.skipped.length} 处没写入。` : '')
+        )
+      } finally {
+        isApplying = false
+        render()
+      }
+      return
+    }
+    case 'discard-proposal': {
+      if (!el.dataset.job) return
+      const res = await orca.plugin.request('studio.discardProposal', {
+        worktreePath: currentDoc.worktreePath,
+        hunkId,
+        jobId: el.dataset.job
+      })
+      if (res.document) {
+        applyCommentDrafts(res.document)
+        currentDoc = res.document
+      }
+      render()
+      return
+    }
+    case 'recompile-pdf': {
+      isCompiling = true
+      renderTopbar()
+      try {
+        const res = await orca.plugin.request('studio.recompilePdf', {
+          worktreePath: currentDoc.worktreePath
+        })
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        void ensurePdfLoaded(true)
+        if (res.ok) showToast(`编译完成。${res.summary}`)
+        else showToast(`编译失败：${res.error || res.summary}`, 'error')
+      } finally {
+        isCompiling = false
+        render()
+      }
+      return
+    }
+    case 'refresh': {
+      const res = await orca.plugin.request('studio.refreshSession', {
+        worktreePath: currentDoc.worktreePath,
+        preserveDecisions: true
+      })
+      applyCommentDrafts(res.document)
+      currentDoc = res.document
+      applyIncomingJobs(res.jobs)
+      pdfMatchCache.clear()
+      render()
+      void loadComments()
+      showToast(`已重新读取，共 ${currentDoc.hunks.length} 处改动。`)
+      return
+    }
+    case 'open-tex': {
+      if (!el.dataset.file) return
+      const res = await orca.plugin.request('studio.openTexFile', {
+        worktreePath: currentDoc.worktreePath,
+        relPath: el.dataset.file
+      })
+      if (!res.opened && res.error) showToast(res.error, 'error')
+      return
+    }
+    case 'pdf-prev':
+      if (pdfCurrentPage > 1) pdfViewer?.scrollToPage(pdfCurrentPage - 1)
+      return
+    case 'pdf-next':
+      if (pdfCurrentPage < pdfPageCount) pdfViewer?.scrollToPage(pdfCurrentPage + 1)
+      return
+    case 'pdf-zoom-in':
+      pdfViewer?.zoomIn()
+      return
+    case 'pdf-zoom-out':
+      pdfViewer?.zoomOut()
+      return
+    case 'pdf-zoom-reset':
+      pdfViewer?.resetZoom()
+      return
+    case 'pdf-toggle-follow':
+      pdfAutoFollow = !pdfAutoFollow
+      renderPdfFloatingBar()
+      return
+    case 'pdf-toggle-tint':
+      pdfWarmTint = !pdfWarmTint
+      pdfViewer?.setWarmTint(pdfWarmTint)
+      renderPdfFloatingBar()
+      return
+    case 'pdf-open-ext': {
+      const p = getActivePdfPath()
+      if (p) await orca.plugin.request('studio.openPdfExternal', { pdfPath: p })
+      return
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ boot */
+
+function clickFocusesCard(ev: MouseEvent): void {
+  const target = ev.target as HTMLElement | null
+  if (!target || !currentDoc) return
+  if (target.closest('button, a, input, textarea, select, summary, label, .inline-edit-wrap')) return
+  const card = target.closest('[data-hunk-card]') as HTMLElement | null
+  if (!card) return
+  // Selecting text to copy should not move focus or jump the PDF
+  if ((window.getSelection()?.toString() ?? '').length > 0) return
+  const id = card.dataset.hunkCard
+  if (id && id !== focusedHunkId) setFocusedHunk(id, { sync: 'auto' })
+}
+
+async function boot(): Promise<void> {
+  const root = document.getElementById('root')
+  if (!root) return
+  mountShell(root)
+
+  root.addEventListener(
+    'toggle',
+    (ev) => {
+      const target = ev.target as HTMLDetailsElement | null
+      const hid = target?.dataset?.rationaleHunk
+      if (!target || target.tagName !== 'DETAILS' || !hid) return
+      if (target.open) openRationaleIds.add(hid)
+      else openRationaleIds.delete(hid)
+    },
+    true
+  )
+
+  root.addEventListener('click', (ev) => {
+    const target = ev.target as HTMLElement | null
+    if (!target) return
+
+    if (shortcutsPopoverEl && !shortcutsPopoverEl.hidden && !target.closest('#shortcuts-popover, #shortcuts-btn')) {
+      toggleShortcuts(false)
+    }
+    if (
+      commentPopoverEl &&
+      !commentPopoverEl.hidden &&
+      !target.closest('#comment-popover, [data-cmt], [data-action="hunk-comments"]')
+    ) {
+      hideCommentPopover()
+    }
+    if (
+      mentionPopoverEl &&
+      !mentionPopoverEl.hidden &&
+      !target.closest('#mention-popover, textarea[data-comment-input], [data-action="insert-mention"]')
+    ) {
+      closeMentionPopover()
+    }
+    if (
+      comparePopoverEl &&
+      !comparePopoverEl.hidden &&
+      !target.closest('#compare-popover, [data-action="open-base-menu"], [data-action="open-target-menu"]')
+    ) {
+      closeCompareMenu()
+    }
+
+    // Highlighter marks on the original text open their comments
+    const markEl = target.closest('mark[data-cmt]') as HTMLElement | null
+    if (markEl?.dataset.cmt) {
+      ev.stopPropagation()
+      showCommentPopover(markEl.dataset.cmt.split(' '), markEl)
+      return
+    }
+
+    const filterBtn = target.closest('[data-filter]') as HTMLElement | null
+    if (filterBtn?.dataset.filter) {
+      filter = filterBtn.dataset.filter as FilterKind
+      if (reviewPaneEl) reviewPaneEl.scrollTop = 0
+      render()
+      return
+    }
+    const modeBtn = target.closest('[data-diff-mode]') as HTMLElement | null
+    if (modeBtn?.dataset.diffMode) {
+      diffMode = modeBtn.dataset.diffMode as DiffViewMode
+      render()
+      return
+    }
+    const typoBtn = target.closest('[data-typo-mode]') as HTMLElement | null
+    if (typoBtn?.dataset.typoMode) {
+      typoMode = typoBtn.dataset.typoMode as TypographyMode
+      render()
+      return
+    }
+    const pdfKindBtn = target.closest('[data-pdf-kind]') as HTMLElement | null
+    if (pdfKindBtn?.dataset.pdfKind) {
+      const nextKind = pdfKindBtn.dataset.pdfKind as PdfKind
+      if (nextKind !== pdfKind) {
+        pdfKind = nextKind
+        pdfMatchCache.clear()
+        renderPdfFloatingBar()
+        void ensurePdfLoaded(true)
+      }
+      return
+    }
+
+    const actionEl = target.closest('[data-action]') as HTMLElement | null
+    if (actionEl) {
+      if (actionEl.dataset.action !== 'focus-hunk') ev.stopPropagation()
+      void handleAction(actionEl)
+      return
+    }
+    clickFocusesCard(ev)
+  })
+
+  root.addEventListener('dblclick', (ev) => {
+    const target = ev.target as HTMLElement | null
+    if (!target || !currentDoc) return
+    if (target.closest('button, a, input, textarea, select, mark')) return
+    const editable = target.closest('[data-split-editable]') as HTMLElement | null
+    const id = editable?.dataset.splitEditable
+    if (id) {
+      window.getSelection()?.removeAllRanges()
+      startInlineEdit(id)
+    }
+  })
+
+  root.addEventListener('input', (ev) => {
+    const target = ev.target as HTMLInputElement | HTMLTextAreaElement | null
+    if (!target || !currentDoc) return
+    if (target instanceof HTMLInputElement && target.dataset.imgSwipe) {
+      const imgId = target.dataset.imgSwipe
+      const pct = Math.max(0, Math.min(100, Number(target.value) || 50))
+      imageSwipePercents.set(imgId, pct)
+      const stage = root.querySelector(`[data-swipe-stage="${CSS.escape(imgId)}"]`) as HTMLElement | null
+      if (stage) stage.style.setProperty('--swipe', `${pct}%`)
+      return
+    }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-custom-base-input')) {
+      customBaseInputDraft = target.value
+      return
+    }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-sync-project-url')) {
+      syncProjectUrlDraft = target.value
+      return
+    }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-sync-cookie-file')) {
+      syncCookieFileDraft = target.value
+      return
+    }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-sync-inline-cookie')) {
+      syncInlineCookieDraft = target.value
+      return
+    }
+    if (target instanceof HTMLTextAreaElement && target.hasAttribute('data-global-input')) {
+      globalInstructionDraft = target.value
+      target.style.height = 'auto'
+      target.style.height = `${Math.min(140, Math.max(30, target.scrollHeight))}px`
+      return
+    }
+    if (target instanceof HTMLTextAreaElement && target.dataset.imgCommentInput) {
+      imageCommentDrafts.set(target.dataset.imgCommentInput, target.value)
+      return
+    }
+    if (target instanceof HTMLTextAreaElement && target.dataset.inlineEdit) {
+      inlineEditDrafts.set(target.dataset.inlineEdit, target.value)
+      autoSizeInlineTextarea(target)
+      return
+    }
+    if (!(target instanceof HTMLTextAreaElement) || !target.dataset.commentInput) return
+    const hunkId = target.dataset.commentInput
+    const hunk = currentDoc.hunks.find((h) => h.hunkId === hunkId)
+    if (hunk) {
+      hunk.draftComment = target.value
+      commentDrafts.set(draftKey(currentDoc.worktreePath, hunkId), target.value)
+      persistDraftsSoon()
+    }
+    updateMentionChips(hunkId, target.value)
+    syncMentionForTextarea(target)
+  })
+
+  root.addEventListener('keyup', (ev) => {
+    const target = ev.target as HTMLTextAreaElement | null
+    if (!target || !(target instanceof HTMLTextAreaElement) || !target.dataset.commentInput) return
+    if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'Home' || ev.key === 'End') {
+      syncMentionForTextarea(target)
+    }
+  })
+
+  root.addEventListener('change', (ev) => {
+    const target = ev.target as HTMLInputElement | HTMLSelectElement | null
+    if (!target) return
+    if (target instanceof HTMLSelectElement && target.hasAttribute('data-sync-platform-select')) {
+      hydratePlatformDraft(target.value)
+      renderSyncModal()
+      return
+    }
+    if (target instanceof HTMLSelectElement && target.hasAttribute('data-sync-cookie-mode')) {
+      syncCookieModeDraft = target.value === 'inline' ? 'inline' : 'file'
+      renderSyncModal()
+      return
+    }
+    if (target instanceof HTMLInputElement && target.dataset.syncFile) {
+      if (target.checked) syncSelectedFiles.add(target.dataset.syncFile)
+      else syncSelectedFiles.delete(target.dataset.syncFile)
+      renderSyncModal()
+      return
+    }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-sync-allow-delete')) {
+      syncAllowDelete = target.checked
+      renderSyncModal()
+      return
+    }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-sync-merge-after')) {
+      syncMergeAfter = target.checked
+      return
+    }
+    if (target instanceof HTMLInputElement && target.dataset.selectHunk) {
+      if (target.checked) selectedHunkIds.add(target.dataset.selectHunk)
+      else selectedHunkIds.delete(target.dataset.selectHunk)
+      renderGlobalBar()
+      const card = root.querySelector(`[data-hunk-card="${CSS.escape(target.dataset.selectHunk)}"]`)
+      card?.classList.toggle('batch-selected', target.checked)
+      return
+    }
+    if (target instanceof HTMLInputElement && target.dataset.selectImg) {
+      if (target.checked) selectedImageIds.add(target.dataset.selectImg)
+      else selectedImageIds.delete(target.dataset.selectImg)
+      renderGlobalBar()
+      const card = root.querySelector(`[data-image-card="${CSS.escape(target.dataset.selectImg)}"]`)
+      card?.classList.toggle('batch-selected', target.checked)
+      return
+    }
+    if (target instanceof HTMLSelectElement && target.dataset.runner) {
+      composerRunner.set(target.dataset.runner, target.value)
+    } else if (target instanceof HTMLInputElement && target.dataset.structural) {
+      if (target.checked) composerStructural.add(target.dataset.structural)
+      else composerStructural.delete(target.dataset.structural)
+    }
+  })
+
+  window.addEventListener('keydown', (ev) => {
+    const target = ev.target as HTMLElement | null
+
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-custom-base-input')) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault()
+        const btn = comparePopoverEl?.querySelector('button[data-action="apply-custom-base"]') as HTMLElement | null
+        if (btn) void handleAction(btn)
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault()
+        closeCompareMenu()
+      }
+      return
+    }
+
+    if (ev.key === 'Escape' && openCompareMenu) {
+      ev.preventDefault()
+      closeCompareMenu()
+      return
+    }
+
+    if (ev.key === 'Escape' && showSyncModal) {
+      ev.preventDefault()
+      showSyncModal = false
+      renderSyncModal()
+      return
+    }
+
+    if (target instanceof HTMLTextAreaElement && target.hasAttribute('data-global-input')) {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+        ev.preventDefault()
+        const btn = root.querySelector('button[data-action="dispatch-global"]') as HTMLElement | null
+        if (btn) void handleAction(btn)
+      }
+      return
+    }
+
+    if (target instanceof HTMLTextAreaElement && target.dataset.inlineEdit) {
+      const id = target.dataset.inlineEdit
+      if ((ev.metaKey || ev.ctrlKey) && (ev.key.toLowerCase() === 's' || ev.key === 'Enter')) {
+        ev.preventDefault()
+        void saveInlineEdit(id)
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault()
+        cancelInlineEdit(id)
+      }
+      return
+    }
+
+    if (target instanceof HTMLTextAreaElement && target.dataset.commentInput) {
+      const id = target.dataset.commentInput
+      if (mentionState?.hunkId === id && mentionPopoverEl && !mentionPopoverEl.hidden && !ev.isComposing) {
+        const matches = filterMentionBots(mentionState.query)
+        if (ev.key === 'ArrowDown' && matches.length > 0) {
+          ev.preventDefault()
+          mentionState.activeIdx = (mentionState.activeIdx + 1) % matches.length
+          renderMentionPopover(target)
+          return
+        }
+        if (ev.key === 'ArrowUp' && matches.length > 0) {
+          ev.preventDefault()
+          mentionState.activeIdx = (mentionState.activeIdx - 1 + matches.length) % matches.length
+          renderMentionPopover(target)
+          return
+        }
+        if ((ev.key === 'Enter' || ev.key === 'Tab') && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && matches.length > 0) {
+          ev.preventDefault()
+          applyMentionSelection(matches[mentionState.activeIdx] ?? matches[0])
+          return
+        }
+        if (ev.key === 'Escape') {
+          ev.preventDefault()
+          closeMentionPopover()
+          return
+        }
+      }
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+        ev.preventDefault()
+        closeMentionPopover()
+        const btn = root.querySelector(
+          `button[data-action="dispatch-refine"][data-hunk="${CSS.escape(id)}"]`
+        ) as HTMLElement | null
+        if (btn) void handleAction(btn)
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault()
+        closeMentionPopover()
+        openComposerIds.delete(id)
+        render()
+      }
+      return
+    }
+
+    if (ev.key === 'Escape' && commentPopoverEl && !commentPopoverEl.hidden) {
+      hideCommentPopover()
+      return
+    }
+    if ((ev.key === 'Enter' || ev.key === ' ') && target instanceof HTMLElement && target.matches('mark[data-cmt]')) {
+      ev.preventDefault()
+      showCommentPopover((target.dataset.cmt || '').split(' '), target)
+      return
+    }
+    if (ev.key === 'Escape' && shortcutsPopoverEl && !shortcutsPopoverEl.hidden) {
+      toggleShortcuts(false)
+      return
+    }
+
+    const isField =
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'SELECT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.isContentEditable)
+    if (isField || ev.metaKey || ev.ctrlKey || ev.altKey || !currentDoc) return
+
+    if (ev.key === '?') {
+      ev.preventDefault()
+      toggleShortcuts()
+      return
+    }
+
+    const vis = filterHunks(currentDoc)
+    if (vis.length === 0) return
+    const curIdx = vis.findIndex((h) => h.hunkId === focusedHunkId)
+    const key = ev.key.toLowerCase()
+
+    if (key === 'j' || key === 'k') {
+      ev.preventDefault()
+      let nextIdx: number
+      if (curIdx < 0) nextIdx = 0
+      else nextIdx = key === 'j' ? Math.min(vis.length - 1, curIdx + 1) : Math.max(0, curIdx - 1)
+      setFocusedHunk(vis[nextIdx].hunkId, { scroll: true, sync: 'auto' })
+      return
+    }
+    if (!focusedHunkId) return
+    if (key === 'a') {
+      ev.preventDefault()
+      const h = currentDoc.hunks.find((x) => x.hunkId === focusedHunkId)
+      if (h) void setStatus(h.hunkId, h.status === 'accepted' ? 'pending' : 'accepted')
+    } else if (key === 'r') {
+      ev.preventDefault()
+      const h = currentDoc.hunks.find((x) => x.hunkId === focusedHunkId)
+      if (h) void setStatus(h.hunkId, h.status === 'reverted' ? 'pending' : 'reverted')
+    } else if (key === 'c') {
+      ev.preventDefault()
+      const btn = root.querySelector(
+        `button[data-action="toggle-composer"][data-hunk="${CSS.escape(focusedHunkId)}"]`
+      ) as HTMLElement | null
+      if (btn) void handleAction(btn)
+    } else if (key === 'e') {
+      ev.preventDefault()
+      startInlineEdit(focusedHunkId)
+    } else if (key === 'p') {
+      ev.preventDefault()
+      setFocusedHunk(focusedHunkId, { sync: 'force' })
+    }
+  })
+
+  session = await startReviewSession()
+  await hydrateCommentDrafts()
+  currentDoc = session.value
+  applyCommentDrafts(currentDoc)
+  if (currentDoc.hunks.length > 0) {
+    focusedHunkId = (currentDoc.hunks.find((h) => h.status === 'pending') ?? currentDoc.hunks[0]).hunkId
+  }
+  render()
+
+  session.onReplace((nextDoc) => {
+    applyCommentDrafts(nextDoc)
+    currentDoc = nextDoc
+    render()
+  })
+
+  if (currentDoc.worktreePath) {
+    syncWorktreeWatcher(currentDoc.worktreePath, Boolean(currentDoc.isReadOnly))
+    // Always sync stale snapshots immediately on boot (e.g. commits or replaced images made while tab was closed or before plugin upgrade)
+    void orca.plugin
+      .request('studio.refreshSession', {
+        worktreePath: currentDoc.worktreePath,
+        preserveDecisions: true
+      })
+      .then((res) => {
+        if (!currentDoc || res.document.worktreePath !== currentDoc.worktreePath) return
+        const prevFp = currentDoc.worktreeFingerprint
+        const prevHunks = currentDoc.hunks.length
+        const prevImgs = currentDoc.imageChanges?.length ?? 0
+        applyCommentDrafts(res.document)
+        currentDoc = res.document
+        applyIncomingJobs(res.jobs)
+        if (!focusedHunkId || !currentDoc.hunks.some((h) => h.hunkId === focusedHunkId)) {
+          focusedHunkId =
+            (currentDoc.hunks.find((h) => h.status === 'pending') ?? currentDoc.hunks[0])?.hunkId ?? null
+        }
+        imageAssetsCache.clear()
+        render()
+        if (
+          prevFp !== currentDoc.worktreeFingerprint ||
+          prevHunks !== currentDoc.hunks.length ||
+          prevImgs !== (currentDoc.imageChanges?.length ?? 0)
+        ) {
+          const imgCount = currentDoc.imageChanges?.length ?? 0
+          showToast(
+            `已同步工作树最新改动（${currentDoc.hunks.length} 处文字改动` +
+              (imgCount > 0 ? `，${imgCount} 张图片变化` : '') +
+              '）'
+          )
+        }
+      })
+      .catch(() => {
+        // Fallback: load jobs directly if refresh failed transiently
+        void orca.plugin
+          .request('studio.getJobs', { worktreePath: currentDoc!.worktreePath })
+          .then((jr) => {
+            applyIncomingJobs(jr.jobs)
+            render()
+          })
+          .catch(() => {})
+      })
+    const first = currentDoc.hunks.find((h) => h.hunkId === focusedHunkId)
+    if (first) void syncHunkToPdf(first, { forceJump: true })
+    else void ensurePdfLoaded(false)
+  }
+
+  orca.plugin.on('studio.jobsUpdated', (ev) => {
+    if (!currentDoc || ev.worktreePath !== currentDoc.worktreePath) return
+    applyIncomingJobs(ev.jobs)
+    render()
+  })
+
+  window.addEventListener('beforeunload', () => {
+    syncWorktreeWatcher(null)
+    if (activeJobPollTimer !== null) {
+      window.clearInterval(activeJobPollTimer)
+      activeJobPollTimer = null
+    }
+  })
+
+  orca.plugin.on('studio.sessionUpdated', (ev) => {
+    if (!currentDoc || ev.worktreePath !== currentDoc.worktreePath) return
+    const prevImgSig = (currentDoc.imageChanges ?? []).map((x) => `${x.imageId}:${x.contentHash}`).join('|')
+    const nextImgSig = (ev.document.imageChanges ?? []).map((x) => `${x.imageId}:${x.contentHash}`).join('|')
+    if (prevImgSig !== nextImgSig) imageAssetsCache.clear()
+    applyCommentDrafts(ev.document)
+    currentDoc = ev.document
+    render()
+    if (ev.autoSynced) {
+      const reopened = ev.document.hunks.filter((h) => h.reopenedAfterEdit).length
+      const imgCount = ev.document.imageChanges?.length ?? 0
+      const suffix = reopened > 0 ? `，其中 ${reopened} 处已采纳块被修改已标为待复核` : ''
+      const imgPart = imgCount > 0 ? `、${imgCount} 张图片变化` : ''
+      showToast(`检测到外部新改动，已自动同步（共 ${ev.document.hunks.length} 处文字改动${imgPart}${suffix}）`)
+    }
+  })
+
+  orca.plugin.on('studio.pdfUpdated', (ev) => {
+    if (!currentDoc || ev.worktreePath !== currentDoc.worktreePath) return
+    currentDoc.cleanPdfPath = ev.cleanPdfPath
+    currentDoc.diffPdfPath = ev.diffPdfPath
+    pdfMatchCache.clear()
+    if (paneMode !== 'review-only' && pdfKind !== 'original') void ensurePdfLoaded(true)
+  })
+
+  orca.plugin.on('studio.originalPdfUpdated', (ev) => {
+    if (!currentDoc || ev.worktreePath !== currentDoc.worktreePath) return
+    originalBuilding = false
+    if (!ev.ok || !ev.originalPdfPath) {
+      if (pdfKind === 'original') void pdfViewer?.showMessage(ev.summary || '原稿 PDF 编译失败。')
+      showToast(ev.summary || '原稿 PDF 编译失败。', 'error')
+      return
+    }
+    currentDoc.originalPdfPath = ev.originalPdfPath
+    commentMarksForPath = null
+    if (pdfKind === 'original' && paneMode !== 'review-only') void ensurePdfLoaded(true)
+  })
+
+  void loadComments()
+  void ensureBotsLoaded()
+}
+
+void boot()

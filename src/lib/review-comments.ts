@@ -1,0 +1,315 @@
+import { execFile } from 'node:child_process'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { promisify } from 'node:util'
+import type { CommentPdfMark, ReviewComment, ReviewDocument } from '../types'
+
+const execFileAsync = promisify(execFile)
+
+const TEX_PATH = ['/opt/homebrew/bin', '/Library/TeX/texbin', '/usr/local/bin', '/usr/bin', '/bin']
+
+function texEnv(): NodeJS.ProcessEnv {
+  const cur = (process.env.PATH || '').split(':').filter(Boolean)
+  return { ...process.env, PATH: [...new Set([...TEX_PATH, ...cur])].join(':') }
+}
+
+async function git(cwd: string, args: string[], maxBuffer = 32 * 1024 * 1024): Promise<string> {
+  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], { timeout: 20_000, maxBuffer })
+  return stdout
+}
+
+/* ----------------------------------------------------------- comments.json */
+
+type RawThread = {
+  anchor?: {
+    file?: string
+    line_start?: number
+    line_end?: number
+    col_start?: number
+    col_end?: number
+    text?: string
+    line_context?: string
+  }
+  messages?: {
+    content?: string
+    timestamp?: number
+    user?: { first_name?: string; last_name?: string; email?: string }
+  }[]
+  resolved?: boolean
+}
+
+/**
+ * The sync script writes review_history/comments.json into the main checkout; the
+ * revision worktree may carry an older copy. Use whichever is newest.
+ */
+export async function findCommentsFile(worktreePath: string): Promise<string | null> {
+  const candidates = new Set<string>([path.join(worktreePath, 'review_history', 'comments.json')])
+  try {
+    const list = await git(worktreePath, ['worktree', 'list', '--porcelain'])
+    for (const m of list.matchAll(/^worktree (.+)$/gm)) {
+      candidates.add(path.join(m[1].trim(), 'review_history', 'comments.json'))
+    }
+  } catch {
+    // not a git checkout; only the local copy applies
+  }
+  let best: { p: string; t: number } | null = null
+  for (const p of candidates) {
+    try {
+      const t = fs.statSync(p).mtimeMs
+      if (!best || t > best.t) best = { p, t }
+    } catch {
+      // missing
+    }
+  }
+  return best?.p ?? null
+}
+
+function lineStartsOf(text: string): number[] {
+  const starts = [0]
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) starts.push(i + 1)
+  return starts
+}
+
+function authorName(u?: { first_name?: string; last_name?: string; email?: string }): string {
+  const name = [u?.first_name, u?.last_name].filter(Boolean).join(' ').trim()
+  return name || u?.email?.split('@')[0] || '协作者'
+}
+
+/** Find the anchor in the base revision: exact position first, else the nearest exact match. */
+function locateInText(
+  text: string,
+  starts: number[],
+  a: NonNullable<RawThread['anchor']>
+): { start: number; end: number; located: boolean } {
+  const ls = Math.max(1, a.line_start ?? 1)
+  const cs = Math.max(1, a.col_start ?? 1)
+  const expected = (starts[ls - 1] ?? 0) + cs - 1
+  const needle = a.text ?? ''
+  if (!needle) return { start: expected, end: expected + 1, located: false }
+  if (text.startsWith(needle, expected)) return { start: expected, end: expected + needle.length, located: true }
+
+  let bestIdx = -1
+  let from = 0
+  while (true) {
+    const idx = text.indexOf(needle, from)
+    if (idx < 0) break
+    if (bestIdx < 0 || Math.abs(idx - expected) < Math.abs(bestIdx - expected)) bestIdx = idx
+    from = idx + 1
+  }
+  // Very short anchors (a single symbol) only count when they stay close to the original spot
+  if (bestIdx >= 0 && (needle.length >= 6 || Math.abs(bestIdx - expected) < 400)) {
+    return { start: bestIdx, end: bestIdx + needle.length, located: true }
+  }
+  return { start: expected, end: expected + needle.length, located: false }
+}
+
+export async function loadReviewComments(
+  doc: ReviewDocument
+): Promise<{ sourcePath: string | null; comments: ReviewComment[] }> {
+  const sourcePath = await findCommentsFile(doc.worktreePath)
+  if (!sourcePath) return { sourcePath: null, comments: [] }
+  let raw: Record<string, RawThread>
+  try {
+    raw = JSON.parse(fs.readFileSync(sourcePath, 'utf8')) as Record<string, RawThread>
+  } catch {
+    return { sourcePath, comments: [] }
+  }
+
+  const texDir = path.posix.dirname(doc.mainTex.replace(/\\/g, '/'))
+  const fileCache = new Map<string, { text: string; starts: number[] } | null>()
+  const readBase = async (repoRel: string) => {
+    if (fileCache.has(repoRel)) return fileCache.get(repoRel)!
+    let entry: { text: string; starts: number[] } | null = null
+    try {
+      const text = await git(doc.worktreePath, ['show', `${doc.baseCommit}:${repoRel}`])
+      entry = { text, starts: lineStartsOf(text) }
+    } catch {
+      entry = null
+    }
+    fileCache.set(repoRel, entry)
+    return entry
+  }
+
+  const comments: ReviewComment[] = []
+  for (const [id, th] of Object.entries(raw)) {
+    if (!th || th.resolved) continue
+    const a = th.anchor
+    if (!a?.file) continue
+    const repoRel = texDir && texDir !== '.' ? path.posix.join(texDir, a.file) : a.file
+    const base = await readBase(repoRel)
+    const messages = (th.messages ?? [])
+      .filter((m) => m.content)
+      .map((m) => ({ author: authorName(m.user), content: String(m.content), timestamp: m.timestamp ?? 0 }))
+    if (messages.length === 0) continue
+
+    let start = 0
+    let end = 0
+    let located = false
+    let lineStart = a.line_start ?? 1
+    let lineEnd = a.line_end ?? lineStart
+    let colStart = a.col_start ?? 1
+    let colEnd = a.col_end ?? colStart
+    let lineText = a.line_context ?? ''
+    if (base) {
+      const r = locateInText(base.text, base.starts, a)
+      start = r.start
+      end = Math.max(r.end, r.start + 1)
+      located = r.located
+      // Re-derive line/col from the resolved offset so SyncTeX gets the true line
+      let li = 0
+      while (li + 1 < base.starts.length && base.starts[li + 1] <= start) li++
+      lineStart = li + 1
+      colStart = start - base.starts[li] + 1
+      let le = li
+      while (le + 1 < base.starts.length && base.starts[le + 1] <= end - 1) le++
+      lineEnd = le + 1
+      colEnd = end - base.starts[le]
+      lineText = base.text.slice(base.starts[li], (base.starts[li + 1] ?? base.text.length + 1) - 1)
+    }
+
+    const c: ReviewComment = {
+      id,
+      file: repoRel,
+      lineStart,
+      lineEnd,
+      colStart,
+      colEnd,
+      text: a.text ?? '',
+      lineText,
+      located,
+      messages
+    }
+
+    if (base) {
+      for (const h of doc.hunks) {
+        if (h.file !== repoRel || h.oldLines <= 0) continue
+        const hStart = base.starts[h.oldStart - 1] ?? 0
+        const nextLine = base.starts[h.oldStart - 1 + h.oldLines]
+        const hEnd = nextLine !== undefined ? nextLine - 1 : base.text.length
+        if (start < hEnd && end > hStart) {
+          c.hunkId = h.hunkId
+          c.hunkOldStart = Math.max(start, hStart) - hStart
+          c.hunkOldEnd = Math.min(end, hEnd) - hStart
+          break
+        }
+      }
+    }
+    comments.push(c)
+  }
+  comments.sort((x, y) => x.file.localeCompare(y.file) || x.lineStart - y.lineStart || x.colStart - y.colStart)
+  return { sourcePath, comments }
+}
+
+/* ------------------------------------------------------ original-text PDF */
+
+export function originalBuildRoot(doc: ReviewDocument): string {
+  return path.join(os.tmpdir(), 'latex-revise-studio', `${doc.paperSlug}-${doc.baseCommit.slice(0, 12)}`)
+}
+
+export function originalPdfTarget(doc: ReviewDocument): string {
+  return path.join(doc.revisionsDir, doc.round, 'outputs', `${doc.iterationTag}_original.pdf`)
+}
+
+function originalBuildPaths(doc: ReviewDocument) {
+  const root = originalBuildRoot(doc)
+  const texRel = doc.mainTex.replace(/\\/g, '/')
+  const texDir = path.join(root, 'src', path.posix.dirname(texRel))
+  const mainFile = path.posix.basename(texRel)
+  const outDir = path.join(texDir, '_build')
+  const pdf = path.join(outDir, mainFile.replace(/\.tex$/, '.pdf'))
+  return { root, texDir, mainFile, outDir, pdf, stamp: path.join(root, 'BASE') }
+}
+
+export function originalPdfIsFresh(doc: ReviewDocument): boolean {
+  const p = originalBuildPaths(doc)
+  try {
+    return (
+      fs.existsSync(originalPdfTarget(doc)) &&
+      fs.existsSync(p.pdf) &&
+      fs.readFileSync(p.stamp, 'utf8').trim() === doc.baseCommit
+    )
+  } catch {
+    return false
+  }
+}
+
+/** Compile the manuscript exactly as it was at the base commit, with SyncTeX for comment lookup. */
+export async function buildOriginalPdf(
+  doc: ReviewDocument
+): Promise<{ ok: boolean; pdfPath: string | null; summary: string }> {
+  const p = originalBuildPaths(doc)
+  fs.rmSync(p.root, { recursive: true, force: true })
+  fs.mkdirSync(path.join(p.root, 'src'), { recursive: true })
+  const tarPath = path.join(p.root, 'base.tar')
+  await execFileAsync('git', ['-C', doc.worktreePath, 'archive', '--format=tar', '-o', tarPath, doc.baseCommit], {
+    timeout: 60_000
+  })
+  await execFileAsync('tar', ['-xf', tarPath, '-C', path.join(p.root, 'src')], { timeout: 60_000 })
+  fs.rmSync(tarPath, { force: true })
+
+  let log = ''
+  try {
+    const r = await execFileAsync(
+      'latexmk',
+      ['-pdf', '-synctex=1', '-interaction=nonstopmode', `-outdir=${p.outDir}`, p.mainFile],
+      { cwd: p.texDir, env: texEnv(), timeout: 300_000, maxBuffer: 16 * 1024 * 1024 }
+    )
+    log = `${r.stdout}\n${r.stderr}`
+  } catch (err) {
+    // latexmk exits non-zero on warnings it cannot resolve; the PDF may still be fine
+    log = err instanceof Error ? err.message : String(err)
+  }
+  if (!fs.existsSync(p.pdf)) {
+    return { ok: false, pdfPath: null, summary: `原稿编译失败：${log.slice(-400)}` }
+  }
+  const target = originalPdfTarget(doc)
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  fs.copyFileSync(p.pdf, target)
+  fs.writeFileSync(p.stamp, doc.baseCommit, 'utf8')
+  return { ok: true, pdfPath: target, summary: `原稿 PDF 已生成（${doc.baseCommit.slice(0, 7)}）` }
+}
+
+export async function locateCommentsInOriginal(
+  doc: ReviewDocument,
+  comments: ReviewComment[],
+  pythonBin: string,
+  helperScript: string
+): Promise<CommentPdfMark[]> {
+  const p = originalBuildPaths(doc)
+  const pdfPath = originalPdfTarget(doc)
+  if (!fs.existsSync(pdfPath) || comments.length === 0) return []
+  const texRel = doc.mainTex.replace(/\\/g, '/')
+  const hasSynctex = fs.existsSync(p.pdf)
+  const items = comments
+    .filter((c) => c.file === texRel)
+    .map((c) => ({
+      id: c.id,
+      line: c.lineStart,
+      colStart: c.colStart,
+      colEnd: c.colEnd,
+      text: c.text,
+      lineText: c.lineText
+    }))
+  const payloadPath = path.join(os.tmpdir(), `lrs-locate-${process.pid}-${Date.now()}.json`)
+  fs.writeFileSync(
+    payloadPath,
+    JSON.stringify({
+      synctexPdf: hasSynctex ? p.pdf : null,
+      texPath: hasSynctex ? path.join(p.texDir, p.mainFile) : null,
+      items
+    }),
+    'utf8'
+  )
+  try {
+    const { stdout } = await execFileAsync(pythonBin, [helperScript, 'locate', pdfPath, payloadPath], {
+      env: texEnv(),
+      timeout: 90_000,
+      maxBuffer: 8 * 1024 * 1024
+    })
+    const res = JSON.parse(stdout) as { ok: boolean; marks?: CommentPdfMark[] }
+    return (res.marks ?? []).map((m) => ({ id: m.id, page: m.page, rects: m.rects }))
+  } finally {
+    fs.rmSync(payloadPath, { force: true })
+  }
+}

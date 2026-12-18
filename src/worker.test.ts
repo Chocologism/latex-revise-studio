@@ -1,0 +1,618 @@
+import { execFileSync } from 'node:child_process'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import {
+  buildRefinementPrompt,
+  extractChatIdFromSendResult,
+  extractMentionedBots,
+  selectExistingHunkChat,
+  selectOrcaBotFromList
+} from './lib/refinement-runner'
+import type { ReviewDocument, ReviewHunk } from './types'
+import * as main from './worker'
+
+function createSyntheticWorktree(): { root: string; repo: string; wt: string; revDir: string } {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'latex-revise-studio-test-'))
+  const repo = path.join(root, 'demo_paper')
+  const wt = path.join(root, 'demo_paper-wt-R1')
+  const revDir = path.join(root, 'demo_paper-revisions')
+  fs.mkdirSync(path.join(repo, 'source'), { recursive: true })
+  fs.mkdirSync(path.join(revDir, 'R1', 'outputs'), { recursive: true })
+
+  fs.writeFileSync(
+    path.join(repo, 'source', 'main.tex'),
+    ['\\documentclass{article}', '\\begin{document}', 'Old wording here.', '\\end{document}', ''].join('\n'),
+    'utf8'
+  )
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
+  const baseSha = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
+  fs.writeFileSync(
+    path.join(wt, 'source', 'main.tex'),
+    ['\\documentclass{article}', '\\begin{document}', 'Improved academic wording here.', '\\end{document}', ''].join(
+      '\n'
+    ),
+    'utf8'
+  )
+  execFileSync('git', ['-C', wt, 'add', '-A'])
+  execFileSync('git', ['-C', wt, 'commit', '-q', '-m', 'R1.1 draft'])
+
+  fs.writeFileSync(
+    path.join(revDir, 'R1', 'outputs', 'R1.1_changelog.md'),
+    `# Revision Change Log — R1.1\n\n- **Base Commit**: \`${baseSha}\` → **Draft Commit**: \`HEAD\`\n\n## 3. Full Item-by-Item Traceability Table\n\n| ID | Author | Source | Status | Modified Span (\`source/main.tex\`) | Summary of Change / Rationale |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n| \`R1-C01\` | 导师 | PDF p.1 | \`applied\` | \`L3\` | 改进学术措辞。 |\n`,
+    'utf8'
+  )
+
+  return { root, repo, wt, revDir }
+}
+
+test('worker discovers worktree, generates clean git-excluded review json, and reverts/re-applies a single hunk', async () => {
+  const { root, wt } = createSyntheticWorktree()
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
+    results: {
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-demo',
+            kind: 'worktree',
+            name: 'demo_paper-wt-R1',
+            path: wt,
+            branch: 'revise/R1',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    },
+    settings: {
+      botNameOrId: 'Revision Bot',
+      runnerMode: 'orca-bot',
+      maxConcurrency: 3,
+      manuscriptsRoot: root
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    const disc = await worker.request('studio.discover')
+    assert.ok(disc.worktrees.some((w) => w.paperSlug === 'demo_paper'))
+
+    const opened = await worker.request('studio.openReview', { worktreePath: wt })
+    assert.equal(opened.opened, true)
+    assert.equal(opened.document.hunks.length, 1)
+    assert.equal(opened.document.hunks[0].feedbackItems[0].id, 'R1-C01')
+
+    // Ensure generated .revise-review.json does NOT dirty git status!
+    const gitStat = execFileSync('git', ['-C', wt, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
+    assert.equal(gitStat, '')
+
+    // Revert just H01 back to main
+    const rev = await worker.request('studio.setHunkStatus', {
+      worktreePath: wt,
+      hunkId: 'H01',
+      status: 'reverted'
+    })
+    assert.equal(rev.ok, true)
+    assert.ok(fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8').includes('Old wording here.'))
+
+    // Un-revert H01 back to accepted
+    const acc = await worker.request('studio.setHunkStatus', {
+      worktreePath: wt,
+      hunkId: 'H01',
+      status: 'accepted'
+    })
+    assert.equal(acc.ok, true)
+    assert.ok(
+      fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8').includes('Improved academic wording here.')
+    )
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('selects remote paired-server Bot metadata and builds self-contained remote prompt', () => {
+  const picked = selectOrcaBotFromList(
+    [
+      {
+        id: '11111111-1111-4111-8111-111111111111',
+        name: 'Revision Bot',
+        server: { name: '100.64.0.10', on: '100.64.0.10' }
+      },
+      { id: '22222222-2222-4222-8222-222222222222', name: 'Helper Bot' }
+    ],
+    'Revision Bot'
+  )
+  assert.ok(picked)
+  assert.equal(picked?.id, '11111111-1111-4111-8111-111111111111')
+  assert.equal(picked?.serverOn, '100.64.0.10')
+
+  const doc = {
+    schemaVersion: 1,
+    worktreePath: '/tmp/wt',
+    revisionsDir: '/tmp/rev',
+    paperSlug: 'demo',
+    round: 'R1',
+    iterationTag: 'R1.1',
+    branch: 'revise/R1',
+    baseCommit: 'aaa',
+    headCommit: 'bbb',
+    mainTex: 'source/main.tex',
+    cleanPdfPath: null,
+    diffPdfPath: null,
+    changelogPath: null,
+    generatedAt: 1,
+    hunks: [],
+    unmatchedDecisions: [],
+    verifyWithAdvisor: []
+  } as ReviewDocument
+  const hunk = {
+    hunkId: 'H01',
+    file: 'source/main.tex',
+    oldStart: 10,
+    oldLines: 1,
+    newStart: 10,
+    newLines: 1,
+    oldText: 'Old sentence.',
+    newText: 'New sentence.',
+    contextBefore: '',
+    contextAfter: '',
+    wordDiff: [],
+    status: 'pending',
+    feedbackItems: [],
+    needsDecision: false,
+    draftComment: ''
+  } as ReviewHunk
+
+  const remotePrompt = buildRefinementPrompt(doc, hunk, '更精炼', '/tmp/p.json', false, true)
+  assert.ok(remotePrompt.includes('直接在本条回复中只输出一个合法 JSON 对象'))
+  assert.ok(!remotePrompt.includes('/tmp/p.json'))
+})
+
+test('studio.editHunkText patches .tex directly, shifts downstream line numbers, and handles reverted hunks', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'latex-revise-studio-edit-'))
+  const repo = path.join(root, 'demo_paper')
+  const wt = path.join(root, 'demo_paper-wt-R1')
+  const revDir = path.join(root, 'demo_paper-revisions')
+  fs.mkdirSync(path.join(repo, 'source'), { recursive: true })
+  fs.mkdirSync(path.join(revDir, 'R1', 'outputs'), { recursive: true })
+
+  fs.writeFileSync(
+    path.join(repo, 'source', 'main.tex'),
+    [
+      '\\documentclass{article}',
+      '\\begin{document}',
+      'First old paragraph.',
+      'Context line 1.',
+      'Context line 2.',
+      'Context line 3.',
+      'Context line 4.',
+      'Context line 5.',
+      'Context line 6.',
+      'Context line 7.',
+      'Second old paragraph.',
+      '\\end{document}',
+      ''
+    ].join('\n'),
+    'utf8'
+  )
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
+  const baseSha = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
+  fs.writeFileSync(
+    path.join(wt, 'source', 'main.tex'),
+    [
+      '\\documentclass{article}',
+      '\\begin{document}',
+      'First bot paragraph.',
+      'Context line 1.',
+      'Context line 2.',
+      'Context line 3.',
+      'Context line 4.',
+      'Context line 5.',
+      'Context line 6.',
+      'Context line 7.',
+      'Second bot paragraph.',
+      '\\end{document}',
+      ''
+    ].join('\n'),
+    'utf8'
+  )
+  execFileSync('git', ['-C', wt, 'add', '-A'])
+  execFileSync('git', ['-C', wt, 'commit', '-q', '-m', 'R1.1 draft'])
+  fs.writeFileSync(
+    path.join(revDir, 'R1', 'outputs', 'R1.1_changelog.md'),
+    `# Revision Change Log — R1.1\n\n- **Base Commit**: \`${baseSha}\` → **Draft Commit**: \`HEAD\`\n`,
+    'utf8'
+  )
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    },
+    settings: {
+      botNameOrId: 'Revision Bot',
+      runnerMode: 'orca-bot',
+      maxConcurrency: 3,
+      manuscriptsRoot: root
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    const opened = await worker.request('studio.openReview', { worktreePath: wt })
+    assert.equal(opened.document.hunks.length, 2)
+    const initialH2Start = opened.document.hunks[1].newStart
+
+    // Direct inline edit of H01 expanding 1 line into 2 lines
+    const edited = await worker.request('studio.editHunkText', {
+      worktreePath: wt,
+      hunkId: 'H01',
+      newText: 'First user-tweaked paragraph.\nWith an added clarifying sentence.'
+    })
+    assert.equal(edited.ok, true)
+    assert.ok(edited.document)
+    assert.equal(edited.document!.hunks[0].newLines, 2)
+    assert.equal(edited.document!.hunks[1].newStart, initialH2Start + 1)
+    assert.ok(edited.document!.hunks[0].wordDiff.some((t) => t.kind === 'add' && t.text.includes('user-tweaked')))
+
+    const texAfterEdit = fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8')
+    assert.ok(texAfterEdit.includes('First user-tweaked paragraph.\nWith an added clarifying sentence.'))
+
+    // Reverting H01 after direct edit should cleanly restore main's original text
+    const rev1 = await worker.request('studio.setHunkStatus', {
+      worktreePath: wt,
+      hunkId: 'H01',
+      status: 'reverted'
+    })
+    assert.equal(rev1.ok, true)
+    assert.ok(fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8').includes('First old paragraph.'))
+
+    // Reverting H02 then directly editing H02 should patch from oldText and restore pending status
+    const rev2 = await worker.request('studio.setHunkStatus', {
+      worktreePath: wt,
+      hunkId: 'H02',
+      status: 'reverted'
+    })
+    assert.equal(rev2.ok, true)
+    const edit2 = await worker.request('studio.editHunkText', {
+      worktreePath: wt,
+      hunkId: 'H02',
+      newText: 'Second custom user paragraph.'
+    })
+    assert.equal(edit2.ok, true)
+    assert.equal(edit2.document!.hunks[1].status, 'pending')
+    assert.ok(fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8').includes('Second custom user paragraph.'))
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('recovers completed proposal from disk after worker idle-reap restart', async () => {
+  const { root, wt, revDir } = createSyntheticWorktree()
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    },
+    settings: {
+      botNameOrId: 'Revision Bot',
+      runnerMode: 'orca-bot',
+      maxConcurrency: 3,
+      manuscriptsRoot: root
+    }
+  })
+
+  // First boot creates the review json
+  const w1 = await mountWorker(main, { host })
+  await w1.request('studio.openReview', { worktreePath: wt })
+  await w1.deactivate()
+
+  // Simulate worker reaped while H01 was running, and Bot later finishing and writing proposal JSON to disk
+  const jobId = 'job_reaped_001'
+  const proposalsDir = path.join(revDir, 'R1', 'proposals')
+  fs.mkdirSync(proposalsDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(proposalsDir, `proposal_H01_${jobId}.json`),
+    JSON.stringify({
+      hunkId: 'H01',
+      proposedText: 'Recovered polished academic wording here.',
+      rationale: 'Bot finished after worker reap.',
+      warnings: []
+    }),
+    'utf8'
+  )
+
+  // Seed persisted storage with the legacy running job (without proposalPath)
+  const host2 = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    },
+    settings: {
+      botNameOrId: 'Revision Bot',
+      runnerMode: 'orca-bot',
+      maxConcurrency: 3,
+      manuscriptsRoot: root
+    },
+    storage: {
+      'reviseStudio.jobs.v1': [
+        {
+          jobId,
+          worktreePath: wt,
+          hunkId: 'H01',
+          file: 'source/main.tex',
+          comment: '更精炼一些',
+          runner: 'orca-bot',
+          structuralMode: false,
+          status: 'running',
+          createdAt: Date.now() - 300_000,
+          startedAt: Date.now() - 300_000
+        }
+      ]
+    }
+  })
+
+  const w2 = await mountWorker(main, { host: host2 })
+  try {
+    const res = await w2.request('studio.getJobs', { worktreePath: wt })
+    assert.equal(res.jobs.length, 1)
+    assert.equal(res.jobs[0].status, 'ready')
+    assert.equal(res.jobs[0].proposal?.proposedText, 'Recovered polished academic wording here.')
+
+    // Verify proposal was also synced into .revise-review.json
+    const reviewJson = JSON.parse(
+      fs.readFileSync(path.join(wt, 'R1.1.revise-review.json'), 'utf8')
+    ) as ReviewDocument
+    assert.equal(reviewJson.hunks[0].latestJobId, jobId)
+    assert.equal(reviewJson.hunks[0].latestProposal?.proposedText, 'Recovered polished academic wording here.')
+    assert.deepEqual(w2.refusals, [])
+  } finally {
+    await w2.deactivate()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('reuses open per-hunk Bot chat, ignores closed or other-paper chats, and builds follow-up prompt with unapplied proposal', () => {
+  const chats = [
+    {
+      id: 'home-chat',
+      title: 'Home',
+      lastActivityAt: 9000,
+      home: true,
+      closed: false
+    },
+    {
+      id: 'closed-h04',
+      title: "your owner's agent: 精修 H04 (main.tex)",
+      lastActivityAt: 8000,
+      lastAsked: '# 单块并行候选精修任务（demo_paper · R1.1 · H04）',
+      home: false,
+      closed: true
+    },
+    {
+      id: 'other-paper-h04',
+      title: "your owner's agent: 精修 H04 (main.tex)",
+      lastActivityAt: 7500,
+      lastAsked: '# 单块并行候选精修任务（OTHER_paper · R1.1 · H04）',
+      home: false,
+      closed: false
+    },
+    {
+      id: 'older-h04',
+      title: "your owner's agent: 精修 H04 (main.tex)",
+      lastActivityAt: 6000,
+      lastAsked: '# 单块并行候选精修任务（demo_paper · R1.1 · H04）',
+      home: false,
+      closed: false
+    },
+    {
+      id: 'newest-h04',
+      title: "your owner's agent: 精修 H04 (main.tex)",
+      lastActivityAt: 7000,
+      lastAsked: '# 继续精修同一改动块（demo_paper · R1.1 · H04）',
+      home: false,
+      closed: false
+    }
+  ]
+
+  // Picks newest open chat matching paperSlug + hunk subject
+  assert.equal(
+    selectExistingHunkChat(chats, {
+      hunkId: 'H04',
+      file: 'source/main.tex',
+      paperSlug: 'demo_paper',
+      subject: '精修 H04 (main.tex)'
+    }),
+    'newest-h04'
+  )
+
+  // Prefers explicitly bound chat if still open
+  assert.equal(
+    selectExistingHunkChat(chats, {
+      hunkId: 'H04',
+      file: 'source/main.tex',
+      paperSlug: 'demo_paper',
+      subject: '精修 H04 (main.tex)',
+      preferredChatId: 'older-h04'
+    }),
+    'older-h04'
+  )
+
+  // Ignores closed preferredChatId and falls back to open match
+  assert.equal(
+    selectExistingHunkChat(chats, {
+      hunkId: 'H04',
+      file: 'source/main.tex',
+      paperSlug: 'demo_paper',
+      subject: '精修 H04 (main.tex)',
+      preferredChatId: 'closed-h04'
+    }),
+    'newest-h04'
+  )
+
+  // Extracts chatId from orchestration send JSON responses
+  assert.equal(extractChatIdFromSendResult('{"ok":true,"result":{"chatId":"chat-123"}}'), 'chat-123')
+  assert.equal(extractChatIdFromSendResult('{"ok":true,"result":{"chat":{"id":"chat-456"}}}'), 'chat-456')
+
+  const doc = {
+    schemaVersion: 1,
+    worktreePath: '/tmp/wt',
+    revisionsDir: '/tmp/rev',
+    paperSlug: 'demo_paper',
+    round: 'R1',
+    iterationTag: 'R1.1',
+    branch: 'revise/R1',
+    baseCommit: 'aaa',
+    headCommit: 'bbb',
+    mainTex: 'source/main.tex',
+    cleanPdfPath: null,
+    diffPdfPath: null,
+    changelogPath: null,
+    generatedAt: 1,
+    hunks: [],
+    unmatchedDecisions: [],
+    verifyWithAdvisor: []
+  } as ReviewDocument
+
+  const hunk = {
+    hunkId: 'H04',
+    file: 'source/main.tex',
+    oldStart: 100,
+    oldLines: 1,
+    newStart: 100,
+    newLines: 1,
+    oldText: 'Original text.',
+    newText: 'Current worktree text.',
+    contextBefore: '',
+    contextAfter: '',
+    wordDiff: [],
+    status: 'pending',
+    feedbackItems: [],
+    needsDecision: false,
+    draftComment: '',
+    latestProposal: {
+      jobId: 'job_prev',
+      hunkId: 'H04',
+      comment: '第一轮意见',
+      runner: 'orca-bot',
+      structuralMode: false,
+      proposedText: 'Previous unapplied proposal text.',
+      rationale: '上一轮改写。',
+      warnings: [],
+      createdAt: 10
+    }
+  } as ReviewHunk
+
+  const followUp = buildRefinementPrompt(doc, hunk, '把最后一句语气改得更克制', '/tmp/p2.json', false, false, true)
+  assert.ok(followUp.includes('继续精修同一改动块'))
+  assert.ok(followUp.includes('Current worktree text.'))
+  assert.ok(followUp.includes('Previous unapplied proposal text.'))
+  assert.ok(followUp.includes('把最后一句语气改得更克制'))
+})
+
+test('extracts @mentioned collaborator Bots and injects exact Orca contact commands into prompt', () => {
+  const bots = [
+    {
+      id: 'self-bot',
+      name: 'Revision Bot',
+      agent: 'antigravity',
+      specialty: '论文返修'
+    },
+    {
+      id: 'figure-bot-id',
+      name: 'Figure Bot',
+      agent: 'codex',
+      specialty: '科研绘图与建模',
+      serverOn: 'compute-node',
+      serverName: 'compute-node'
+    },
+    {
+      id: 'helper-bot-id',
+      name: 'Helper Bot',
+      agent: 'antigravity',
+      specialty: '文献与格式辅助'
+    }
+  ]
+
+  const comment =
+    'caption 需要和 @Figure Bot 确认一下新版 Fig. 6 排版，也别忘了抄送 @Helper Bot，邮箱 test@example.edu 不是 bot，@Revision Bot 是自己。'
+  const mentioned = extractMentionedBots(comment, bots, 'self-bot')
+  assert.deepEqual(
+    mentioned.map((b) => b.id),
+    ['figure-bot-id', 'helper-bot-id']
+  )
+
+  const doc = {
+    schemaVersion: 1,
+    worktreePath: '/tmp/wt',
+    revisionsDir: '/tmp/rev',
+    paperSlug: 'demo_paper',
+    round: 'R1',
+    iterationTag: 'R1.1',
+    branch: 'revise/R1',
+    baseCommit: 'aaa',
+    headCommit: 'bbb',
+    mainTex: 'source/main.tex',
+    cleanPdfPath: null,
+    diffPdfPath: null,
+    changelogPath: null,
+    generatedAt: 1,
+    hunks: [],
+    unmatchedDecisions: [],
+    verifyWithAdvisor: []
+  } as ReviewDocument
+  const hunk = {
+    hunkId: 'H16',
+    file: 'source/main.tex',
+    oldStart: 517,
+    oldLines: 1,
+    newStart: 517,
+    newLines: 1,
+    oldText: 'Old',
+    newText: 'New',
+    contextBefore: '',
+    contextAfter: '',
+    wordDiff: [],
+    status: 'pending',
+    feedbackItems: [],
+    needsDecision: false,
+    draftComment: ''
+  } as ReviewHunk
+
+  const prompt = buildRefinementPrompt(doc, hunk, comment, '/tmp/p.json', false, false, false, mentioned)
+  assert.ok(prompt.includes('作者指定的协作 Bot'))
+  assert.ok(prompt.includes('orca orchestration send --on compute-node --to bot:figure-bot-id --type question'))
+  assert.ok(prompt.includes('orca orchestration send --to bot:helper-bot-id --type question'))
+  assert.ok(!prompt.includes('bot:self-bot'))
+
+  const followUp = buildRefinementPrompt(doc, hunk, comment, '/tmp/p2.json', false, false, true, mentioned)
+  assert.ok(followUp.includes('orca orchestration send --on compute-node --to bot:figure-bot-id --type question'))
+})

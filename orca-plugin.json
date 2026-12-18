@@ -1,0 +1,108 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "latex-revise-studio",
+  "name": "LaTeX Revise Studio",
+  "version": "0.2.0",
+  "description": "Wide-screen LaTeX diff review studio with multi-branch comparison, first-class image/PDF figure diffs, synced PDF preview, parallel Bot refinement with safe snapshots, and Overleaf/CSTCloud/USTC sync.",
+  "license": "MIT",
+  "repository": "https://github.com/Chocologism/latex-revise-studio",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "latex-revise-studio",
+        "title": "LaTeX 审阅台",
+        "icon": "file-text",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "revise-review-editor",
+        "title": "LaTeX 审阅台",
+        "extensions": [".revise-review.json"],
+        "entry": "src/editor/index.html",
+        "frame": "any",
+        "priority": "default"
+      }
+    ],
+    "commands": [
+      {
+        "id": "latex-revise-studio.openReview",
+        "title": "打开当前论文宽屏审阅台",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "botNameOrId",
+        "title": "默认并行精修 Bot（名称或 UUID）",
+        "description": "留评或全局派发精修时唤醒的 Orca Bot 名称或 UUID（留空则自动选择首个可用 Bot）。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如：Revision Bot 或 Bot UUID（留空自动选择）"
+      },
+      {
+        "key": "runnerMode",
+        "title": "后台精修执行引擎",
+        "description": "默认通过 Orca Bot 多会话并行执行；也可切换为本机 Claude Code 或 Codex 无头 CLI。",
+        "type": "string",
+        "default": "orca-bot",
+        "enum": ["orca-bot", "claude", "codex"],
+        "enumLabels": [
+          "Orca Bot 多会话并行（推荐）",
+          "Claude Code CLI（claude -p）",
+          "Codex CLI（codex exec）"
+        ]
+      },
+      {
+        "key": "maxConcurrency",
+        "title": "最大并行精修数",
+        "description": "同时在后台运行的候选精修任务上限（支持同一 .tex 文件内多处真并行）。",
+        "type": "integer",
+        "default": 3,
+        "minimum": 1,
+        "maximum": 6
+      },
+      {
+        "key": "manuscriptsRoot",
+        "title": "额外论文镜像根目录（可选）",
+        "description": "除 Orca 工作区列表外，额外扫描论文 Git 仓库与工作树的根目录（留空则自动扫描默认镜像目录）。",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/ResearchOS/03_Code_Mirrors/manuscripts"
+      },
+      {
+        "key": "syncPullScript",
+        "title": "科技云/Overleaf 只读拉取脚本路径（可选）",
+        "description": "同步到线上前强制先只读拉取线上最新版本与批注所用的脚本路径（留空则自动探测 ResearchOS 默认脚本）。",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/ResearchOS/01_Vault/90_Meta/Scripts/cstcloud_paper_sync.py"
+      },
+      {
+        "key": "cstcloudConfigPath",
+        "title": "已有论文同步配置文件（可选）",
+        "description": "自动读取已注册的论文项目链接与默认 Cookie 路径，免去重复填写。",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/.config/researchos/cstcloud_papers.json"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "secrets:own" },
+    { "kind": "notifications:show" }
+  ]
+}

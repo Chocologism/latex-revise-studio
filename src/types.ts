@@ -1,0 +1,412 @@
+export type HunkStatus = 'pending' | 'accepted' | 'reverted'
+
+export type RunnerMode = 'orca-bot' | 'claude' | 'codex'
+
+export type BaseRefMode = 'merge-base' | 'default-branch' | 'changelog' | 'custom'
+
+export type HunkSourceKind = 'changelog' | 'free-edit' | 'untracked'
+
+export type JobKind = 'hunk' | 'image' | 'global' | 'batch'
+
+export type AvailableBot = {
+  id: string
+  name: string
+  agent?: string
+  specialty?: string
+  paused?: boolean
+  serverOn?: string
+  serverName?: string
+}
+
+export type WordDiffSegment = {
+  kind: 'equal' | 'del' | 'add'
+  text: string
+}
+
+export type FeedbackMeta = {
+  id: string
+  author: string
+  source: string
+  status: string
+  rationale: string
+  needsDecision: boolean
+  decisionTag?: string
+  decisionDetail?: string
+  defaultHandling?: string
+  overrideHint?: string
+  verifyWithAdvisor?: string
+}
+
+export type ProposalCandidate = {
+  jobId: string
+  hunkId: string
+  comment: string
+  runner: RunnerMode
+  structuralMode: boolean
+  proposedText: string
+  rationale: string
+  warnings: string[]
+  createdAt: number
+  appliedAt?: number
+  discarded?: boolean
+}
+
+export type RefinementJobStatus = 'queued' | 'running' | 'ready' | 'applied' | 'failed' | 'cancelled'
+
+export type RefinementJob = {
+  jobId: string
+  worktreePath: string
+  hunkId: string
+  file: string
+  comment: string
+  runner: RunnerMode
+  structuralMode: boolean
+  status: RefinementJobStatus
+  createdAt: number
+  startedAt?: number
+  finishedAt?: number
+  error?: string
+  proposal?: ProposalCandidate
+  botChatSubject?: string
+  botChatId?: string
+  botChatBotId?: string
+  proposalPath?: string
+  replyRunId?: string
+  /** Extended job kinds for Phase 2/3 (defaults to 'hunk' when omitted) */
+  kind?: JobKind
+  snapshotId?: string
+  snapshotRef?: string
+  targetHunkIds?: string[]
+  targetImageFiles?: string[]
+  deltaSummary?: string
+}
+
+export type ReviewHunk = {
+  hunkId: string
+  file: string
+  oldStart: number
+  oldLines: number
+  newStart: number
+  newLines: number
+  oldText: string
+  newText: string
+  contextBefore: string
+  contextAfter: string
+  wordDiff: WordDiffSegment[]
+  status: HunkStatus
+  feedbackItems: FeedbackMeta[]
+  needsDecision: boolean
+  draftComment: string
+  latestJobId?: string
+  latestProposal?: ProposalCandidate
+  botChatId?: string
+  botChatBotId?: string
+  pdfPageHint?: number
+  /** Provenance & zero-omission change tracking */
+  sourceKind?: HunkSourceKind
+  isNewFile?: boolean
+  isDeletedFile?: boolean
+  contentHash?: string
+  /** Set true when a previously accepted hunk was edited externally and auto-reopened for review */
+  reopenedAfterEdit?: boolean
+}
+
+export type TexImageRef = {
+  file: string
+  line: number
+  snippet: string
+}
+
+export type ReviewImageChange = {
+  imageId: string
+  file: string
+  oldFile?: string
+  changeKind: 'added' | 'modified' | 'deleted' | 'renamed'
+  format: string
+  isUntracked?: boolean
+  oldSizeBytes?: number
+  newSizeBytes?: number
+  texRefs: TexImageRef[]
+  status: HunkStatus
+  contentHash?: string
+  reopenedAfterEdit?: boolean
+  draftComment: string
+  latestJobId?: string
+}
+
+export type ImageCompareAssets = {
+  ok: boolean
+  imageId: string
+  file: string
+  format: string
+  oldDataUrl?: string | null
+  newDataUrl?: string | null
+  diffDataUrl?: string | null
+  oldWidth?: number
+  oldHeight?: number
+  newWidth?: number
+  newHeight?: number
+  oldPages?: number
+  newPages?: number
+  diffPercent?: number
+  error?: string
+}
+
+export type OtherFileChange = {
+  file: string
+  oldFile?: string
+  changeKind: 'added' | 'modified' | 'deleted' | 'renamed'
+  isUntracked?: boolean
+  sizeBytes?: number
+}
+
+export type PaperBranchInfo = {
+  name: string
+  ref: string
+  isDefault: boolean
+  isCurrent: boolean
+  headCommit: string
+  worktreePath: string | null
+  workspaceId: string | null
+  isMainWorktree: boolean
+  isDirty: boolean
+  dirtyCount?: number
+  aheadCount?: number
+  behindCount?: number
+  reviewFilePath?: string | null
+  totalHunks?: number
+  acceptedHunks?: number
+  revertedHunks?: number
+  imageCount?: number
+  runningJobs?: number
+  readyProposals?: number
+}
+
+export type PaperRepoSummary = {
+  repoRoot: string
+  paperSlug: string
+  defaultBranch: string
+  revisionsDir: string | null
+  mainTex: string
+  branches: PaperBranchInfo[]
+  remoteProjectUrl?: string | null
+  remotePlatform?: string | null
+  remoteEnv?: string | null
+}
+
+export type WorktreeSnapshot = {
+  snapshotId: string
+  ref: string
+  createdAt: number
+  label: string
+  jobId?: string
+  deltaSummary?: string
+  restoredAt?: number
+}
+
+export type PlatformKind = 'overleaf' | 'cstcloud' | 'ustc' | 'custom'
+
+export type PlatformCredentialConfig = {
+  id: string
+  kind: PlatformKind
+  label: string
+  baseUrl: string
+  cookieMode: 'file' | 'inline'
+  cookieFilePath?: string
+  /** Never exposed back to UI as plaintext; only boolean flag is returned */
+  hasInlineCookie?: boolean
+}
+
+export type RemoteProjectBinding = {
+  repoRoot: string
+  paperSlug: string
+  projectUrl: string
+  projectId: string
+  baseUrl: string
+  platformLabel: string
+  source: 'plugin' | 'cstcloud-config'
+  cookieConfigured: boolean
+  cookieSourceLabel?: string
+}
+
+export type RemoteSyncFileAction = {
+  file: string
+  remotePath: string
+  action: 'update' | 'add' | 'delete'
+  kind: 'text' | 'binary'
+  sizeBytes?: number
+}
+
+export type RemoteSyncPreflightResult = {
+  ok: boolean
+  blocked: boolean
+  blockReason?: string
+  binding?: RemoteProjectBinding | null
+  pulledFresh: boolean
+  upstreamChangedFiles: string[]
+  newCommentsCount: number
+  pendingHunksCount: number
+  pendingImagesCount: number
+  actions: RemoteSyncFileAction[]
+  error?: string
+}
+
+export type RemoteSyncPushResult = {
+  ok: boolean
+  pushedCount: number
+  deletedCount: number
+  failedFiles: { file: string; error: string }[]
+  summary: string
+  error?: string
+}
+
+export type ReviewDocument = {
+  schemaVersion: 1
+  worktreePath: string
+  revisionsDir: string
+  paperSlug: string
+  round: string
+  iterationTag: string
+  branch: string
+  baseCommit: string
+  headCommit: string
+  mainTex: string
+  cleanPdfPath: string | null
+  diffPdfPath: string | null
+  originalPdfPath?: string | null
+  changelogPath: string | null
+  generatedAt: number
+  hunks: ReviewHunk[]
+  unmatchedDecisions: FeedbackMeta[]
+  verifyWithAdvisor: string[]
+  lastCompileSummary?: {
+    ok: boolean
+    cleanStatus: string
+    diffStatus: string
+    undefRefs: number
+    undefCites: number
+    compiledAt: number
+    logTail?: string
+  }
+  /** Phase 1: Normalized repo + multi-branch comparison metadata */
+  repoRoot?: string
+  defaultBranch?: string
+  targetRef?: string
+  isReadOnly?: boolean
+  baseMode?: BaseRefMode
+  baseLabel?: string
+  customBaseRef?: string
+  availableBranches?: PaperBranchInfo[]
+  otherFiles?: OtherFileChange[]
+  worktreeFingerprint?: string
+  /** Manual PDF ownership & staleness tracking */
+  pdfBuiltForBranch?: string | null
+  pdfBuiltForBase?: string | null
+  pdfBuiltFingerprint?: string | null
+  /** Phase 2: First-class image changes */
+  imageChanges?: ReviewImageChange[]
+  /** Phase 3: Hidden Git snapshots for safe undo of global/batch/image Bot jobs */
+  recentSnapshots?: WorktreeSnapshot[]
+  /** Phase 4: Remote LaTeX platform binding summary (never contains cookies) */
+  remoteBinding?: RemoteProjectBinding | null
+}
+
+export type WorktreeSummary = {
+  worktreePath: string
+  workspaceId: string | null
+  paperSlug: string
+  round: string
+  iterationTag: string
+  branch: string
+  revisionsDir: string | null
+  reviewFilePath: string | null
+  totalHunks: number
+  acceptedHunks: number
+  revertedHunks: number
+  needsDecisionCount: number
+  runningJobs: number
+  readyProposals: number
+  cleanPdfPath: string | null
+  diffPdfPath: string | null
+  repoRoot?: string
+  defaultBranch?: string
+  isMainWorktree?: boolean
+  isReadOnly?: boolean
+  imageCount?: number
+  otherFileCount?: number
+}
+
+export type PdfInfoResult = {
+  exists: boolean
+  path: string
+  pageCount: number
+  byteLength: number
+  mtimeMs: number
+  error?: string
+}
+
+export type PdfChunkResult = {
+  ok: boolean
+  offset: number
+  byteLength: number
+  totalBytes: number
+  dataBase64: string
+  done: boolean
+  error?: string
+}
+
+export type PdfPageResult = {
+  ok: boolean
+  page: number
+  pageCount: number
+  width: number
+  height: number
+  dataUrl?: string
+  error?: string
+}
+
+export type PdfNormalizedRect = {
+  x0: number
+  y0: number
+  x1: number
+  y1: number
+}
+
+export type PdfSearchResult = {
+  ok: boolean
+  page: number | null
+  matchedQuery?: string
+  rects?: PdfNormalizedRect[]
+  error?: string
+}
+
+export type ReviewCommentMessage = {
+  author: string
+  content: string
+  timestamp: number
+}
+
+/** A collaborator comment pulled from Overleaf/CSTCloud, anchored on the original (base) text. */
+export type ReviewComment = {
+  id: string
+  /** Repo-relative file, e.g. source/main.tex */
+  file: string
+  lineStart: number
+  lineEnd: number
+  colStart: number
+  colEnd: number
+  text: string
+  lineText: string
+  located: boolean
+  messages: ReviewCommentMessage[]
+  /** Set when the anchor overlaps a changed block: offsets into that hunk's oldText */
+  hunkId?: string
+  hunkOldStart?: number
+  hunkOldEnd?: number
+}
+
+export type CommentPdfMark = {
+  id: string
+  page: number
+  rects: PdfNormalizedRect[]
+}

@@ -1,0 +1,13 @@
+node_modules/
+.orca/
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+*.revise-review.json
+*.cookie
+.env
+.env.*
+dist/
+coverage/
+*.log

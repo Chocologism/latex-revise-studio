@@ -1,0 +1,351 @@
+import { execFileSync } from 'node:child_process'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { attachMetadataToHunks, parseChangelogMarkdown } from './diff-engine'
+import {
+  classifyFile,
+  collectAllChanges,
+  inspectRepoBranches,
+  resolveBaseCommit
+} from './git-repo'
+import * as main from '../worker'
+
+function initTestPaperRepo(): { root: string; repo: string; wtFeature: string; baseSha: string } {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-git-repo-test-'))
+  const repo = path.join(root, 'my_paper')
+  fs.mkdirSync(path.join(repo, 'source', 'figs'), { recursive: true })
+
+  fs.writeFileSync(
+    path.join(repo, 'source', 'main.tex'),
+    [
+      '\\documentclass{article}',
+      '\\begin{document}',
+      'Original introduction sentence.',
+      '\\includegraphics[width=0.8\\linewidth]{figs/curve}',
+      '\\end{document}',
+      ''
+    ].join('\n'),
+    'utf8'
+  )
+  // Minimal valid 1x1 PNG bytes for figure baseline
+  const png1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64'
+  )
+  fs.writeFileSync(path.join(repo, 'source', 'figs', 'curve.png'), png1)
+
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'initial manuscript'])
+  const baseSha = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+  // Create a normal local branch WITHOUT a worktree
+  execFileSync('git', ['-C', repo, 'checkout', '-q', '-b', 'exp/ablation'])
+  fs.writeFileSync(
+    path.join(repo, 'source', 'main.tex'),
+    [
+      '\\documentclass{article}',
+      '\\begin{document}',
+      'Ablation branch intro text.',
+      '\\includegraphics[width=0.8\\linewidth]{figs/curve}',
+      '\\end{document}',
+      ''
+    ].join('\n'),
+    'utf8'
+  )
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'ablation tweak'])
+  execFileSync('git', ['-C', repo, 'checkout', '-q', 'main'])
+
+  // Create a custom-named worktree (NOT *-wt-R* and NOT revise/R*)
+  const wtFeature = path.join(root, 'my_paper-wt-polish')
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wtFeature, '-b', 'polish/intro', baseSha])
+
+  // Advance main with an unrelated advisor commit AFTER branching!
+  fs.writeFileSync(path.join(repo, 'source', 'advisor_note.tex'), '% advisor direct edit\n', 'utf8')
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'advisor update on main'])
+
+  return { root, repo, wtFeature, baseSha }
+}
+
+test('classifies text, image, other, and excludes TeX build noise + main compiled PDF', () => {
+  assert.equal(classifyFile('source/main.tex', 'source/main.tex'), 'text')
+  assert.equal(classifyFile('source/macros.sty', 'source/main.tex'), 'text')
+  assert.equal(classifyFile('source/figs/roc.pdf', 'source/main.tex'), 'image')
+  assert.equal(classifyFile('source/figs/plot.png', 'source/main.tex'), 'image')
+  assert.equal(classifyFile('source/main.pdf', 'source/main.tex'), 'ignored')
+  assert.equal(classifyFile('source/main.aux', 'source/main.tex'), 'ignored')
+  assert.equal(classifyFile('source/main.synctex.gz', 'source/main.tex'), 'ignored')
+  assert.equal(classifyFile('review_history/comments.json', 'source/main.tex'), 'ignored')
+  assert.equal(classifyFile('data/metrics.csv', 'source/main.tex'), 'other')
+})
+
+test('collectAllChanges captures untracked .tex, modified images with TeX refs, other files, and honors merge-base vs default-branch', async () => {
+  const { root, wtFeature, baseSha } = initTestPaperRepo()
+  try {
+    // Modify tracked .tex, add UNTRACKED new .tex, replace image, add untracked CSV, and drop build noise
+    fs.writeFileSync(
+      path.join(wtFeature, 'source', 'main.tex'),
+      [
+        '\\documentclass{article}',
+        '\\begin{document}',
+        'Polished introduction from main chat.',
+        '\\includegraphics[width=0.8\\linewidth]{figs/curve}',
+        '\\end{document}',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+    fs.writeFileSync(path.join(wtFeature, 'source', 'appendix_new.tex'), '\\section{New Appendix}\nDetails.\n', 'utf8')
+    const png2 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      'base64'
+    )
+    fs.writeFileSync(path.join(wtFeature, 'source', 'figs', 'curve.png'), png2)
+    fs.writeFileSync(path.join(wtFeature, 'results.csv'), 'k,v\n1,2\n', 'utf8')
+    fs.writeFileSync(path.join(wtFeature, 'source', 'main.aux'), 'build noise\n', 'utf8')
+
+    // 1. merge-base resolves to baseSha (NOT the newer advisor commit on main)
+    const mb = await resolveBaseCommit({
+      cwd: wtFeature,
+      defaultBranch: 'main',
+      targetRef: 'HEAD',
+      baseMode: 'merge-base'
+    })
+    assert.equal(mb.baseCommit, baseSha)
+
+    const collected = await collectAllChanges({
+      cwd: wtFeature,
+      baseCommit: mb.baseCommit,
+      targetRef: 'HEAD',
+      isReadOnly: false,
+      mainTex: 'source/main.tex'
+    })
+    // Should include tracked main.tex edit AND untracked appendix_new.tex, but NOT main.aux or advisor_note.tex
+    const textFiles = collected.rawHunks.map((h) => h.file).sort()
+    assert.deepEqual(textFiles, ['source/appendix_new.tex', 'source/main.tex'])
+    const untrackedHunk = collected.rawHunks.find((h) => h.file === 'source/appendix_new.tex')
+    assert.equal(untrackedHunk?.isUntracked, true)
+
+    // Image change with \includegraphics reference
+    assert.equal(collected.imageChanges.length, 1)
+    assert.equal(collected.imageChanges[0].file, 'source/figs/curve.png')
+    assert.equal(collected.imageChanges[0].texRefs.length, 1)
+    assert.equal(collected.imageChanges[0].texRefs[0].line, 4)
+
+    // Other non-ignored file
+    assert.equal(collected.otherFiles.length, 1)
+    assert.equal(collected.otherFiles[0].file, 'results.csv')
+
+    // 2. Switching to latest `default-branch` surfaces advisor_note.tex as a difference against latest main
+    const latestMain = await resolveBaseCommit({
+      cwd: wtFeature,
+      defaultBranch: 'main',
+      targetRef: 'HEAD',
+      baseMode: 'default-branch'
+    })
+    assert.notEqual(latestMain.baseCommit, baseSha)
+    const againstLatest = await collectAllChanges({
+      cwd: wtFeature,
+      baseCommit: latestMain.baseCommit,
+      targetRef: 'HEAD',
+      isReadOnly: false,
+      mainTex: 'source/main.tex'
+    })
+    assert.ok(againstLatest.rawHunks.some((h) => h.file === 'source/advisor_note.tex' && h.isDeletedFile))
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('reopens previously accepted hunk to pending with reopenedAfterEdit when edited externally', () => {
+  const parsed = parseChangelogMarkdown('')
+  const first = attachMetadataToHunks(
+    [
+      {
+        file: 'source/main.tex',
+        oldStart: 3,
+        oldLines: 1,
+        newStart: 3,
+        newLines: 1,
+        oldText: 'Old sentence.',
+        newText: 'First bot version.',
+        contextBefore: '\\begin{document}',
+        contextAfter: '\\end{document}'
+      }
+    ],
+    parsed
+  )
+  first.hunks[0].status = 'accepted'
+  const prevMap = new Map(first.hunks.map((h) => [h.hunkId, h]))
+
+  const second = attachMetadataToHunks(
+    [
+      {
+        file: 'source/main.tex',
+        oldStart: 3,
+        oldLines: 1,
+        newStart: 3,
+        newLines: 1,
+        oldText: 'Old sentence.',
+        newText: 'Edited again from main chat.',
+        contextBefore: '\\begin{document}',
+        contextAfter: '\\end{document}'
+      }
+    ],
+    parsed,
+    prevMap
+  )
+  assert.equal(second.hunks[0].status, 'pending')
+  assert.equal(second.hunks[0].reopenedAfterEdit, true)
+  assert.equal(second.hunks[0].sourceKind, 'free-edit')
+})
+
+test('worker aggregates all repo branches, supports read-only branch comparison, and creates worktree on demand', async () => {
+  const { root, repo } = initTestPaperRepo()
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    },
+    settings: {
+      botNameOrId: 'Revision Bot',
+      runnerMode: 'orca-bot',
+      maxConcurrency: 3,
+      manuscriptsRoot: root
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    const info = await inspectRepoBranches(repo)
+    assert.equal(info.defaultBranch, 'main')
+    assert.ok(info.branches.some((b) => b.name === 'exp/ablation' && b.worktreePath === null))
+    assert.ok(info.branches.some((b) => b.name === 'polish/intro' && Boolean(b.worktreePath)))
+
+    const disc = await worker.request('studio.discover')
+    const myRepo = disc.repos?.find((r) => r.paperSlug === 'my_paper')
+    assert.ok(myRepo)
+    assert.ok(myRepo!.branches.some((b) => b.name === 'exp/ablation'))
+
+    // Open read-only comparison on normal local branch `exp/ablation`
+    const roRes = await worker.request('studio.switchComparison', {
+      worktreePath: repo,
+      targetBranch: 'exp/ablation',
+      targetWorktreePath: null,
+      baseMode: 'merge-base'
+    })
+    assert.equal(roRes.ok, true)
+    assert.equal(roRes.document?.isReadOnly, true)
+    assert.equal(roRes.document?.branch, 'exp/ablation')
+    assert.equal(roRes.document?.hunks.length, 1)
+    assert.ok(roRes.document?.hunks[0].newText.includes('Ablation branch intro text.'))
+
+    // Attempting to edit read-only branch is safely blocked
+    const blocked = await worker.request('studio.setHunkStatus', {
+      worktreePath: repo,
+      hunkId: 'H01',
+      status: 'accepted'
+    })
+    assert.equal(blocked.ok, false)
+
+    // One-click create worktree for `exp/ablation` makes it writable
+    const created = await worker.request('studio.createWorktree', {
+      repoRoot: repo,
+      branchName: 'exp/ablation'
+    })
+    assert.equal(created.ok, true)
+    assert.ok(created.worktreePath && fs.existsSync(created.worktreePath))
+    assert.equal(created.document?.isReadOnly, false)
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('watchSession immediately syncs stale pre-upgrade review JSON containing older HEAD and missing imageChanges', async () => {
+  const { root, wtFeature, baseSha } = initTestPaperRepo()
+  // Replace curve.png with a same-name updated PNG and commit a new change on polish/intro
+  const png2 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    'base64'
+  )
+  fs.writeFileSync(path.join(wtFeature, 'source', 'figs', 'curve.png'), png2)
+  fs.writeFileSync(
+    path.join(wtFeature, 'source', 'main.tex'),
+    [
+      '\\documentclass{article}',
+      '\\begin{document}',
+      'Committed R1.4 revision sentence.',
+      '\\includegraphics[width=0.8\\linewidth]{figs/curve}',
+      '\\end{document}',
+      ''
+    ].join('\n'),
+    'utf8'
+  )
+  execFileSync('git', ['-C', wtFeature, 'add', '-A'])
+  execFileSync('git', ['-C', wtFeature, 'commit', '-q', '-m', 'R1.4 edit + same-name image replace'])
+
+  // Seed an old pre-upgrade review JSON (missing worktreeFingerprint and imageChanges, old headCommit)
+  fs.writeFileSync(
+    path.join(wtFeature, 'R1.1.revise-review.json'),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        worktreePath: wtFeature,
+        revisionsDir: path.join(root, 'my_paper-revisions'),
+        paperSlug: 'my_paper',
+        round: 'R1',
+        iterationTag: 'R1.1',
+        branch: 'polish/intro',
+        baseCommit: baseSha,
+        headCommit: baseSha.slice(0, 7),
+        mainTex: 'source/main.tex',
+        cleanPdfPath: null,
+        diffPdfPath: null,
+        changelogPath: null,
+        generatedAt: 1,
+        hunks: [],
+        unmatchedDecisions: [],
+        verifyWithAdvisor: []
+      },
+      null,
+      2
+    ),
+    'utf8'
+  )
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own', 'notifications:show'],
+    results: { 'workspace.list': { workspaces: [], truncated: false } },
+    settings: { botNameOrId: 'Revision Bot', runnerMode: 'orca-bot', maxConcurrency: 3, manuscriptsRoot: root }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('studio.watchSession', { worktreePath: wtFeature, active: true })
+    // Give the immediate startup sync check a moment to complete
+    await new Promise((r) => setTimeout(r, 450))
+    const updated = JSON.parse(fs.readFileSync(path.join(wtFeature, 'R1.1.revise-review.json'), 'utf8')) as {
+      worktreeFingerprint?: string
+      hunks: { newText: string }[]
+      imageChanges?: { file: string; changeKind: string }[]
+    }
+    assert.ok(updated.worktreeFingerprint, 'stale review JSON should be immediately synced with fingerprint')
+    assert.ok(updated.hunks.some((h) => h.newText.includes('Committed R1.4 revision sentence.')))
+    assert.equal(updated.imageChanges?.length, 1)
+    assert.equal(updated.imageChanges![0].file, 'source/figs/curve.png')
+    assert.equal(updated.imageChanges![0].changeKind, 'modified')
+    await worker.request('studio.watchSession', { worktreePath: wtFeature, active: false })
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

@@ -1,0 +1,342 @@
+import type {
+  AvailableBot,
+  BaseRefMode,
+  CommentPdfMark,
+  HunkStatus,
+  ImageCompareAssets,
+  PaperRepoSummary,
+  PdfChunkResult,
+  PdfInfoResult,
+  PdfPageResult,
+  PdfSearchResult,
+  PlatformCredentialConfig,
+  PlatformKind,
+  RefinementJob,
+  RemoteProjectBinding,
+  RemoteSyncPreflightResult,
+  RemoteSyncPushResult,
+  ReviewComment,
+  ReviewDocument,
+  RunnerMode,
+  WorktreeSnapshot,
+  WorktreeSummary
+} from './types'
+
+export {}
+
+declare module 'orca' {
+  interface PluginRequests {
+    'studio.discover': {
+      input?: { refresh?: boolean }
+      output: {
+        worktrees: WorktreeSummary[]
+        repos?: PaperRepoSummary[]
+        jobs: RefinementJob[]
+        settings: {
+          botNameOrId: string
+          botServerOn?: string
+          runnerMode: RunnerMode
+          maxConcurrency: number
+        }
+      }
+    }
+    'studio.openReview': {
+      input: {
+        worktreePath: string
+        regenerate?: boolean
+        targetBranch?: string
+        baseMode?: BaseRefMode
+        customBaseRef?: string
+      }
+      output: {
+        opened: boolean
+        reviewFilePath: string
+        document: ReviewDocument
+        error?: string
+      }
+    }
+    'studio.switchComparison': {
+      input: {
+        worktreePath: string
+        reviewFilePath?: string
+        targetBranch?: string
+        targetWorktreePath?: string | null
+        baseMode?: BaseRefMode
+        customBaseRef?: string
+      }
+      output: {
+        ok: boolean
+        document?: ReviewDocument
+        reviewFilePath?: string
+        error?: string
+      }
+    }
+    'studio.createWorktree': {
+      input: {
+        repoRoot: string
+        branchName: string
+        reviewFilePath?: string
+      }
+      output: {
+        ok: boolean
+        worktreePath?: string
+        document?: ReviewDocument
+        reviewFilePath?: string
+        error?: string
+      }
+    }
+    'studio.watchSession': {
+      input: { worktreePath: string; active: boolean }
+      output: { ok: boolean }
+    }
+    'studio.refreshSession': {
+      input: {
+        worktreePath: string
+        preserveDecisions?: boolean
+        targetBranch?: string
+        baseMode?: BaseRefMode
+        customBaseRef?: string
+      }
+      output: {
+        document: ReviewDocument
+        jobs: RefinementJob[]
+      }
+    }
+    'studio.getJobs': {
+      input?: { worktreePath?: string }
+      output: { jobs: RefinementJob[] }
+    }
+    'studio.listBots': {
+      input?: { worktreePath?: string }
+      output: {
+        ok: boolean
+        bots: AvailableBot[]
+        selfBotId?: string
+        error?: string
+      }
+    }
+    'studio.setHunkStatus': {
+      input: { worktreePath: string; hunkId: string; status: HunkStatus }
+      output: {
+        ok: boolean
+        status: HunkStatus
+        document?: ReviewDocument
+        error?: string
+      }
+    }
+    'studio.editHunkText': {
+      input: { worktreePath: string; hunkId: string; newText: string }
+      output: {
+        ok: boolean
+        document?: ReviewDocument
+        error?: string
+      }
+    }
+    'studio.dispatchRefine': {
+      input: {
+        worktreePath: string
+        hunkId: string
+        comment: string
+        structuralMode?: boolean
+        runnerOverride?: RunnerMode
+      }
+      output: {
+        ok: boolean
+        job?: RefinementJob
+        error?: string
+      }
+    }
+    'studio.dispatchGlobal': {
+      input: {
+        worktreePath: string
+        instruction: string
+        selectedHunkIds?: string[]
+        selectedImageIds?: string[]
+        runnerOverride?: RunnerMode
+      }
+      output: {
+        ok: boolean
+        job?: RefinementJob
+        snapshot?: WorktreeSnapshot
+        document?: ReviewDocument
+        error?: string
+      }
+    }
+    'studio.listSnapshots': {
+      input: { worktreePath: string }
+      output: { ok: boolean; snapshots: WorktreeSnapshot[] }
+    }
+    'studio.restoreSnapshot': {
+      input: { worktreePath: string; snapshotId: string }
+      output: {
+        ok: boolean
+        document?: ReviewDocument
+        summary?: string
+        error?: string
+      }
+    }
+    'studio.getImageCompare': {
+      input: {
+        worktreePath: string
+        imageId: string
+        file: string
+        oldFile?: string
+        changeKind: 'added' | 'modified' | 'deleted' | 'renamed'
+        baseCommit: string
+        targetRef?: string
+        isReadOnly?: boolean
+      }
+      output: ImageCompareAssets
+    }
+    'studio.setImageStatus': {
+      input: { worktreePath: string; imageId: string; status: HunkStatus }
+      output: {
+        ok: boolean
+        status: HunkStatus
+        document?: ReviewDocument
+        error?: string
+      }
+    }
+    'studio.cancelJob': {
+      input: { jobId: string }
+      output: { ok: boolean }
+    }
+    'studio.applyProposals': {
+      input: {
+        worktreePath: string
+        hunkIds?: string[]
+        recompile?: boolean
+      }
+      output: {
+        ok: boolean
+        appliedCount: number
+        skipped: { hunkId: string; reason: string }[]
+        document?: ReviewDocument
+        error?: string
+      }
+    }
+    'studio.discardProposal': {
+      input: { worktreePath: string; hunkId: string; jobId: string }
+      output: { ok: boolean; document?: ReviewDocument }
+    }
+    'studio.recompilePdf': {
+      input: { worktreePath: string }
+      output: {
+        ok: boolean
+        cleanPdfPath: string | null
+        diffPdfPath: string | null
+        summary: string
+        document?: ReviewDocument
+        error?: string
+      }
+    }
+    'studio.pdfInfo': {
+      input: { pdfPath: string }
+      output: PdfInfoResult
+    }
+    'studio.pdfReadChunk': {
+      input: { pdfPath: string; offset: number; length?: number }
+      output: PdfChunkResult
+    }
+    'studio.pdfRenderPage': {
+      input: { pdfPath: string; page: number; dpi?: number }
+      output: PdfPageResult
+    }
+    'studio.pdfFindText': {
+      input: { pdfPath: string; snippets: string[] }
+      output: PdfSearchResult
+    }
+    'studio.getComments': {
+      input: { worktreePath: string }
+      output: { ok: boolean; sourcePath: string | null; comments: ReviewComment[]; error?: string }
+    }
+    'studio.buildOriginalPdf': {
+      input: { worktreePath: string; force?: boolean }
+      output: { ok: boolean; started: boolean; originalPdfPath: string | null; error?: string }
+    }
+    'studio.locateComments': {
+      input: { worktreePath: string }
+      output: { ok: boolean; pdfPath: string | null; marks: CommentPdfMark[]; error?: string }
+    }
+    'studio.openTexFile': {
+      input: { worktreePath: string; relPath: string }
+      output: { opened: boolean; error?: string }
+    }
+    'studio.openPdfExternal': {
+      input: { pdfPath: string }
+      output: { opened: boolean; error?: string }
+    }
+    'studio.gitCommitWorktree': {
+      input: { worktreePath: string; message: string }
+      output: { ok: boolean; commit?: string; summary?: string; document?: ReviewDocument; error?: string }
+    }
+    'studio.gitMergeToMain': {
+      input: { worktreePath: string; commitDirtyFirst?: boolean; commitMessage?: string }
+      output: { ok: boolean; summary?: string; document?: ReviewDocument; error?: string }
+    }
+    'studio.getSyncConfig': {
+      input: { worktreePath: string }
+      output: {
+        ok: boolean
+        platforms: PlatformCredentialConfig[]
+        binding: RemoteProjectBinding | null
+        error?: string
+      }
+    }
+    'studio.saveSyncConfig': {
+      input: {
+        worktreePath: string
+        projectUrl?: string
+        platformUpdate?: {
+          id: string
+          kind: PlatformKind
+          label: string
+          baseUrl: string
+          cookieMode: 'file' | 'inline'
+          cookieFilePath?: string
+          /** Only passed when setting/updating an inline cookie; never returned back */
+          inlineCookie?: string
+          clearInlineCookie?: boolean
+        }
+      }
+      output: {
+        ok: boolean
+        platforms: PlatformCredentialConfig[]
+        binding: RemoteProjectBinding | null
+        document?: ReviewDocument
+        error?: string
+      }
+    }
+    'studio.remoteSyncPreflight': {
+      input: { worktreePath: string }
+      output: RemoteSyncPreflightResult
+    }
+    'studio.remoteSyncPush': {
+      input: {
+        worktreePath: string
+        selectedFiles: string[]
+        allowDelete?: boolean
+        mergeToMainAfter?: boolean
+      }
+      output: RemoteSyncPushResult & { document?: ReviewDocument }
+    }
+  }
+
+  interface PluginPanelEvents {
+    'studio.jobsUpdated': { worktreePath: string; jobs: RefinementJob[] }
+    'studio.sessionUpdated': { worktreePath: string; document: ReviewDocument; autoSynced?: boolean }
+    'studio.pdfUpdated': {
+      worktreePath: string
+      cleanPdfPath: string | null
+      diffPdfPath: string | null
+      ok: boolean
+      summary: string
+    }
+    'studio.originalPdfUpdated': {
+      worktreePath: string
+      ok: boolean
+      originalPdfPath: string | null
+      summary: string
+    }
+  }
+}
