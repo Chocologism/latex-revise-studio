@@ -2,147 +2,137 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-A wide-screen LaTeX revision review studio plugin for [Orca](https://github.com/stablyai/orca). Compare any Git branch or worktree against `main`, inspect word-level LaTeX diffs and vector figure changes side by side with synced PDF previews, refine passages in parallel via Orca Bots / Claude Code / Codex with automatic rollback snapshots, and safely push verified revisions back to Overleaf, CSTCloud LaTeX, or USTC LaTeX.
+Wide-screen LaTeX diff review studio plugin for [Orca](https://github.com/stablyai/orca) — **100% self-contained, zero directory pollution, zero PyMuPDF hard requirement, and bilingual (EN / 简体中文) out of the box**.
+
+Review every text edit, untracked file, and image/PDF figure change between any Git branch or commit and your manuscript baseline, inspect synced clean/diff/original PDFs side-by-side, optionally dispatch parallel or manuscript-wide AI refinements with automatic rollback snapshots, and close out locally to Git or sync safely to Overleaf and any self-hosted Overleaf CE instance.
 
 ---
 
 ## Highlights
 
-- **Multi-branch, zero-omission Git diffing**
-  - Groups all branches and worktrees per LaTeX repository (no rigid folder naming required).
-  - Defaults to `merge-base(main, target) → working tree` so upstream commits on `main` never masquerade as deletions, with a custom popover switcher to compare against latest `main`, changelog `Base Commit`, any local branch, or an arbitrary commit SHA.
-  - Captures tracked edits, deletions, renames, **untracked new files**, figure assets, and other non-ignored files while filtering TeX build noise (`*.aux`, `*.log`, `*.synctex.gz`, compiled main PDF).
-  - Read-only diff preview for normal local branches with one-click isolated Git worktree creation.
-  - Background watcher automatically syncs external/chat edits into open review tabs and reopens previously accepted hunks when modified again.
-
-- **First-class image & vector PDF figure diffs**
-  - Renders `.pdf` (vector figures via PyMuPDF), `.png`, `.jpg`, `.svg`, `.eps`, and `.webp` directly in the review stream.
-  - Three comparison modes: **Side-by-Side**, interactive **Swipe Slider**, and **Pixel Diff** highlight overlay with changed-pixel percentage.
-  - Automatically locates `\includegraphics` references in `.tex` sources, supports lossless revert/restore of binary figures, and allows dispatching figure revisions directly to Bots.
-
-- **LaTeX-aware prose & synced PDF preview**
-  - Offline KaTeX rendering for inline/display math inside prose diffs and editorial notes, plus inline & split diff views and direct in-place `.tex` editing.
-  - Continuous PDF.js viewer for **Original** (compiled with SyncTeX + highlighted collaborator comments), **Diff** (`latexdiff`), and **Clean** builds—strictly **manual-compile** with clear branch/staleness indicators.
-
-- **Dual-track Bot collaboration with hidden Git snapshots**
-  - **Per-hunk parallel proposals**: dispatch multiple non-blocking refinements on the same `.tex` file concurrently (read-only proposal JSONs applied safely bottom-to-top).
-  - **Global & batch prompt bar**: select multiple text hunks and/or figures (or write a paper-wide instruction), `@mention` collaborator Bots across local or paired Orca servers, and bind every prompt strictly to the active branch/worktree.
-  - **Hidden pre-dispatch snapshots**: captures tracked, untracked, and binary worktree state under `refs/revise-studio/snapshots/*` (zero pollution to branch `git log`) with one-click rollback.
-
-- **Local Git closeout & conflict-guarded online LaTeX sync**
-  - Optional user-triggered actions to commit the worktree locally, merge cleanly into `main` (auto-aborting on conflict), or sync back to **Overleaf**, **CSTCloud LaTeX (`latex.cstcloud.cn`)**, **USTC LaTeX (`latex.ustc.edu.cn`)**, or custom self-hosted Overleaf/ShareLaTeX instances.
-  - **Mandatory pre-push guard**: performs a single-project read-only pull first and blocks pushing if concurrent collaborator edits or new open comments are detected.
-  - **Isolated credentials**: platform-level cookies are stored exclusively in Orca's encrypted secrets store (`secrets:own`) or local `chmod 600` cookie files—never inside paper repositories, `.revise-review.json`, or logs.
+- **Zero-Config Discovery + Explicit Local Binding**: Automatically discovers LaTeX Git projects and worktrees open in Orca, plus lets you bind any local paper folder or parent scan directory directly from the sidebar. Non-Git folders are detected and can be initialized with a clean Git baseline in one click.
+- **Zero Directory Pollution (Standard OS Cache)**: Sessions, compiled PDFs, AI proposal receipts, and temp caches live strictly inside your OS cache directory (`~/Library/Caches/latex-revise-studio` on macOS, `~/.cache/latex-revise-studio` on Linux, `%LOCALAPPDATA%\latex-revise-studio\Cache` on Windows) — never dirtying your paper folder, cloud sync drives (iCloud/Dropbox/OneDrive), or arXiv submission archives. Built-in auto-pruning, **Open/Clear Cache**, and **Export PDF** controls included.
+- **Zero-Omision Multi-Branch Comparison**: Compare `merge-base(main)`, latest `main`, or any custom Git ref against any branch or worktree. Captures tracked edits, deletions, renames, untracked new files, and external edits live — auto-reopening previously kept blocks if modified externally.
+- **First-Class Figure & Vector PDF Diffs (No PyMuPDF Required)**: Inspect PNG, JPG, SVG, WebP, GIF, and vector PDF figure changes in **Side-by-Side**, **Swipe**, and **Pixel Diff** modes rendered directly via bundled PDF.js and browser Canvas, with `\includegraphics` reference lookup and lossless revert/restore.
+- **Synced Continuous PDF Preview & Auto-Detected TeX Engine**: Built-in offline PDF.js viewer (Original / Diff / Clean) with chunked loading, warm-tint toggle, hunk-to-PDF navigation, **Export PDF**, and automatic `pdflatex` / `xelatex` / `lualatex` engine selection (auto-detects CJK/fontspec and `% !TEX program`).
+- **Optional AI Refinement with Strict Separation of Concerns**: Auto-detects **Orca Bots**, **Claude Code CLI**, or **Codex CLI**, and degrades gracefully to a pure Diff/PDF studio when no AI is configured. Parallel per-hunk proposals stay strictly read-only until applied; manuscript-wide, batch, and figure dispatches auto-capture hidden Git snapshots under `refs/revise-studio/snapshots/*` for one-click lossless rollback.
+- **Self-Contained Overleaf & Self-Hosted Overleaf CE Sync**: Overleaf-first with automatic host registration for any self-hosted Overleaf CE / ShareLaTeX URL (`https://<your-host>/project/<id>`). Credentials default to Orca's OS Keyring encrypted secrets; mandatory pull-before-push guard blocks overwrites if collaborators edited online.
+- **Bilingual UI + First-Run Onboarding + Environment Check**: Follows Orca's locale automatically (English / 简体中文) with manual override, includes a 3-step welcome card for first-time users, and provides a collapsible Environment Check drawer for `git`, `latexmk`, `latexdiff`, AI engines, Python 3, and optional `pymupdf`.
 
 ---
 
 ## Installation
 
-### Via Orca CLI
+### From GitHub via Orca CLI
 
-```sh
+```bash
 orca plugin install Chocologism/latex-revise-studio
 ```
 
-Because this is a `trusted-worker` plugin, Orca will print the requested permissions and an approval fingerprint on first run. Re-run with the printed fingerprint to approve and enable:
+Because `LaTeX Revise Studio` runs a local `trusted-worker` (for Git diffing, LaTeX compilation, and local file operations), Orca prints a consent fingerprint on first install. Review the requested permissions and approve:
 
-```sh
+```bash
 orca plugin install Chocologism/latex-revise-studio --approve <fingerprint>
 ```
 
-### Via Orca UI
+### From Orca Desktop UI
 
-1. Open **Orca** → **Settings → Plugins**.
-2. Install from Git repository: `https://github.com/Chocologism/latex-revise-studio.git`.
-3. Review the requested permissions and approve.
+Open **Settings → Plugins → Install from GitHub**, enter `Chocologism/latex-revise-studio`, and approve the permissions prompt.
 
-### Prerequisites
+---
+
+## Prerequisites
 
 - **Orca** `>= 1.4.291`
-- **Git** (for worktree/branch diffing and hidden snapshots)
-- **Python 3** with **PyMuPDF** (`pip install pymupdf`) for PDF text search, SyncTeX comment anchoring, and vector PDF figure rendering/pixel-diff
-- **TeX Live / MacTeX** (`latexmk`, `latexdiff`, `synctex`) for manual Clean / Diff / Original PDF compilation
+- **Git** (core requirement; non-Git paper folders can be initialized in one click from the sidebar)
+- **Optional — Local PDF compilation**: TeX Live / MacTeX (`latexmk` + `latexdiff`)
+- **Optional — AI refinement**: At least one **Orca Bot**, or local **Claude Code CLI** (`claude`) / **Codex CLI** (`codex`). Without AI, the studio works completely as a pure Diff/Figure/PDF review tool.
+- **Optional — Online Overleaf / Overleaf CE sync**: Python 3 standard library only (zero pip packages needed)
+- **Optional — SyncTeX accelerator**: `python3 -m pip install pymupdf` (accelerates word-level bounding-box PDF highlights; without it, bundled PDF.js handles PDF viewing, figure rendering, and text search automatically)
 
 ---
 
 ## Usage
 
-1. Open the **LaTeX 审阅台** panel in Orca's right sidebar—it automatically discovers LaTeX Git repositories from open Orca workspaces and your configured `manuscriptsRoot`.
-2. Select any paper branch or worktree and click **打开审阅台** (or run the command `latex-revise-studio.openReview`).
-3. Use the top comparison bar to switch the baseline (`merge-base`, latest `main`, changelog base, or custom commit) and target branch/worktree at any time.
-4. Review text hunks and image cards, edit inline, dispatch per-hunk or batched Bot refinements, compile PDFs manually when ready, and use the closeout toolbar (**提交** / **合入 main** / **同步线上**) when finished.
+1. Open the **LaTeX Revise Studio** panel in Orca's right sidebar.
+2. Any LaTeX Git project or worktree already open in Orca appears automatically — or click **Add Local Folder** (folder picker or path paste) to bind a paper or parent directory.
+3. Select a branch and click **Open Wide Studio**.
+4. Review text hunks (`A` keep, `R` revert, `E` inline edit, `C` ask AI) and figure diffs (Side-by-Side / Swipe / Pixel Diff).
+5. Click **Compile PDF** to build Clean + red/blue Diff PDFs (stored cleanly in OS cache; use the toolbar download icon to **Export PDF** anywhere).
+6. Use the comparison bar to **Commit**, **Merge** back into your default branch, or open **Overleaf Sync** to bind any Overleaf / Overleaf CE project URL with encrypted Keyring credentials and pull-before-push protection.
 
-### Keyboard Shortcuts
+---
 
-| Shortcut | Action |
+## Keyboard Shortcuts
+
+| Key | Action |
 | :--- | :--- |
-| `J` / `K` | Next / previous hunk |
-| `A` | Accept focused hunk and jump to next pending |
-| `R` | Revert focused hunk (or restore if reverted) |
-| `C` | Open comment composer for focused hunk |
-| `E` | Edit revised text inline (switches to split view) |
-| `⌘↵` / `Ctrl+↵` | Send comment or global/batch instruction |
-| `P` | Locate focused hunk in synced PDF viewer |
-| `Esc` | Close active editor, composer, popover, or modal |
-| `?` | Toggle shortcuts help |
+| `J` / `K` | Next / previous change block |
+| `A` | Keep current block and advance |
+| `R` | Revert current block to baseline |
+| `E` | Inline-edit revised block (split view) |
+| `C` | Open AI refinement composer (supports `@Bot` mentions) |
+| `⌘↵` / `Ctrl+↵` | Dispatch refinement instruction |
+| `P` | Locate current block in the PDF preview |
+| `Esc` | Close active composer or popover |
 
 ---
 
 ## Settings
 
-Configure in **Orca → Settings → Plugins → LaTeX Revise Studio**:
+Configured in **Orca Settings → Plugins → LaTeX Revise Studio** (most can also be switched directly from the sidebar):
 
-| Key | Default | Description |
+| Setting | Default | Description |
 | :--- | :--- | :--- |
-| `botNameOrId` | `""` | Orca Bot name or UUID for refinement dispatch (leave blank to pick the first available Bot). |
-| `runnerMode` | `"orca-bot"` | Execution backend: `orca-bot` (parallel multi-chat), `claude` (`claude -p`), or `codex` (`codex exec`). |
-| `maxConcurrency` | `3` | Maximum concurrent background refinement tasks (`1`–`6`). |
-| `manuscriptsRoot` | `""` | Additional root directory to scan for LaTeX Git repositories and worktrees. |
-| `syncPullScript` | `""` | Optional path to an existing single-project read-only pull script used during pre-push checks. |
-| `cstcloudConfigPath` | `""` | Optional path to a `cstcloud_papers.json` config file for automatic project URL and cookie path detection. |
+| `language` | `auto` | `auto` (follow Orca locale), `en`, or `zh-CN` |
+| `runnerMode` | `auto` | `auto` (Orca Bot → Claude CLI → Codex CLI → pure Diff), `orca-bot`, `claude`, `codex`, or `none` |
+| `botNameOrId` | `""` | Optional preferred Orca Bot name or UUID (blank auto-selects or lets you pick in the panel) |
+| `maxConcurrency` | `3` | Max concurrent background AI refinement jobs (`1–6`) |
+| `latexEngine` | `auto` | `auto` (detects `xelatex` for CJK/fontspec, `lualatex` for LuaTeX, else `pdflatex`), or force an engine |
 
 ---
 
 ## Permissions
 
-Declared in [`orca-plugin.json`](./orca-plugin.json) (`execution: "trusted-worker"`):
+Declared in [`orca-plugin.json`](./orca-plugin.json):
 
-- `workspace:read` / `workspace:write` — discover open workspaces, open `.revise-review.json` in the wide custom editor, and jump to `.tex` source files.
-- `storage:own` — persist refinement job queues, draft comments, and non-sensitive platform/project bindings.
-- `settings:own` — read plugin settings.
-- `secrets:own` — encrypt inline platform cookies at rest using Orca's OS keyring-backed secrets store.
-- `notifications:show` — notify when background Bot refinements finish or fail.
+- `workspace:read` — Discover open Orca projects and workspaces containing LaTeX Git repositories.
+- `workspace:write` — Open source `.tex` files and switch workspaces when requested.
+- `storage:own` — Persist bound local folders, job history, and non-secret platform metadata.
+- `settings:own` — Read and update plugin preferences.
+- `secrets:own` — Store online LaTeX platform cookies encrypted in the OS Keyring (never written to paper repos or logs).
+- `notifications:show` — Notify when background AI refinements finish or need attention.
 
 ---
 
 ## Development
 
-Orca transpiles TypeScript directly when loading the plugin folder—no separate build step is required.
-
-```sh
-# Validate manifest & capabilities
+```bash
+# Validate manifest and capabilities
 orca plugin validate .
 
-# Render sidebar scenarios & statically verify custom editor assets
+# Run UI scenario and custom editor checks
 orca plugin check .
 
-# Run full Node test suite
-orca plugin test .
+# Run the full test suite (33 tests across 10 files)
+LATEX_REVISE_STUDIO_SKIP_CLI_OPEN=1 orca plugin test .
 
-# Load this folder in live development mode with auto-reload
-orca plugin dev watch .
+# Load locally in Orca dev mode
+orca plugin dev load .
 ```
 
 ---
 
 ## Third-Party Attributions
 
-The custom editor bundles offline copies of:
+Bundles offline frontend assets so the isolated editor frame requires zero external network requests:
 
 - [KaTeX](https://katex.org/) — MIT License
 - [PDF.js](https://mozilla.github.io/pdf.js/) — Apache-2.0 License
-- [Lucide Icons](https://lucide.dev/) (inline SVG paths) — ISC License
+- [Lucide Icons](https://lucide.dev/) — ISC License
+
+---
 
 ## License
 
-[MIT](./LICENSE)
+[MIT](./LICENSE) © 2026 Chocologism

@@ -1,7 +1,5 @@
 import { execFile } from 'node:child_process'
-import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
-import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -14,10 +12,18 @@ import {
   type HunkPatch
 } from './lib/diff-engine'
 import {
+  augmentedPathEnv,
+  detectAvailableAiEngine,
+  detectLatexEngineForFile,
+  runEnvDoctor
+} from './lib/env-doctor'
+import {
   collectAllChanges,
   computeWorktreeFingerprint,
   createWorktreeForBranch,
   detectMainTexInDir,
+  initGitBaselineRepo,
+  inspectNonGitLatexDir,
   inspectRepoBranches,
   isIgnoredArtifact,
   isLikelyLatexDir,
@@ -45,6 +51,7 @@ import {
   saveProjectBindingUrl
 } from './lib/latex-platform-sync'
 import { HELPER_SCRIPT, PdfBridge, resolvePythonBin } from './lib/pdf-bridge'
+import { resolvePluginKey } from './lib/plugin-identity'
 import {
   listAvailableOrcaBots,
   ParallelRefinementScheduler,
@@ -61,12 +68,33 @@ import {
   originalPdfIsFresh,
   originalPdfTarget
 } from './lib/review-comments'
+import {
+  canonicalPath,
+  clearAllCache,
+  expandHome,
+  getBranchOutputDir,
+  getBranchProposalsDir,
+  getCacheRoot,
+  getCacheStats,
+  getSessionFilePath,
+  getSessionsDir,
+  openPathInOs,
+  pickLocalFolderDialog,
+  pruneStaleCache,
+  sanitizePathSegment,
+  touchRepoCacheMeta
+} from './lib/storage-paths'
 import type {
   AvailableBot,
   BaseRefMode,
+  BoundLocalFolder,
   CommentPdfMark,
+  ConcreteRunnerMode,
   HunkStatus,
   JobKind,
+  LanguageSetting,
+  LatexEngineSetting,
+  NonGitFolderHint,
   PaperRepoSummary,
   RefinementJob,
   ReviewDocument,
@@ -79,15 +107,11 @@ import type {
 
 const execFileAsync = promisify(execFile)
 const JOBS_STORAGE_KEY = 'reviseStudio.jobs.v1'
+const BOUND_FOLDERS_STORAGE_KEY = 'reviseStudio.boundFolders.v1'
 
 /** Strip any keys with `undefined` values so Orca's strict JSON IPC validator always accepts payloads. */
 function toCleanJson<T>(val: T): T {
   return JSON.parse(JSON.stringify(val)) as T
-}
-
-function expandHome(p: string): string {
-  if (!p) return ''
-  return p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p
 }
 
 async function gitCmd(cwd: string, args: string[]): Promise<string> {
@@ -98,42 +122,11 @@ async function gitCmd(cwd: string, args: string[]): Promise<string> {
   return stdout
 }
 
-function ensureReviewFileExcludedFromGit(worktreePath: string): void {
-  try {
-    const gitFile = path.join(worktreePath, '.git')
-    if (!fs.existsSync(gitFile)) return
-    let gitCommonDir = gitFile
-    if (fs.statSync(gitFile).isFile()) {
-      const text = fs.readFileSync(gitFile, 'utf8')
-      const m = /gitdir:\s*(.+)/.exec(text)
-      if (!m) return
-      const wtGitDir = path.resolve(worktreePath, m[1].trim())
-      const commonFile = path.join(wtGitDir, 'commondir')
-      if (fs.existsSync(commonFile)) {
-        gitCommonDir = path.resolve(wtGitDir, fs.readFileSync(commonFile, 'utf8').trim())
-      } else {
-        gitCommonDir = wtGitDir
-      }
-    }
-    const excludePath = path.join(gitCommonDir, 'info', 'exclude')
-    fs.mkdirSync(path.dirname(excludePath), { recursive: true })
-    const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : ''
-    if (!existing.includes('*.revise-review.json')) {
-      const sep = existing.endsWith('\n') || existing === '' ? '' : '\n'
-      fs.writeFileSync(excludePath, `${existing}${sep}*.revise-review.json\n`, 'utf8')
-    }
-  } catch {
-    // Non-fatal
-  }
-}
-
 function detectPaperInfo(worktreePath: string, repoRoot?: string): {
   paperSlug: string
-  revisionsDir: string
   roundHint: string
 } {
   const base = path.basename(worktreePath)
-  const parent = path.dirname(worktreePath)
   const wtMatch = /^(.+)-wt-(R\d+)$/i.exec(base)
   const genericWtMatch = /^(.+)-wt-[^-]+$/i.exec(base)
   const paperSlug = repoRoot
@@ -144,96 +137,27 @@ function detectPaperInfo(worktreePath: string, repoRoot?: string): {
         ? genericWtMatch[1]
         : base
   const roundHint = wtMatch ? wtMatch[2].toUpperCase() : 'R1'
-  const revParent = repoRoot ? path.dirname(repoRoot) : parent
-  const revisionsDir = path.join(revParent, `${paperSlug}-revisions`)
-  return { paperSlug, revisionsDir, roundHint }
-}
-
-function findLatestRoundArtifacts(revisionsDir: string, roundHint: string): {
-  round: string
-  iterationTag: string
-  changelogPath: string | null
-  cleanPdfPath: string | null
-  diffPdfPath: string | null
-  originalPdfPath: string | null
-  mainTex: string
-} {
-  let mainTex = 'source/main.tex'
-  const profilePath = path.join(revisionsDir, 'profile.yaml')
-  if (fs.existsSync(profilePath)) {
-    const prof = fs.readFileSync(profilePath, 'utf8')
-    const m = /^\s*main_tex\s*:\s*["']?([^"'\n#]+)["']?/m.exec(prof)
-    if (m) mainTex = m[1].trim()
-  }
-
-  let round = roundHint
-  const outputsDir = path.join(revisionsDir, round, 'outputs')
-  const searchDirs: string[] = []
-  if (fs.existsSync(outputsDir)) {
-    searchDirs.push(outputsDir)
-  } else if (fs.existsSync(revisionsDir)) {
-    const rDirs = fs
-      .readdirSync(revisionsDir)
-      .filter((d) => /^R\d+$/i.test(d))
-      .sort()
-      .reverse()
-    if (rDirs.length > 0) {
-      round = rDirs[0]
-      const d = path.join(revisionsDir, round, 'outputs')
-      if (fs.existsSync(d)) searchDirs.push(d)
-    }
-  }
-
-  let changelogPath: string | null = null
-  let cleanPdfPath: string | null = null
-  let diffPdfPath: string | null = null
-  let originalPdfPath: string | null = null
-  let iterationTag = `${round}.1`
-
-  if (searchDirs.length > 0) {
-    const dir = searchDirs[0]
-    const files = fs.readdirSync(dir).sort().reverse()
-    const ch = files.find((f) => f.endsWith('_changelog.md'))
-    const cl = files.find((f) => f.endsWith('_clean.pdf'))
-    const df = files.find((f) => f.endsWith('_diff.pdf'))
-    const og = files.find((f) => f.endsWith('_original.pdf'))
-    if (ch) {
-      changelogPath = path.join(dir, ch)
-      const tm = /^(R\d+\.\d+)_changelog\.md$/i.exec(ch)
-      if (tm) iterationTag = tm[1]
-    }
-    if (cl) cleanPdfPath = path.join(dir, cl)
-    if (df) diffPdfPath = path.join(dir, df)
-    if (og) originalPdfPath = path.join(dir, og)
-  }
-
-  return { round, iterationTag, changelogPath, cleanPdfPath, diffPdfPath, originalPdfPath, mainTex }
+  return { paperSlug, roundHint }
 }
 
 function sanitizeBranchFileTag(branch: string): string {
-  return (
-    branch
-      .replace(/^revise\//i, '')
-      .replace(/[^A-Za-z0-9._-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'branch'
-  )
+  return sanitizePathSegment(branch, 'branch')
 }
 
 function getReviewFilePath(
-  worktreePath: string,
-  iterationTag: string,
-  opts?: { branch?: string; isReadOnly?: boolean; isReviseRound?: boolean }
+  repoRoot: string,
+  branch: string,
+  opts?: { isReadOnly?: boolean }
 ): string {
-  if (opts?.isReadOnly && opts.branch) {
-    return path.join(worktreePath, `.branch-${sanitizeBranchFileTag(opts.branch)}.revise-review.json`)
-  }
-  if (opts?.branch && opts.isReviseRound === false) {
-    return path.join(worktreePath, `${sanitizeBranchFileTag(opts.branch)}.revise-review.json`)
-  }
-  return path.join(worktreePath, `${iterationTag}.revise-review.json`)
+  return getSessionFilePath(repoRoot, branch, { isReadOnly: opts?.isReadOnly })
 }
 
-function readExistingReviewFile(
+function writeReviewFileAtomic(filePath: string, doc: ReviewDocument): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  fs.writeFileSync(filePath, JSON.stringify(doc, null, 2), 'utf8')
+}
+
+function findCachedReviewFileForWorktree(
   worktreePath: string,
   preferredPath?: string | null
 ): { path: string; doc: ReviewDocument } | null {
@@ -245,22 +169,38 @@ function readExistingReviewFile(
       // fall through
     }
   }
-  if (!fs.existsSync(worktreePath)) return null
-  const candidates = fs
-    .readdirSync(worktreePath)
-    .filter((f) => f.endsWith('.revise-review.json') && !f.startsWith('.branch-'))
-    .sort()
-    .reverse()
-  const match = candidates[0]
-  if (!match) return null
-  const full = path.join(worktreePath, match)
-  try {
-    const doc = JSON.parse(fs.readFileSync(full, 'utf8')) as ReviewDocument
-    if (doc && doc.schemaVersion === 1) return { path: full, doc }
-  } catch {
-    return null
+  const absTarget = canonicalPath(worktreePath)
+  const sessionsDir = getSessionsDir()
+  let best: { path: string; doc: ReviewDocument; mtimeMs: number } | null = null
+  if (fs.existsSync(sessionsDir)) {
+    try {
+      for (const fname of fs.readdirSync(sessionsDir)) {
+        if (!fname.endsWith('.revise-review.json')) continue
+        const full = path.join(sessionsDir, fname)
+        try {
+          const doc = JSON.parse(fs.readFileSync(full, 'utf8')) as ReviewDocument
+          if (doc && doc.schemaVersion === 1 && canonicalPath(doc.worktreePath) === absTarget) {
+            const mtimeMs = fs.statSync(full).mtimeMs
+            if (!best || mtimeMs > best.mtimeMs) {
+              best = { path: full, doc, mtimeMs }
+            }
+          }
+        } catch {
+          // ignore unreadable session file
+        }
+      }
+    } catch {
+      // ignore
+    }
   }
-  return null
+  return best ? { path: best.path, doc: best.doc } : null
+}
+
+function readExistingReviewFile(
+  worktreePath: string,
+  preferredPath?: string | null
+): { path: string; doc: ReviewDocument } | null {
+  return findCachedReviewFileForWorktree(worktreePath, preferredPath)
 }
 
 type BuildReviewOptions = {
@@ -309,44 +249,23 @@ async function buildReviewDocument(
   }
 
   const gitCwd = targetWorktreePath ?? repoRoot
-  const { paperSlug, revisionsDir, roundHint } = detectPaperInfo(gitCwd, repoRoot)
+  const { paperSlug } = detectPaperInfo(gitCwd, repoRoot)
+  touchRepoCacheMeta(repoRoot)
 
-  // Match round hint from branch name (e.g. revise/R2 -> R2) when available
-  const branchRoundMatch = /^revise\/(R\d+)$/i.exec(targetBranch)
-  const isReviseRound = Boolean(branchRoundMatch || /-wt-R\d+$/i.test(path.basename(gitCwd)))
-  const effectiveRoundHint = branchRoundMatch ? branchRoundMatch[1].toUpperCase() : roundHint
-  const artifacts = isReviseRound
-    ? findLatestRoundArtifacts(revisionsDir, effectiveRoundHint)
-    : {
-        round: sanitizeBranchFileTag(targetBranch),
-        iterationTag: sanitizeBranchFileTag(targetBranch),
-        changelogPath: null,
-        cleanPdfPath: null,
-        diffPdfPath: null,
-        originalPdfPath: null,
-        mainTex: detectMainTexInDir(gitCwd, fs.existsSync(revisionsDir) ? revisionsDir : null)
-      }
+  const branchTag = sanitizeBranchFileTag(targetBranch)
+  const mainTex = detectMainTexInDir(gitCwd)
+  const parsed = parseChangelogMarkdown('')
 
-  const changelogMd =
-    artifacts.changelogPath && fs.existsSync(artifacts.changelogPath)
-      ? fs.readFileSync(artifacts.changelogPath, 'utf8')
-      : ''
-  const parsed = parseChangelogMarkdown(changelogMd)
+  // Check cached compiled PDFs for this exact repo + branch
+  const branchOutDir = getBranchOutputDir(repoRoot, targetBranch)
+  const cachedCleanPdf = path.join(branchOutDir, `${branchTag}_clean.pdf`)
+  const cachedDiffPdf = path.join(branchOutDir, `${branchTag}_diff.pdf`)
+  const cachedOriginalPdf = path.join(branchOutDir, 'original.pdf')
 
-  const mainTex =
-    parsed.defaultTexFile ??
-    (fs.existsSync(path.join(gitCwd, artifacts.mainTex))
-      ? artifacts.mainTex
-      : detectMainTexInDir(gitCwd, fs.existsSync(revisionsDir) ? revisionsDir : null))
+  const iterationTag = branchTag
+  const round = branchTag
 
-  const iterationTag = isReviseRound ? parsed.iterationTag || artifacts.iterationTag : sanitizeBranchFileTag(targetBranch)
-  const round = isReviseRound ? parsed.round || artifacts.round : sanitizeBranchFileTag(targetBranch)
-
-  const defaultReviewPath = getReviewFilePath(gitCwd, iterationTag, {
-    branch: targetBranch,
-    isReadOnly,
-    isReviseRound
-  })
+  const defaultReviewPath = getReviewFilePath(repoRoot, targetBranch, { isReadOnly })
   const reviewFilePath = opts.reviewFilePathOverride || defaultReviewPath
 
   const existing = preserveExisting ? readExistingReviewFile(gitCwd, reviewFilePath) : null
@@ -421,15 +340,28 @@ async function buildReviewDocument(
   // Manual PDF ownership: keep existing PDF paths only if they match this branch or came from round outputs,
   // and always preserve pdfBuiltForBranch/Base/Fingerprint so UI can show exact ownership & staleness.
   const sameBaseAsPrev = Boolean(existing && existing.doc.baseCommit === baseCommit)
-  const cleanPdfPath = sameComparisonTarget
-    ? (existing?.doc.cleanPdfPath ?? artifacts.cleanPdfPath)
-    : artifacts.cleanPdfPath
-  const diffPdfPath = sameComparisonTarget
-    ? (existing?.doc.diffPdfPath ?? artifacts.diffPdfPath)
-    : artifacts.diffPdfPath
-  const originalPdfPath = sameBaseAsPrev
-    ? (existing?.doc.originalPdfPath ?? artifacts.originalPdfPath)
-    : null
+  const existingClean =
+    sameComparisonTarget && existing?.doc.cleanPdfPath && fs.existsSync(existing.doc.cleanPdfPath)
+      ? existing.doc.cleanPdfPath
+      : fs.existsSync(cachedCleanPdf)
+        ? cachedCleanPdf
+        : null
+  const existingDiff =
+    sameComparisonTarget && existing?.doc.diffPdfPath && fs.existsSync(existing.doc.diffPdfPath)
+      ? existing.doc.diffPdfPath
+      : fs.existsSync(cachedDiffPdf)
+        ? cachedDiffPdf
+        : null
+  const existingOrig =
+    sameBaseAsPrev && existing?.doc.originalPdfPath && fs.existsSync(existing.doc.originalPdfPath)
+      ? existing.doc.originalPdfPath
+      : sameBaseAsPrev && fs.existsSync(cachedOriginalPdf)
+        ? cachedOriginalPdf
+        : null
+
+  const cleanPdfPath = existingClean
+  const diffPdfPath = existingDiff
+  const originalPdfPath = existingOrig
 
   const pdfBuiltForBranch = sameComparisonTarget
     ? (existing?.doc.pdfBuiltForBranch ?? (cleanPdfPath || diffPdfPath ? targetBranch : null))
@@ -437,9 +369,9 @@ async function buildReviewDocument(
       ? targetBranch
       : null
   const pdfBuiltForBase = sameComparisonTarget
-    ? (existing?.doc.pdfBuiltForBase ?? (diffPdfPath ? (parsed.baseCommit || baseCommit) : null))
+    ? (existing?.doc.pdfBuiltForBase ?? (diffPdfPath ? baseCommit : null))
     : diffPdfPath
-      ? (parsed.baseCommit || baseCommit)
+      ? baseCommit
       : null
   const pdfBuiltFingerprint = sameComparisonTarget ? (existing?.doc.pdfBuiltFingerprint ?? null) : null
 
@@ -454,11 +386,11 @@ async function buildReviewDocument(
     baseLabel: resolvedBase.baseLabel,
     ...(desiredCustomBase ? { customBaseRef: desiredCustomBase } : {}),
     availableBranches: repoInfo.branches,
-    revisionsDir,
+    revisionsDir: '',
     paperSlug,
     round,
     iterationTag,
-    branch: targetBranch || `revise/${round}`,
+    branch: targetBranch || defaultBranch,
     baseCommit,
     headCommit,
     mainTex,
@@ -469,7 +401,7 @@ async function buildReviewDocument(
     pdfBuiltForBase,
     pdfBuiltFingerprint,
     worktreeFingerprint,
-    changelogPath: artifacts.changelogPath,
+    changelogPath: null,
     generatedAt: Date.now(),
     hunks,
     imageChanges: collected.imageChanges,
@@ -481,22 +413,13 @@ async function buildReviewDocument(
     remoteBinding: existing?.doc.remoteBinding
   }
 
-  ensureReviewFileExcludedFromGit(gitCwd)
-  fs.writeFileSync(reviewFilePath, JSON.stringify(doc, null, 2), 'utf8')
+  writeReviewFileAtomic(reviewFilePath, doc)
   return { reviewFilePath, document: doc }
 }
 
 function resolveBuildDiffScript(): string | null {
   const bundled = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'lib/build_diff.sh')
-  const candidates = [
-    path.join(os.homedir(), '.agents/skills/revise-anchor/scripts/build_diff.sh'),
-    path.join(os.homedir(), '.orca/bots/bot/skills/revise-anchor/scripts/build_diff.sh'),
-    bundled
-  ]
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c
-  }
-  return null
+  return fs.existsSync(bundled) ? bundled : null
 }
 
 let activeScheduler: ParallelRefinementScheduler | null = null
@@ -509,6 +432,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   const pdfBridge = new PdfBridge()
   activePdfBridge = pdfBridge
   const relay = new PairedServerRelay()
+  // Quietly prune cache entries belonging to deleted repos or expired temp blobs
+  try {
+    pruneStaleCache()
+  } catch {
+    // Non-fatal
+  }
   const remoteJobToEnv = new Map<string, string>()
   const activeJobPollers = new Map<string, ReturnType<typeof setInterval>>()
   const activeOrigPollers = new Map<string, ReturnType<typeof setInterval>>()
@@ -597,7 +526,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             stopTimer(activeJobPollers, key)
           }
         } catch {
-          // Transient Tailscale glitch; retry next tick
+          // Transient remote network glitch; retry next tick
         }
       })()
     }, 3_000)
@@ -746,11 +675,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     (job) => {
       const existing = readExistingReviewFile(job.worktreePath)
       if (!existing) return null
+      const safeTag = job.hunkId.replace(/[^A-Za-z0-9._-]+/g, '_')
       return path.join(
-        existing.doc.revisionsDir,
-        existing.doc.round,
-        'proposals',
-        `proposal_${job.hunkId}_${job.jobId}.json`
+        getBranchProposalsDir(existing.doc.repoRoot || existing.doc.worktreePath, existing.doc.branch),
+        `proposal_${safeTag}_${job.jobId}.json`
       )
     }
   )
@@ -764,19 +692,58 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
     .catch(() => {})
 
-  const readConfig = async (): Promise<
-    RunnerConfig & { manuscriptsRoot: string; syncPullScript: string; cstcloudConfigPath: string }
-  > => {
+  type StudioSettings = {
+    language: LanguageSetting
+    botNameOrId: string
+    runnerMode: RunnerMode
+    maxConcurrency: number
+    latexEngine: LatexEngineSetting
+  }
+
+  const readConfig = async (): Promise<StudioSettings> => {
+    const rawLang = String((await orca.settings.get('language')) || 'auto')
+    const language: LanguageSetting = rawLang === 'en' || rawLang === 'zh-CN' ? rawLang : 'auto'
     const botNameOrId = String((await orca.settings.get('botNameOrId')) || '').trim()
-    const rawRunner = String((await orca.settings.get('runnerMode')) || 'orca-bot')
+    const rawRunner = String((await orca.settings.get('runnerMode')) || 'auto')
     const runnerMode: RunnerMode =
-      rawRunner === 'claude' || rawRunner === 'codex' ? rawRunner : 'orca-bot'
+      rawRunner === 'orca-bot' || rawRunner === 'claude' || rawRunner === 'codex' || rawRunner === 'none'
+        ? rawRunner
+        : 'auto'
     const rawMax = Number((await orca.settings.get('maxConcurrency')) ?? 3)
     const maxConcurrency = Number.isFinite(rawMax) ? Math.max(1, Math.min(6, rawMax)) : 3
-    const manuscriptsRoot = expandHome(String((await orca.settings.get('manuscriptsRoot')) || ''))
-    const syncPullScript = expandHome(String((await orca.settings.get('syncPullScript')) || ''))
-    const cstcloudConfigPath = expandHome(String((await orca.settings.get('cstcloudConfigPath')) || ''))
-    return { botNameOrId, runnerMode, maxConcurrency, manuscriptsRoot, syncPullScript, cstcloudConfigPath }
+    const rawTex = String((await orca.settings.get('latexEngine')) || 'auto')
+    const latexEngine: LatexEngineSetting =
+      rawTex === 'pdflatex' || rawTex === 'xelatex' || rawTex === 'lualatex' ? rawTex : 'auto'
+    return { language, botNameOrId, runnerMode, maxConcurrency, latexEngine }
+  }
+
+  const loadBoundFolders = async (): Promise<BoundLocalFolder[]> => {
+    try {
+      const raw = await orca.storage.get(BOUND_FOLDERS_STORAGE_KEY)
+      if (Array.isArray(raw)) {
+        return (raw as unknown as BoundLocalFolder[]).filter((x) => Boolean(x && typeof x.path === 'string'))
+      }
+    } catch {
+      // ignore
+    }
+    return []
+  }
+
+  const saveBoundFolders = async (list: BoundLocalFolder[]): Promise<void> => {
+    await orca.storage.set(BOUND_FOLDERS_STORAGE_KEY, toCleanJson(list) as unknown as never)
+  }
+
+  const resolveConcreteRunner = async (
+    cfg: StudioSettings,
+    override?: ConcreteRunnerMode
+  ): Promise<ConcreteRunnerMode | null> => {
+    if (override) return override
+    if (cfg.runnerMode === 'none') return null
+    if (cfg.runnerMode === 'auto') {
+      const det = await detectAvailableAiEngine('auto')
+      return det.engine === 'none' ? null : det.engine
+    }
+    return cfg.runnerMode
   }
 
   const activeReviewFiles = new Map<string, string>()
@@ -927,12 +894,25 @@ export default function activate(orca: OrcaWorkerApi): void {
   const discoverReposAndWorktrees = async (): Promise<{
     repos: PaperRepoSummary[]
     worktrees: WorktreeSummary[]
+    boundFolders: BoundLocalFolder[]
+    nonGitFolders: NonGitFolderHint[]
   }> => {
-    const cfg = await readConfig()
     const workspaceMap = new Map<string, string>()
     const candidateDirs = new Set<string>()
+    const nonGitMap = new Map<string, NonGitFolderHint>()
 
-    // 1. From Orca workspaces (any git repo/worktree that looks like a LaTeX paper)
+    const registerCandidateDir = (rawDir: string) => {
+      if (!rawDir || !fs.existsSync(rawDir)) return
+      const abs = path.resolve(rawDir)
+      if (fs.existsSync(path.join(abs, '.git'))) {
+        if (isLikelyLatexDir(abs)) candidateDirs.add(abs)
+      } else {
+        const ng = inspectNonGitLatexDir(abs)
+        if (ng) nonGitMap.set(abs, ng)
+      }
+    }
+
+    // 1. From Orca workspaces (git worktrees and open folders)
     try {
       const wsRes = await orca.host.call('workspace.list', {})
       for (const w of wsRes.workspaces) {
@@ -945,31 +925,47 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
     } catch {
-      // Fall back to filesystem scan
+      // Non-fatal
     }
 
-    // 2. Scan manuscripts mirror root(s) for ALL LaTeX git repos & worktrees (not restricted to *-wt-R*)
-    const scanRoots = [
-      cfg.manuscriptsRoot,
-      path.join(os.homedir(), 'ResearchOS/03_Code_Mirrors/manuscripts')
-    ].filter((r) => Boolean(r) && fs.existsSync(r))
-
-    for (const root of scanRoots) {
-      try {
-        for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-          if (!entry.isDirectory()) continue
-          if (entry.name.startsWith('.') || entry.name.endsWith('-revisions')) continue
-          const full = path.resolve(root, entry.name)
-          if (fs.existsSync(path.join(full, '.git')) && isLikelyLatexDir(full)) {
-            candidateDirs.add(full)
+    // 2. From Orca projects (including repos that haven't created extra worktrees yet)
+    try {
+      const projRes = await orca.host.call('project.list', {})
+      for (const p of projRes.projects) {
+        if (p.path && fs.existsSync(p.path)) {
+          const abs = path.resolve(p.path)
+          if (fs.existsSync(path.join(abs, '.git')) && isLikelyLatexDir(abs)) {
+            candidateDirs.add(abs)
           }
         }
-      } catch {
-        // ignore unreadable root
+      }
+    } catch {
+      // Host may be older or mocked without project.list
+    }
+
+    // 3. From user-bound local folders / scan roots stored in plugin storage (zero personal hardcoding)
+    const boundFolders = await loadBoundFolders()
+    for (const bf of boundFolders) {
+      const abs = path.resolve(expandHome(bf.path))
+      if (!fs.existsSync(abs)) continue
+      if (bf.kind === 'paper') {
+        registerCandidateDir(abs)
+      } else {
+        try {
+          for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+            if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+            const child = path.resolve(abs, entry.name)
+            if (fs.existsSync(path.join(child, '.git')) && isLikelyLatexDir(child)) {
+              candidateDirs.add(child)
+            }
+          }
+        } catch {
+          // ignore unreadable scan root
+        }
       }
     }
 
-    // 3. Group all discovered directories by their canonical repoRoot
+    // 4. Group all discovered directories by their canonical repoRoot
     const reposByRoot = new Map<string, PaperRepoSummary>()
     const seenWorktreePaths = new Set<string>()
     const summaries: WorktreeSummary[] = []
@@ -983,9 +979,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       if (reposByRoot.has(info.repoRoot)) continue
 
-      const { paperSlug, revisionsDir } = detectPaperInfo(info.repoRoot, info.repoRoot)
-      const revDirExists = fs.existsSync(revisionsDir) ? revisionsDir : null
-      const mainTex = detectMainTexInDir(info.repoRoot, revDirExists)
+      const { paperSlug } = detectPaperInfo(info.repoRoot, info.repoRoot)
+      const mainTex = detectMainTexInDir(info.repoRoot)
 
       for (const b of info.branches) {
         if (b.worktreePath) {
@@ -1007,17 +1002,10 @@ export default function activate(orca: OrcaWorkerApi): void {
             !b.isDefault || b.isDirty || Boolean(existing) || info.branches.length === 1
           if (includeInWorktreeList && !seenWorktreePaths.has(b.worktreePath)) {
             seenWorktreePaths.add(b.worktreePath)
-            const wtInfo = detectPaperInfo(b.worktreePath, info.repoRoot)
-            const branchRoundMatch = /^revise\/(R\d+)$/i.exec(b.name)
-            const isRev = Boolean(branchRoundMatch || /-wt-R\d+$/i.test(path.basename(b.worktreePath)))
-            const artifacts = isRev
-              ? findLatestRoundArtifacts(revisionsDir, branchRoundMatch ? branchRoundMatch[1].toUpperCase() : wtInfo.roundHint)
-              : {
-                  round: sanitizeBranchFileTag(b.name),
-                  iterationTag: sanitizeBranchFileTag(b.name),
-                  cleanPdfPath: null,
-                  diffPdfPath: null
-                }
+            const bTag = sanitizeBranchFileTag(b.name)
+            const outDir = getBranchOutputDir(info.repoRoot, b.name)
+            const fallbackClean = path.join(outDir, `${bTag}_clean.pdf`)
+            const fallbackDiff = path.join(outDir, `${bTag}_diff.pdf`)
             summaries.push({
               worktreePath: b.worktreePath,
               workspaceId: b.workspaceId,
@@ -1025,10 +1013,10 @@ export default function activate(orca: OrcaWorkerApi): void {
               repoRoot: info.repoRoot,
               defaultBranch: info.defaultBranch,
               isMainWorktree: b.isMainWorktree,
-              round: existing?.doc.round ?? artifacts.round,
-              iterationTag: existing?.doc.iterationTag ?? artifacts.iterationTag,
+              round: existing?.doc.round ?? bTag,
+              iterationTag: existing?.doc.iterationTag ?? bTag,
               branch: existing?.doc.branch ?? b.name,
-              revisionsDir: revDirExists,
+              revisionsDir: null,
               reviewFilePath: existing?.path ?? null,
               totalHunks: b.totalHunks,
               acceptedHunks: b.acceptedHunks,
@@ -1038,8 +1026,8 @@ export default function activate(orca: OrcaWorkerApi): void {
               readyProposals: b.readyProposals,
               imageCount: images.length,
               otherFileCount: existing?.doc.otherFiles?.length ?? 0,
-              cleanPdfPath: existing?.doc.cleanPdfPath ?? artifacts.cleanPdfPath,
-              diffPdfPath: existing?.doc.diffPdfPath ?? artifacts.diffPdfPath
+              cleanPdfPath: existing?.doc.cleanPdfPath ?? (fs.existsSync(fallbackClean) ? fallbackClean : null),
+              diffPdfPath: existing?.doc.diffPdfPath ?? (fs.existsSync(fallbackDiff) ? fallbackDiff : null)
             })
           }
         }
@@ -1049,7 +1037,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         repoRoot: info.repoRoot,
         paperSlug,
         defaultBranch: info.defaultBranch,
-        revisionsDir: revDirExists,
+        revisionsDir: null,
         mainTex,
         branches: info.branches
       })
@@ -1060,7 +1048,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (a.isMainWorktree !== b.isMainWorktree) return a.isMainWorktree ? 1 : -1
       return a.paperSlug.localeCompare(b.paperSlug) || a.branch.localeCompare(b.branch)
     })
-    return { repos, worktrees: summaries }
+    return {
+      repos,
+      worktrees: summaries,
+      boundFolders,
+      nonGitFolders: [...nonGitMap.values()].sort((a, b) => a.name.localeCompare(b.name))
+    }
   }
 
   const discoverWorktrees = async (): Promise<WorktreeSummary[]> => {
@@ -1070,33 +1063,41 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const openInWideEditor = async (worktreePath: string, reviewFilePath: string): Promise<boolean> => {
     const absWt = path.resolve(worktreePath)
-    const rel = path.relative(absWt, reviewFilePath)
-    try {
-      const wsRes = await orca.host.call('workspace.list', {})
-      const ws = wsRes.workspaces.find(
-        (w) => w.path === worktreePath || path.resolve(w.path) === absWt
-      )
-      if (ws) {
-        await orca.host.call('workspace.open', { workspaceId: ws.id })
-        await orca.host.call('editor.open', { workspaceId: ws.id, path: rel })
-        return true
+    const absReview = path.resolve(reviewFilePath)
+    // If review file happens to live inside an open workspace, use host editor.open directly
+    if (absReview.startsWith(`${absWt}${path.sep}`)) {
+      const rel = path.relative(absWt, absReview)
+      try {
+        const wsRes = await orca.host.call('workspace.list', {})
+        const ws = wsRes.workspaces.find(
+          (w) => w.path === worktreePath || path.resolve(w.path) === absWt
+        )
+        if (ws) {
+          await orca.host.call('workspace.open', { workspaceId: ws.id })
+          await orca.host.call('editor.open', { workspaceId: ws.id, path: rel })
+          return true
+        }
+      } catch {
+        // Fallback to CLI below
       }
-    } catch {
-      // Fallback to orca CLI open --editor
     }
     if (!fs.existsSync(reviewFilePath)) {
       return false
     }
+    if (process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN === '1') {
+      return true
+    }
     try {
       const orcaBin = resolveOrcaBin()
+      const pluginKey = await resolvePluginKey()
       await execFileAsync(
         orcaBin,
-        ['plugin', 'open', 'local.latex-revise-studio', '--editor', reviewFilePath],
+        ['plugin', 'open', pluginKey, '--editor', reviewFilePath],
         { timeout: 15_000 }
       )
       return true
     } catch (err) {
-      orca.log(`openInWideEditor fallback failed: ${err instanceof Error ? err.message : String(err)}`)
+      orca.log(`openInWideEditor failed: ${err instanceof Error ? err.message : String(err)}`)
       return false
     }
   }
@@ -1126,7 +1127,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     try {
       const cfg = await readConfig()
-      const bots = await listAvailableOrcaBots(resolveOrcaBin(), 10_000)
+      const [bots, aiDet] = await Promise.all([
+        listAvailableOrcaBots(resolveOrcaBin(), 10_000).catch(() => [] as AvailableBot[]),
+        detectAvailableAiEngine(cfg.runnerMode)
+      ])
       const selfBot = selectOrcaBotFromList(
         bots.map((b) => ({
           id: b.id,
@@ -1138,7 +1142,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       return toCleanJson({
         ok: true,
         bots,
-        ...(selfBot?.id ? { selfBotId: selfBot.id } : {})
+        ...(selfBot?.id ? { selfBotId: selfBot.id } : {}),
+        resolvedAiEngine: aiDet.engine,
+        language: cfg.language,
+        runnerMode: cfg.runnerMode,
+        botNameOrId: cfg.botNameOrId
       })
     } catch (err) {
       return {
@@ -1149,14 +1157,108 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
+  orca.panels.handle('studio.bindFolder', async ({ path: rawPath, kind, pickDialog }) => {
+    let targetPath = rawPath ? expandHome(rawPath.trim()) : ''
+    if (pickDialog || !targetPath) {
+      const picked = await pickLocalFolderDialog('Select a LaTeX paper folder or scan root')
+      if (picked.cancelled) return { ok: false, cancelled: true }
+      if (!picked.path) return { ok: false, error: picked.error || 'No folder selected' }
+      targetPath = picked.path
+    }
+    const abs = path.resolve(targetPath)
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+      return { ok: false, error: `Directory not found: ${abs}` }
+    }
+
+    // Auto-infer kind if not explicitly provided
+    let resolvedKind: 'paper' | 'scan-root' = kind ?? 'paper'
+    if (!kind) {
+      const directLatexOrGit = fs.existsSync(path.join(abs, '.git')) || isLikelyLatexDir(abs)
+      if (!directLatexOrGit) {
+        try {
+          const hasLatexChild = fs
+            .readdirSync(abs, { withFileTypes: true })
+            .some((e) => e.isDirectory() && !e.name.startsWith('.') && isLikelyLatexDir(path.join(abs, e.name)))
+          if (hasLatexChild) resolvedKind = 'scan-root'
+        } catch {
+          // keep 'paper'
+        }
+      }
+    }
+
+    const list = await loadBoundFolders()
+    const filtered = list.filter((x) => path.resolve(expandHome(x.path)) !== abs)
+    const entry: BoundLocalFolder = { path: abs, kind: resolvedKind, addedAt: Date.now() }
+    filtered.push(entry)
+    await saveBoundFolders(filtered)
+
+    const nonGit = resolvedKind === 'paper' ? inspectNonGitLatexDir(abs) : null
+    return toCleanJson({ ok: true, bound: entry, nonGit })
+  })
+
+  orca.panels.handle('studio.unbindFolder', async ({ path: rawPath }) => {
+    const abs = path.resolve(expandHome(rawPath.trim()))
+    const list = await loadBoundFolders()
+    const next = list.filter((x) => path.resolve(expandHome(x.path)) !== abs)
+    await saveBoundFolders(next)
+    return { ok: true }
+  })
+
+  orca.panels.handle('studio.initGitRepo', async ({ dirPath, initialBranch }) => {
+    const res = await initGitBaselineRepo(expandHome(dirPath), initialBranch || 'main')
+    return toCleanJson(res)
+  })
+
+  orca.panels.handle('studio.envDoctor', async () => {
+    const cfg = await readConfig()
+    return toCleanJson(await runEnvDoctor(cfg.runnerMode))
+  })
+
+  orca.panels.handle('studio.cacheInfo', async () => {
+    return toCleanJson(getCacheStats())
+  })
+
+  orca.panels.handle('studio.clearCache', async (input) => {
+    if (input?.openFolder) {
+      const root = getCacheRoot()
+      fs.mkdirSync(root, { recursive: true })
+      const opened = await openPathInOs(root)
+      return toCleanJson({ ok: opened.ok, stats: getCacheStats(), ...(opened.error ? { error: opened.error } : {}) })
+    }
+    const { freedBytes, stats } = clearAllCache()
+    activeReviewFiles.clear()
+    pdfBridge.clear()
+    return toCleanJson({ ok: true, freedBytes, stats })
+  })
+
+  orca.panels.handle('studio.setPreferences', async ({ language, runnerMode, botNameOrId, latexEngine }) => {
+    if (language !== undefined) await orca.settings.set('language', language)
+    if (runnerMode !== undefined) await orca.settings.set('runnerMode', runnerMode)
+    if (botNameOrId !== undefined) await orca.settings.set('botNameOrId', botNameOrId)
+    if (latexEngine !== undefined) await orca.settings.set('latexEngine', latexEngine)
+    const cfg = await readConfig()
+    const aiDet = await detectAvailableAiEngine(cfg.runnerMode)
+    return toCleanJson({
+      ok: true,
+      settings: {
+        language: cfg.language,
+        botNameOrId: cfg.botNameOrId,
+        runnerMode: cfg.runnerMode,
+        resolvedAiEngine: aiDet.engine,
+        maxConcurrency: cfg.maxConcurrency,
+        latexEngine: cfg.latexEngine
+      }
+    })
+  })
+
   orca.panels.handle('studio.discover', async () => {
     const cfg = await readConfig()
-    const { repos, worktrees } = await discoverReposAndWorktrees()
+    const { repos, worktrees, boundFolders, nonGitFolders } = await discoverReposAndWorktrees()
     const allJobs = [...scheduler.listJobs()]
     const seenWt = new Set(worktrees.map((w) => w.worktreePath))
     const seenRepo = new Set(repos.map((r) => r.repoRoot))
 
-    // Also include repos, worktrees & jobs hosted on paired Orca servers (e.g. Tailscale Mac mini)
+    // Also include repos, worktrees & jobs hosted on paired remote Orca servers
     const envs = await relay.listPairedEnvironments()
     for (const env of envs) {
       try {
@@ -1190,28 +1292,39 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
         }
       } catch {
-        // Paired server offline or plugin not loaded in dev mode there
+        // Paired server offline or plugin not loaded there
       }
     }
 
+    const [aiDet, bots] = await Promise.all([
+      detectAvailableAiEngine(cfg.runnerMode),
+      listAvailableOrcaBots(resolveOrcaBin(), 4_000).catch(() => [] as AvailableBot[])
+    ])
+
     let botServerOn: string | undefined
-    if (cfg.runnerMode === 'orca-bot') {
+    if (aiDet.engine === 'orca-bot') {
       try {
         const resolved = await resolveOrcaBotTarget(resolveOrcaBin(), cfg.botNameOrId, 4_000)
         botServerOn = resolved.serverOn
       } catch {
-        // Non-fatal: remote server may be offline right now
+        // Non-fatal
       }
     }
     return toCleanJson({
       worktrees,
       repos,
       jobs: allJobs,
+      boundFolders,
+      nonGitFolders,
+      bots,
       settings: {
+        language: cfg.language,
         botNameOrId: cfg.botNameOrId,
         botServerOn,
         runnerMode: cfg.runnerMode,
-        maxConcurrency: cfg.maxConcurrency
+        resolvedAiEngine: aiDet.engine,
+        maxConcurrency: cfg.maxConcurrency,
+        latexEngine: cfg.latexEngine
       }
     })
   })
@@ -1232,10 +1345,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         30_000
       )
       const doc = refreshed.document
-      const reviewFilePath = getReviewFilePath(doc.worktreePath, doc.iterationTag, {
-        branch: doc.branch,
+      const reviewFilePath = getReviewFilePath(doc.repoRoot || doc.worktreePath, doc.branch, {
         isReadOnly: doc.isReadOnly
       })
+      writeReviewFileAtomic(reviewFilePath, doc)
       relay.rememberWorktree(doc.worktreePath, remoteEnv, [
         doc.cleanPdfPath,
         doc.diffPdfPath,
@@ -1643,7 +1756,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle(
     'studio.dispatchRefine',
-    async ({ worktreePath, hunkId, comment, structuralMode, runnerOverride }) => {
+    async ({ worktreePath, hunkId, comment, structuralMode, runnerOverride, botOverride }) => {
       const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
       if (remoteEnv) {
         const res = await relay.request<{ ok: boolean; job?: RefinementJob; error?: string }>(
@@ -1654,7 +1767,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             hunkId,
             comment,
             structuralMode,
-            ...(runnerOverride ? { runnerOverride } : {})
+            ...(runnerOverride ? { runnerOverride } : {}),
+            ...(botOverride ? { botOverride } : {})
           },
           30_000
         )
@@ -1667,24 +1781,31 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       await jobsHydrated
       const existing = readSessionFile(worktreePath)
-      if (!existing) return { ok: false, error: '未找到审阅会话文件' }
+      if (!existing) return { ok: false, error: 'Review session not found. Please refresh.' }
       if (existing.doc.isReadOnly) {
-        return { ok: false, error: '当前分支为只读预览，请先点顶栏「创建 Worktree」后再派发精修' }
+        return { ok: false, error: 'This branch is read-only. Create an editable worktree first.' }
       }
       const hunk = existing.doc.hunks.find((h) => h.hunkId === hunkId)
-      if (!hunk) return { ok: false, error: `未找到改动块 ${hunkId}` }
+      if (!hunk) return { ok: false, error: `Block ${hunkId} not found` }
       const trimmed = comment.trim()
-      if (!trimmed) return { ok: false, error: '请输入你的二次优化意见' }
+      if (!trimmed) return { ok: false, error: 'Please enter refinement instructions.' }
 
       const cfg = await readConfig()
+      const concreteRunner = await resolveConcreteRunner(cfg, runnerOverride)
+      if (!concreteRunner) {
+        return {
+          ok: false,
+          error: 'No AI engine is available. Create an Orca Bot or install Claude Code / Codex CLI, or switch runner mode in Settings.'
+        }
+      }
       const effCfg: RunnerConfig = {
-        botNameOrId: cfg.botNameOrId,
-        runnerMode: runnerOverride ?? cfg.runnerMode,
+        botNameOrId: botOverride !== undefined ? botOverride : cfg.botNameOrId,
+        runnerMode: concreteRunner,
         maxConcurrency: cfg.maxConcurrency
       }
       if (hunk.draftComment) {
         hunk.draftComment = ''
-        fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+        writeReviewFileAtomic(existing.path, existing.doc)
       }
 
       const job = scheduler.enqueue(existing.doc, hunk, trimmed, effCfg, Boolean(structuralMode))
@@ -1694,7 +1815,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle(
     'studio.dispatchGlobal',
-    async ({ worktreePath, instruction, selectedHunkIds, selectedImageIds, runnerOverride }) => {
+    async ({ worktreePath, instruction, selectedHunkIds, selectedImageIds, runnerOverride, botOverride }) => {
       const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
       if (remoteEnv) {
         const res = await relay.request<{
@@ -1711,7 +1832,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             instruction,
             selectedHunkIds,
             selectedImageIds,
-            ...(runnerOverride ? { runnerOverride } : {})
+            ...(runnerOverride ? { runnerOverride } : {}),
+            ...(botOverride ? { botOverride } : {})
           },
           35_000
         )
@@ -1724,12 +1846,21 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       await jobsHydrated
       const existing = readSessionFile(worktreePath)
-      if (!existing) return { ok: false, error: '未找到审阅会话文件，请先刷新工作树' }
+      if (!existing) return { ok: false, error: 'Review session not found. Please refresh.' }
       if (existing.doc.isReadOnly) {
-        return { ok: false, error: '当前分支为只读预览，请先点顶栏「创建 Worktree」后再派发指令' }
+        return { ok: false, error: 'This branch is read-only. Create an editable worktree first.' }
       }
       const trimmed = instruction.trim()
-      if (!trimmed) return { ok: false, error: '请输入要派发给 Bot 的修改指令' }
+      if (!trimmed) return { ok: false, error: 'Please enter an instruction to dispatch.' }
+
+      const cfg = await readConfig()
+      const concreteRunner = await resolveConcreteRunner(cfg, runnerOverride)
+      if (!concreteRunner) {
+        return {
+          ok: false,
+          error: 'No AI engine is available. Create an Orca Bot or install Claude Code / Codex CLI, or switch runner mode in Settings.'
+        }
+      }
 
       const hunksSel = (selectedHunkIds ?? [])
         .map((id) => existing.doc.hunks.find((h) => h.hunkId === id))
@@ -1745,7 +1876,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             ? 'batch'
             : 'global'
 
-      // Capture hidden Git snapshot BEFORE the Bot touches any files on disk
+      // Capture hidden Git snapshot BEFORE the AI touches any files on disk
       let snapshot: WorktreeSnapshot
       try {
         snapshot = await createWorktreeSnapshot(
@@ -1755,14 +1886,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       } catch (err) {
         return {
           ok: false,
-          error: `创建派发前安全快照失败：${err instanceof Error ? err.message : String(err)}`
+          error: `Failed to capture pre-dispatch rollback snapshot: ${err instanceof Error ? err.message : String(err)}`
         }
       }
 
-      const cfg = await readConfig()
       const effCfg: RunnerConfig = {
-        botNameOrId: cfg.botNameOrId,
-        runnerMode: runnerOverride ?? cfg.runnerMode,
+        botNameOrId: botOverride !== undefined ? botOverride : cfg.botNameOrId,
+        runnerMode: concreteRunner,
         maxConcurrency: cfg.maxConcurrency
       }
 
@@ -1778,7 +1908,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
       snapshot.jobId = job.jobId
       existing.doc.recentSnapshots = [snapshot, ...(existing.doc.recentSnapshots ?? [])].slice(0, 12)
-      fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+      writeReviewFileAtomic(existing.path, existing.doc)
       const cleanDoc = toCleanJson(existing.doc)
       orca.panels.post('studio.sessionUpdated', {
         worktreePath: cleanDoc.worktreePath,
@@ -1908,8 +2038,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         ok: false,
         cleanPdfPath: doc.cleanPdfPath,
         diffPdfPath: doc.diffPdfPath,
-        summary: '未找到 build_diff.sh 脚本',
-        error: '未找到 revise-anchor/scripts/build_diff.sh'
+        summary: 'Bundled build_diff.sh script not found',
+        error: 'Bundled src/lib/build_diff.sh is missing from the plugin directory.'
       }
     }
     if (doc.isReadOnly) {
@@ -1917,15 +2047,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         ok: false,
         cleanPdfPath: doc.cleanPdfPath,
         diffPdfPath: doc.diffPdfPath,
-        summary: '只读分支无法直接编译，请先创建 Worktree',
-        error: '当前为只读分支预览，请先点击顶栏「创建 Worktree」后再编译 PDF'
+        summary: 'Read-only branch cannot compile directly',
+        error: 'Create an editable worktree for this branch before compiling PDFs.'
       }
     }
-    const useRevisionsOut = Boolean(doc.revisionsDir && fs.existsSync(doc.revisionsDir) && /^R\d+$/i.test(doc.round))
-    const branchHash = crypto.createHash('sha1').update(`${doc.worktreePath}|${doc.branch}`).digest('hex').slice(0, 10)
-    const outDir = useRevisionsOut
-      ? path.join(doc.revisionsDir, doc.round, 'outputs')
-      : path.join(os.tmpdir(), 'latex-revise-studio', 'builds', `${doc.paperSlug}-${branchHash}`)
+    const cfg = await readConfig()
+    const engine = detectLatexEngineForFile(path.join(doc.worktreePath, doc.mainTex), cfg.latexEngine)
+    const outDir = getBranchOutputDir(doc.repoRoot || doc.worktreePath, doc.branch)
+    const tag = sanitizeBranchFileTag(doc.branch)
     fs.mkdirSync(outDir, { recursive: true })
 
     try {
@@ -1942,9 +2071,11 @@ export default function activate(orca: OrcaWorkerApi): void {
           '--out',
           outDir,
           '--tag',
-          doc.iterationTag
+          tag,
+          '--engine',
+          engine
         ],
-        { timeout: 180_000, maxBuffer: 8 * 1024 * 1024 }
+        { env: augmentedPathEnv(), timeout: 180_000, maxBuffer: 8 * 1024 * 1024 }
       )
       const combined = `${stdout}\n${stderr}`
       const cleanMatch = /CLEAN_PDF=(.+)/.exec(combined)
@@ -2295,7 +2426,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const job = (async () => {
         let res: { ok: boolean; pdfPath: string | null; summary: string }
         try {
-          res = await buildOriginalPdf(doc)
+          const cfg = await readConfig()
+          const engine = detectLatexEngineForFile(path.join(doc.worktreePath, doc.mainTex), cfg.latexEngine)
+          res = await buildOriginalPdf(doc, engine)
         } catch (err) {
           res = { ok: false, pdfPath: null, summary: err instanceof Error ? err.message : String(err) }
         }
@@ -2509,12 +2642,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       return toCleanJson(await relay.request(remoteEnv, 'studio.getSyncConfig', { worktreePath }, 20_000))
     }
     try {
-      const cfg = await readConfig()
       const existing = readSessionFile(worktreePath)
       const repoRoot = existing?.doc.repoRoot || path.resolve(worktreePath)
       const paperSlug = existing?.doc.paperSlug || detectPaperInfo(repoRoot, repoRoot).paperSlug
-      const platforms = await loadPlatformConfigs(orca, cfg.cstcloudConfigPath)
-      const { binding } = await resolveProjectBinding(orca, repoRoot, paperSlug, cfg.cstcloudConfigPath)
+      const platforms = await loadPlatformConfigs(orca)
+      const { binding } = await resolveProjectBinding(orca, repoRoot, paperSlug)
       return toCleanJson({ ok: true, platforms, binding })
     } catch (err) {
       return { ok: false, platforms: [], binding: null, error: err instanceof Error ? err.message : String(err) }
@@ -2529,24 +2661,23 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
     }
     try {
-      const cfg = await readConfig()
       const existing = readSessionFile(worktreePath)
       const repoRoot = existing?.doc.repoRoot || path.resolve(worktreePath)
       const paperSlug = existing?.doc.paperSlug || detectPaperInfo(repoRoot, repoRoot).paperSlug
 
       if (platformUpdate) {
-        await savePlatformConfig(orca, platformUpdate, cfg.cstcloudConfigPath)
+        await savePlatformConfig(orca, platformUpdate)
       }
       if (projectUrl !== undefined) {
         await saveProjectBindingUrl(orca, repoRoot, projectUrl)
       }
 
-      const platforms = await loadPlatformConfigs(orca, cfg.cstcloudConfigPath)
-      const { binding } = await resolveProjectBinding(orca, repoRoot, paperSlug, cfg.cstcloudConfigPath)
+      const platforms = await loadPlatformConfigs(orca)
+      const { binding } = await resolveProjectBinding(orca, repoRoot, paperSlug)
       let cleanDoc: ReviewDocument | undefined
       if (existing) {
         existing.doc.remoteBinding = binding
-        fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+        writeReviewFileAtomic(existing.path, existing.doc)
         cleanDoc = toCleanJson(existing.doc)
         orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
       }
@@ -2563,13 +2694,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         await relay.request(remoteEnv, 'studio.remoteSyncPreflight', { worktreePath }, 120_000)
       )
     }
-    const cfg = await readConfig()
     const existing = readSessionFile(worktreePath)
     if (!existing) {
       return {
         ok: false,
         blocked: true,
-        blockReason: '未找到审阅会话文件',
+        blockReason: 'Review session not found. Please refresh.',
         pulledFresh: false,
         upstreamChangedFiles: [],
         newCommentsCount: 0,
@@ -2581,9 +2711,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return toCleanJson(
       await runRemoteSyncPreflight({
         orca,
-        doc: existing.doc,
-        syncPullScript: cfg.syncPullScript,
-        cstcloudConfigPath: cfg.cstcloudConfigPath
+        doc: existing.doc
       })
     )
   })
@@ -2603,13 +2731,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       return toCleanJson(res)
     }
 
-    const cfg = await readConfig()
     const existing = readSessionFile(worktreePath)
     if (!existing) {
-      return { ok: false, pushedCount: 0, deletedCount: 0, failedFiles: [], summary: '未找到审阅会话文件', error: '未找到审阅会话文件' }
+      return { ok: false, pushedCount: 0, deletedCount: 0, failedFiles: [], summary: 'Review session not found', error: 'Review session not found' }
     }
     if (existing.doc.isReadOnly) {
-      return { ok: false, pushedCount: 0, deletedCount: 0, failedFiles: [], summary: '只读分支不可直接推送', error: '请先创建 Worktree' }
+      return { ok: false, pushedCount: 0, deletedCount: 0, failedFiles: [], summary: 'Read-only branch cannot push', error: 'Create an editable worktree first.' }
     }
 
     return await withWriteLock(existing.doc.worktreePath, async () => {
@@ -2617,8 +2744,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         orca,
         doc: existing.doc,
         selectedFiles,
-        allowDelete,
-        cstcloudConfigPath: cfg.cstcloudConfigPath
+        allowDelete
       })
       if (pushRes.ok && mergeToMainAfter && existing.doc.branch !== (existing.doc.defaultBranch || 'main')) {
         const mergeRes = await mergeBranchIntoDefault({
@@ -2680,25 +2806,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     if (!targetPath || !fs.existsSync(targetPath)) {
-      return { opened: false, error: 'PDF 文件不存在' }
+      return { opened: false, error: 'PDF file not found' }
     }
-    try {
-      await execFileAsync('open', [targetPath], { timeout: 5000 })
-      return { opened: true }
-    } catch (err) {
-      return { opened: false, error: err instanceof Error ? err.message : String(err) }
-    }
+    const opened = await openPathInOs(targetPath)
+    return { opened: opened.ok, ...(opened.error ? { error: opened.error } : {}) }
   })
 
   orca.commands.register('latex-revise-studio.openReview', async () => {
     const worktrees = await discoverWorktrees()
     if (worktrees.length === 0) {
-      return '未发现修订工作树（*-wt-R* 或 revise/R* 分支）。'
+      return 'No LaTeX repositories found. Open a LaTeX project in Orca or bind a local folder in the LaTeX Revise Studio panel.'
     }
     const target = worktrees[0]
     const { reviewFilePath } = await buildReviewDocument(target.worktreePath, true)
     await openInWideEditor(target.worktreePath, reviewFilePath)
-    return `已打开 ${target.paperSlug} (${target.iterationTag}) 宽屏审阅台`
+    return `Opened ${target.paperSlug} (${target.branch}) in LaTeX Revise Studio`
   })
 }
 

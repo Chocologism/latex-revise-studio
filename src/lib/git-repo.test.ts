@@ -10,6 +10,7 @@ import {
   inspectRepoBranches,
   resolveBaseCommit
 } from './git-repo'
+import { getSessionFilePath } from './storage-paths'
 import * as main from '../worker'
 
 function initTestPaperRepo(): { root: string; repo: string; wtFeature: string; baseSha: string } {
@@ -218,13 +219,13 @@ test('worker aggregates all repo branches, supports read-only branch comparison,
     settings: {
       botNameOrId: 'Revision Bot',
       runnerMode: 'orca-bot',
-      maxConcurrency: 3,
-      manuscriptsRoot: root
+      maxConcurrency: 3
     }
   })
 
   const worker = await mountWorker(main, { host })
   try {
+    await worker.request('studio.bindFolder', { path: root, kind: 'scan-root' })
     const info = await inspectRepoBranches(repo)
     assert.equal(info.defaultBranch, 'main')
     assert.ok(info.branches.some((b) => b.name === 'exp/ablation' && b.worktreePath === null))
@@ -293,17 +294,25 @@ test('watchSession immediately syncs stale pre-upgrade review JSON containing ol
   execFileSync('git', ['-C', wtFeature, 'add', '-A'])
   execFileSync('git', ['-C', wtFeature, 'commit', '-q', '-m', 'R1.4 edit + same-name image replace'])
 
-  // Seed an old pre-upgrade review JSON (missing worktreeFingerprint and imageChanges, old headCommit)
+  const prevCacheEnv = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const testCacheDir = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = testCacheDir
+
+  // Seed an old pre-upgrade cached review JSON (missing worktreeFingerprint and imageChanges, old headCommit)
+  const repoRootPath = path.join(root, 'my_paper')
+  const staleSessionPath = getSessionFilePath(repoRootPath, 'polish/intro')
+  fs.mkdirSync(path.dirname(staleSessionPath), { recursive: true })
   fs.writeFileSync(
-    path.join(wtFeature, 'R1.1.revise-review.json'),
+    staleSessionPath,
     JSON.stringify(
       {
         schemaVersion: 1,
         worktreePath: wtFeature,
-        revisionsDir: path.join(root, 'my_paper-revisions'),
+        repoRoot: repoRootPath,
+        revisionsDir: '',
         paperSlug: 'my_paper',
-        round: 'R1',
-        iterationTag: 'R1.1',
+        round: 'polish-intro',
+        iterationTag: 'polish-intro',
         branch: 'polish/intro',
         baseCommit: baseSha,
         headCommit: baseSha.slice(0, 7),
@@ -325,7 +334,7 @@ test('watchSession immediately syncs stale pre-upgrade review JSON containing ol
   const host = mockHost({
     capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own', 'notifications:show'],
     results: { 'workspace.list': { workspaces: [], truncated: false } },
-    settings: { botNameOrId: 'Revision Bot', runnerMode: 'orca-bot', maxConcurrency: 3, manuscriptsRoot: root }
+    settings: { botNameOrId: 'Revision Bot', runnerMode: 'orca-bot', maxConcurrency: 3 }
   })
 
   const worker = await mountWorker(main, { host })
@@ -333,7 +342,7 @@ test('watchSession immediately syncs stale pre-upgrade review JSON containing ol
     await worker.request('studio.watchSession', { worktreePath: wtFeature, active: true })
     // Give the immediate startup sync check a moment to complete
     await new Promise((r) => setTimeout(r, 450))
-    const updated = JSON.parse(fs.readFileSync(path.join(wtFeature, 'R1.1.revise-review.json'), 'utf8')) as {
+    const updated = JSON.parse(fs.readFileSync(staleSessionPath, 'utf8')) as {
       worktreeFingerprint?: string
       hunks: { newText: string }[]
       imageChanges?: { file: string; changeKind: string }[]
@@ -346,6 +355,8 @@ test('watchSession immediately syncs stale pre-upgrade review JSON containing ol
     await worker.request('studio.watchSession', { worktreePath: wtFeature, active: false })
   } finally {
     await worker.deactivate()
+    if (prevCacheEnv === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCacheEnv
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

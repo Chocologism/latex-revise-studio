@@ -10,16 +10,15 @@ import {
   selectExistingHunkChat,
   selectOrcaBotFromList
 } from './lib/refinement-runner'
+import { getBranchProposalsDir } from './lib/storage-paths'
 import type { ReviewDocument, ReviewHunk } from './types'
 import * as main from './worker'
 
-function createSyntheticWorktree(): { root: string; repo: string; wt: string; revDir: string } {
+function createSyntheticWorktree(): { root: string; repo: string; wt: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'latex-revise-studio-test-'))
   const repo = path.join(root, 'demo_paper')
   const wt = path.join(root, 'demo_paper-wt-R1')
-  const revDir = path.join(root, 'demo_paper-revisions')
   fs.mkdirSync(path.join(repo, 'source'), { recursive: true })
-  fs.mkdirSync(path.join(revDir, 'R1', 'outputs'), { recursive: true })
 
   fs.writeFileSync(
     path.join(repo, 'source', 'main.tex'),
@@ -31,7 +30,6 @@ function createSyntheticWorktree(): { root: string; repo: string; wt: string; re
   execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
   execFileSync('git', ['-C', repo, 'add', '-A'])
   execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
-  const baseSha = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
 
   execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
   fs.writeFileSync(
@@ -44,17 +42,17 @@ function createSyntheticWorktree(): { root: string; repo: string; wt: string; re
   execFileSync('git', ['-C', wt, 'add', '-A'])
   execFileSync('git', ['-C', wt, 'commit', '-q', '-m', 'R1.1 draft'])
 
-  fs.writeFileSync(
-    path.join(revDir, 'R1', 'outputs', 'R1.1_changelog.md'),
-    `# Revision Change Log — R1.1\n\n- **Base Commit**: \`${baseSha}\` → **Draft Commit**: \`HEAD\`\n\n## 3. Full Item-by-Item Traceability Table\n\n| ID | Author | Source | Status | Modified Span (\`source/main.tex\`) | Summary of Change / Rationale |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n| \`R1-C01\` | 导师 | PDF p.1 | \`applied\` | \`L3\` | 改进学术措辞。 |\n`,
-    'utf8'
-  )
-
-  return { root, repo, wt, revDir }
+  return { root, repo, wt }
 }
 
-test('worker discovers worktree, generates clean git-excluded review json, and reverts/re-applies a single hunk', async () => {
+test('worker discovers worktree, stores session in OS cache (zero paper-folder pollution), and reverts/re-applies a single hunk', async () => {
   const { root, wt } = createSyntheticWorktree()
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  const testCache = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = testCache
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
   const host = mockHost({
     capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
     results: {
@@ -77,8 +75,7 @@ test('worker discovers worktree, generates clean git-excluded review json, and r
     settings: {
       botNameOrId: 'Revision Bot',
       runnerMode: 'orca-bot',
-      maxConcurrency: 3,
-      manuscriptsRoot: root
+      maxConcurrency: 3
     }
   })
 
@@ -90,13 +87,14 @@ test('worker discovers worktree, generates clean git-excluded review json, and r
     const opened = await worker.request('studio.openReview', { worktreePath: wt })
     assert.equal(opened.opened, true)
     assert.equal(opened.document.hunks.length, 1)
-    assert.equal(opened.document.hunks[0].feedbackItems[0].id, 'R1-C01')
+    assert.ok(opened.reviewFilePath.startsWith(testCache))
+    // Zero files created inside paper folder or sibling *-revisions folder
+    assert.equal(fs.readdirSync(wt).filter((f) => f.endsWith('.revise-review.json')).length, 0)
+    assert.equal(fs.existsSync(path.join(root, 'demo_paper-revisions')), false)
 
-    // Ensure generated .revise-review.json does NOT dirty git status!
     const gitStat = execFileSync('git', ['-C', wt, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
     assert.equal(gitStat, '')
 
-    // Revert just H01 back to main
     const rev = await worker.request('studio.setHunkStatus', {
       worktreePath: wt,
       hunkId: 'H01',
@@ -105,7 +103,6 @@ test('worker discovers worktree, generates clean git-excluded review json, and r
     assert.equal(rev.ok, true)
     assert.ok(fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8').includes('Old wording here.'))
 
-    // Un-revert H01 back to accepted
     const acc = await worker.request('studio.setHunkStatus', {
       worktreePath: wt,
       hunkId: 'H01',
@@ -119,6 +116,10 @@ test('worker discovers worktree, generates clean git-excluded review json, and r
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
@@ -176,9 +177,11 @@ test('selects remote paired-server Bot metadata and builds self-contained remote
     draftComment: ''
   } as ReviewHunk
 
-  const remotePrompt = buildRefinementPrompt(doc, hunk, '更精炼', '/tmp/p.json', false, true)
-  assert.ok(remotePrompt.includes('直接在本条回复中只输出一个合法 JSON 对象'))
+  const remotePrompt = buildRefinementPrompt(doc, hunk, 'Make it more concise', '/tmp/p.json', false, true)
+  assert.ok(remotePrompt.includes('Do NOT read or write local files'))
   assert.ok(!remotePrompt.includes('/tmp/p.json'))
+  assert.ok(!remotePrompt.includes('revise-anchor'))
+  assert.ok(!remotePrompt.includes('humanizer'))
 })
 
 test('studio.editHunkText patches .tex directly, shifts downstream line numbers, and handles reverted hunks', async () => {
@@ -312,7 +315,13 @@ test('studio.editHunkText patches .tex directly, shifts downstream line numbers,
 })
 
 test('recovers completed proposal from disk after worker idle-reap restart', async () => {
-  const { root, wt, revDir } = createSyntheticWorktree()
+  const { root, repo, wt } = createSyntheticWorktree()
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  const testCache = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = testCache
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
   const host = mockHost({
     capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
     results: {
@@ -323,19 +332,18 @@ test('recovers completed proposal from disk after worker idle-reap restart', asy
     settings: {
       botNameOrId: 'Revision Bot',
       runnerMode: 'orca-bot',
-      maxConcurrency: 3,
-      manuscriptsRoot: root
+      maxConcurrency: 3
     }
   })
 
-  // First boot creates the review json
+  // First boot creates the cached review json
   const w1 = await mountWorker(main, { host })
-  await w1.request('studio.openReview', { worktreePath: wt })
+  const opened = await w1.request('studio.openReview', { worktreePath: wt })
   await w1.deactivate()
 
-  // Simulate worker reaped while H01 was running, and Bot later finishing and writing proposal JSON to disk
+  // Simulate worker reaped while H01 was running, and Bot later finishing and writing proposal JSON to OS cache
   const jobId = 'job_reaped_001'
-  const proposalsDir = path.join(revDir, 'R1', 'proposals')
+  const proposalsDir = getBranchProposalsDir(repo, 'revise/R1')
   fs.mkdirSync(proposalsDir, { recursive: true })
   fs.writeFileSync(
     path.join(proposalsDir, `proposal_H01_${jobId}.json`),
@@ -348,7 +356,6 @@ test('recovers completed proposal from disk after worker idle-reap restart', asy
     'utf8'
   )
 
-  // Seed persisted storage with the legacy running job (without proposalPath)
   const host2 = mockHost({
     capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
     results: {
@@ -359,8 +366,7 @@ test('recovers completed proposal from disk after worker idle-reap restart', asy
     settings: {
       botNameOrId: 'Revision Bot',
       runnerMode: 'orca-bot',
-      maxConcurrency: 3,
-      manuscriptsRoot: root
+      maxConcurrency: 3
     },
     storage: {
       'reviseStudio.jobs.v1': [
@@ -369,7 +375,7 @@ test('recovers completed proposal from disk after worker idle-reap restart', asy
           worktreePath: wt,
           hunkId: 'H01',
           file: 'source/main.tex',
-          comment: '更精炼一些',
+          comment: 'Tighten wording',
           runner: 'orca-bot',
           structuralMode: false,
           status: 'running',
@@ -387,15 +393,16 @@ test('recovers completed proposal from disk after worker idle-reap restart', asy
     assert.equal(res.jobs[0].status, 'ready')
     assert.equal(res.jobs[0].proposal?.proposedText, 'Recovered polished academic wording here.')
 
-    // Verify proposal was also synced into .revise-review.json
-    const reviewJson = JSON.parse(
-      fs.readFileSync(path.join(wt, 'R1.1.revise-review.json'), 'utf8')
-    ) as ReviewDocument
+    const reviewJson = JSON.parse(fs.readFileSync(opened.reviewFilePath, 'utf8')) as ReviewDocument
     assert.equal(reviewJson.hunks[0].latestJobId, jobId)
     assert.equal(reviewJson.hunks[0].latestProposal?.proposedText, 'Recovered polished academic wording here.')
     assert.deepEqual(w2.refusals, [])
   } finally {
     await w2.deactivate()
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
@@ -531,11 +538,11 @@ test('reuses open per-hunk Bot chat, ignores closed or other-paper chats, and bu
     }
   } as ReviewHunk
 
-  const followUp = buildRefinementPrompt(doc, hunk, '把最后一句语气改得更克制', '/tmp/p2.json', false, false, true)
-  assert.ok(followUp.includes('继续精修同一改动块'))
+  const followUp = buildRefinementPrompt(doc, hunk, 'Make the final sentence more restrained', '/tmp/p2.json', false, false, true)
+  assert.ok(followUp.includes('Continue Refining Block'))
   assert.ok(followUp.includes('Current worktree text.'))
   assert.ok(followUp.includes('Previous unapplied proposal text.'))
-  assert.ok(followUp.includes('把最后一句语气改得更克制'))
+  assert.ok(followUp.includes('Make the final sentence more restrained'))
 })
 
 test('extracts @mentioned collaborator Bots and injects exact Orca contact commands into prompt', () => {
@@ -608,7 +615,7 @@ test('extracts @mentioned collaborator Bots and injects exact Orca contact comma
   } as ReviewHunk
 
   const prompt = buildRefinementPrompt(doc, hunk, comment, '/tmp/p.json', false, false, false, mentioned)
-  assert.ok(prompt.includes('作者指定的协作 Bot'))
+  assert.ok(prompt.includes('Mentioned Collaborator Bots'))
   assert.ok(prompt.includes('orca orchestration send --on compute-node --to bot:figure-bot-id --type question'))
   assert.ok(prompt.includes('orca orchestration send --to bot:helper-bot-id --type question'))
   assert.ok(!prompt.includes('bot:self-bot'))

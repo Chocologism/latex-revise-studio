@@ -30,17 +30,21 @@ sys.stdout.write(base64.b64encode(buf.getvalue()).decode("ascii"))`
   return Buffer.from(b64, 'base64')
 }
 
-test('parseLatexProjectUrl recognizes Overleaf, CSTCloud, USTC, and custom Overleaf instances', () => {
-  const cst = parseLatexProjectUrl('https://latex.cstcloud.cn/project/65f1234567890abcdef12345')
-  assert.equal(cst?.platformKind, 'cstcloud')
-  assert.equal(cst?.projectId, '65f1234567890abcdef12345')
-
-  const ustc = parseLatexProjectUrl('https://latex.ustc.edu.cn/project/66a1234567890abcdef99999?tab=editor')
-  assert.equal(ustc?.platformKind, 'ustc')
-  assert.equal(ustc?.baseUrl, 'https://latex.ustc.edu.cn')
-
+test('parseLatexProjectUrl recognizes Overleaf and arbitrary self-hosted Overleaf CE instances', () => {
   const ol = parseLatexProjectUrl('https://www.overleaf.com/project/67b1234567890abcdef88888')
   assert.equal(ol?.platformKind, 'overleaf')
+  assert.equal(ol?.platformId, 'overleaf')
+  assert.equal(ol?.platformLabel, 'Overleaf')
+
+  const custom1 = parseLatexProjectUrl('https://latex.example.edu/project/65f1234567890abcdef12345')
+  assert.equal(custom1?.platformKind, 'custom')
+  assert.equal(custom1?.platformLabel, 'latex.example.edu')
+  assert.equal(custom1?.platformId, 'custom-latex.example.edu')
+  assert.equal(custom1?.projectId, '65f1234567890abcdef12345')
+
+  const custom2 = parseLatexProjectUrl('https://overleaf.lab.org:8443/project/66a1234567890abcdef99999?tab=editor')
+  assert.equal(custom2?.platformKind, 'custom')
+  assert.equal(custom2?.baseUrl, 'https://overleaf.lab.org:8443')
 
   assert.equal(parseLatexProjectUrl('https://example.com/not-a-project'), null)
 })
@@ -71,8 +75,7 @@ test('local Git closeout commits cleanly (excluding review json) and merges safe
     settings: {
       botNameOrId: 'Revision Bot',
       runnerMode: 'orca-bot',
-      maxConcurrency: 3,
-      manuscriptsRoot: root
+      maxConcurrency: 3
     }
   })
 
@@ -216,9 +219,7 @@ test('multi-platform sync preflight blocks on upstream collaborator edits and in
     settings: {
       botNameOrId: 'Revision Bot',
       runnerMode: 'orca-bot',
-      maxConcurrency: 3,
-      manuscriptsRoot: root,
-      cstcloudConfigPath: path.join(root, 'nonexistent_cstcloud.json')
+      maxConcurrency: 3
     }
   })
 

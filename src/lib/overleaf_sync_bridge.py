@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Multi-platform Overleaf / CSTCloud LaTeX / USTC LaTeX sync bridge.
+"""Self-contained Overleaf & self-hosted Overleaf CE / ShareLaTeX sync bridge.
 
+Uses Python standard library only (zero external packages or scripts).
 Reads all configuration and credentials strictly from stdin JSON (never CLI args)
 so cookies never appear in process listings, logs, or repository files.
 
 Commands (via stdin JSON `cmd`):
   - `pull_check`: Read-only pull of remote ZIP + threads into local main repo
-    to detect concurrent collaborator edits or new review comments before pushing.
+    (writing threads to the plugin's OS cache path when provided) to detect
+    concurrent collaborator edits or new review comments before pushing.
   - `push`: Incremental upload (and optional delete) of explicitly confirmed
     changed text and binary/image files using Overleaf/ShareLaTeX HTTP + CSRF APIs.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -20,8 +23,12 @@ import mimetypes
 import os
 import re
 import shutil
+import socket
+import ssl
+import struct
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -95,8 +102,8 @@ class OverleafHttpClient:
             with self.opener.open(req, timeout=timeout) as r:
                 final_url = r.geturl()
                 ct = r.headers.get("Content-Type", "")
-                if "/login" in final_url or "passport.escience.cn" in final_url or "cas/login" in final_url:
-                    raise AuthError("平台登录态已过期（重定向至登录页），请刷新该平台的 Cookie")
+                if "/login" in final_url or "/signin" in final_url or "cas/login" in final_url:
+                    raise AuthError("Session expired (redirected to login page). Refresh your platform Cookie.")
                 self._absorb_cookies(r.headers)
                 return r.status, ct, r.read()
         except urllib.error.HTTPError as exc:
@@ -367,9 +374,14 @@ def cmd_pull_check(req: dict) -> dict:
                 shutil.rmtree(tmp_extract, ignore_errors=True)
 
     if threads is not None:
-        rh = repo_root / "review_history"
-        rh.mkdir(parents=True, exist_ok=True)
-        existing_path = rh / "comments.json"
+        comments_cache = str(req.get("commentsCachePath") or "").strip()
+        if comments_cache:
+            existing_path = Path(comments_cache)
+            existing_path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            rh = repo_root / "review_history"
+            rh.mkdir(parents=True, exist_ok=True)
+            existing_path = rh / "comments.json"
         # Preserve existing anchors when pulling generic thread JSON
         existing_obj = {}
         if existing_path.is_file():
@@ -449,15 +461,117 @@ def _index_entities(entities_json: dict | None) -> tuple[dict[str, str], dict[st
     return folders, files, root_id
 
 
+class _SimpleWebSocket:
+    """Minimal zero-dependency RFC 6455 WebSocket client over Python stdlib."""
+
+    def __init__(self, base_url: str, ws_path: str, headers: dict[str, str] | None = None, timeout: int = 15):
+        parsed = urllib.parse.urlparse(base_url)
+        use_tls = parsed.scheme == "https"
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if use_tls else 80)
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        if use_tls:
+            ctx = ssl.create_default_context()
+            self.sock: socket.socket = ctx.wrap_socket(raw_sock, server_hostname=host)
+        else:
+            self.sock = raw_sock
+        self.sock.settimeout(timeout)
+
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        host_header = f"{host}:{port}" if parsed.port else host
+        req_lines = [
+            f"GET {ws_path} HTTP/1.1",
+            f"Host: {host_header}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {ws_key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        for k, v in (headers or {}).items():
+            req_lines.append(f"{k}: {v}")
+        req_lines.append("")
+        req_lines.append("")
+        self.sock.sendall("\r\n".join(req_lines).encode("utf-8"))
+
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("WebSocket handshake closed prematurely")
+            buf += chunk
+        head, self._leftover = buf.split(b"\r\n\r\n", 1)
+        status_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+        if " 101 " not in status_line:
+            raise RuntimeError(f"WebSocket upgrade rejected: {status_line}")
+
+    def _read_exact(self, n: int) -> bytes:
+        out = bytearray()
+        if self._leftover:
+            take = min(n, len(self._leftover))
+            out.extend(self._leftover[:take])
+            self._leftover = self._leftover[take:]
+        while len(out) < n:
+            chunk = self.sock.recv(n - len(out))
+            if not chunk:
+                raise EOFError("WebSocket connection closed")
+            out.extend(chunk)
+        return bytes(out)
+
+    def send_text(self, text: str) -> None:
+        payload = text.encode("utf-8")
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def recv_text(self) -> str:
+        while True:
+            b1, b2 = self._read_exact(2)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else b""
+            data = self._read_exact(length) if length else b""
+            if masked:
+                data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            if opcode == 0x8:  # close
+                raise EOFError("WebSocket closed by peer")
+            if opcode == 0x9:  # ping -> pong
+                self._send_pong(data)
+                continue
+            if opcode in (0x1, 0x2, 0x0):
+                return data.decode("utf-8", errors="replace")
+
+    def _send_pong(self, payload: bytes) -> None:
+        mask = os.urandom(4)
+        header = bytearray([0x8A, 0x80 | len(payload)]) + bytearray(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
 def _fetch_root_folder_via_socketio(client: OverleafHttpClient, project_id: str) -> dict | None:
     """Fallback to fetch rootFolder IDs via Overleaf Socket.IO when /entities lacks folder IDs."""
     try:
-        # Import the minimal RFC 6455 WS client from ResearchOS script if available, else skip
-        sys.path.insert(0, str(Path.home() / "ResearchOS/01_Vault/90_Meta/Scripts"))
-        import cstcloud_paper_sync as cps  # type: ignore
-
-        import time
-
         ts_ms = int(time.time() * 1000)
         st, _, raw = client.request("GET", f"/socket.io/1/?projectId={project_id}&t={ts_ms}", timeout=15)
         if st != 200:
@@ -465,7 +579,7 @@ def _fetch_root_folder_via_socketio(client: OverleafHttpClient, project_id: str)
         sid = raw.decode("utf-8", errors="replace").split(":", 1)[0].strip()
         if not sid:
             return None
-        ws = cps._SimpleWebSocket(
+        ws = _SimpleWebSocket(
             client.base_url,
             f"/socket.io/1/websocket/{sid}?projectId={project_id}",
             headers={

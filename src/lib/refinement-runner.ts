@@ -6,21 +6,22 @@ import * as path from 'node:path'
 import { promisify } from 'node:util'
 import type {
   AvailableBot,
+  ConcreteRunnerMode,
   JobKind,
   ProposalCandidate,
   RefinementJob,
   ReviewDocument,
   ReviewHunk,
-  ReviewImageChange,
-  RunnerMode
+  ReviewImageChange
 } from '../types'
+import { getBranchProposalsDir } from './storage-paths'
 
 const execFileAsync = promisify(execFile)
 const BOT_WAIT_TIMEOUT_MS = 20 * 60_000
 
 export type RunnerConfig = {
   botNameOrId: string
-  runnerMode: RunnerMode
+  runnerMode: ConcreteRunnerMode
   maxConcurrency: number
 }
 
@@ -224,26 +225,24 @@ function formatCollaboratorBotsSection(mentionedBots: AvailableBot[]): string[] 
   if (mentionedBots.length === 0) return []
   const lines: string[] = [
     '',
-    '## 作者指定的协作 Bot（请先联系确认后再定稿）',
-    '作者在上方意见中明确 `@` 了以下 Bot。请先通过 `orca orchestration send` 联系它们核实信息、图表/代码口径或征求专业意见，**等待对方回复后再产出最终候选段落 JSON**；若对方回合报错或无法响应，请在返回 JSON 的 `warnings` 中如实说明，并在不编造事实的前提下给出保守修订或提醒作者：'
+    '## Mentioned Collaborator Bots (consult before finalizing)',
+    'The author `@`-mentioned the following Bots above. Consult them via `orca orchestration send` to verify facts, figures, or code details and wait for their reply before producing the final JSON; if unreachable, note that in `warnings`:'
   ]
   for (const bot of mentionedBots) {
     const loc = bot.serverOn
-      ? `位于配对服务器 \`--on ${bot.serverOn}\`${bot.serverName && bot.serverName !== bot.serverOn ? `（${bot.serverName}）` : ''}`
-      : '位于本机 Orca'
-    const agentPart = bot.agent ? `，引擎 \`${bot.agent}\`` : ''
-    const pausedPart = bot.paused ? '，当前状态：已暂停' : ''
+      ? `on paired server \`--on ${bot.serverOn}\`${bot.serverName && bot.serverName !== bot.serverOn ? ` (${bot.serverName})` : ''}`
+      : 'on local Orca'
+    const agentPart = bot.agent ? `, agent \`${bot.agent}\`` : ''
+    const pausedPart = bot.paused ? ', status: paused' : ''
     const sendCmd = bot.serverOn
-      ? `orca orchestration send --on ${bot.serverOn} --to bot:${bot.id} --type question --subject "<简短主题>" --body-file <消息文件> --json`
-      : `orca orchestration send --to bot:${bot.id} --type question --subject "<简短主题>" --body-file <消息文件> --json`
-    lines.push(`- **@${bot.name}**（\`bot:${bot.id}\`，${loc}${agentPart}${pausedPart}）`)
+      ? `orca orchestration send --on ${bot.serverOn} --to bot:${bot.id} --type question --subject "<short subject>" --body-file <msg-file> --json`
+      : `orca orchestration send --to bot:${bot.id} --type question --subject "<short subject>" --body-file <msg-file> --json`
+    lines.push(`- **@${bot.name}** (\`bot:${bot.id}\`, ${loc}${agentPart}${pausedPart})`)
     if (bot.specialty) {
       const brief = bot.specialty.replace(/\s+/g, ' ').trim()
-      lines.push(`  - 专长：${brief.length > 140 ? `${brief.slice(0, 140)}…` : brief}`)
+      lines.push(`  - Specialty: ${brief.length > 140 ? `${brief.slice(0, 140)}…` : brief}`)
     }
-    lines.push(
-      `  - 联系命令：\`${sendCmd}\`（不加 \`--chat\` 默认投递到对方主聊天，便于承接作者近期与它的对话；如需独立新话题可加 \`--chat new\`）`
-    )
+    lines.push(`  - Command: \`${sendCmd}\``)
   }
   return lines
 }
@@ -286,42 +285,34 @@ export function buildRefinementPrompt(
           .map(
             (f) =>
               `- [${f.id}] (${f.author}, ${f.source}): ${f.rationale}` +
-              (f.decisionDetail ? `\n  分歧详情：${f.decisionDetail}` : '')
+              (f.decisionDetail ? `\n  Detail: ${f.decisionDetail}` : '')
           )
           .join('\n')
-      : '- （未匹配到特定台账条目，属于本轮工作树直接修改块）'
+      : '- (Direct working-tree edit block)'
 
-  const styleGuidePath = path.join(doc.revisionsDir, 'style-guide.md')
-  const hasStyleGuide = fs.existsSync(styleGuidePath)
-  const inlineStyleGuide =
-    remoteMode && hasStyleGuide
-      ? fs.readFileSync(styleGuidePath, 'utf8').trim().slice(0, 3500)
-      : ''
   const collaboratorSection = formatCollaboratorBotsSection(mentionedBots)
 
   if (structuralMode) {
     return [
       isFollowUp
-        ? `# 继续跨节结构精修（${doc.paperSlug} · ${doc.iterationTag} · ${hunk.hunkId}）`
-        : `# 跨节结构大改精修请求（${doc.paperSlug} · ${doc.iterationTag} · ${hunk.hunkId}）`,
+        ? `# Continue Cross-Section Revision (${doc.paperSlug} · ${doc.branch} · ${hunk.hunkId})`
+        : `# Cross-Section Revision Request (${doc.paperSlug} · ${doc.branch} · ${hunk.hunkId})`,
       '',
-      `- 工作树目录（隔离分支 \`${doc.branch}\`）：\`${doc.worktreePath}\``,
-      `- 伴随目录：\`${doc.revisionsDir}\``,
-      `- 触发锚点文件：\`${hunk.file}\`（约第 ${hunk.newStart}–${hunk.newStart + Math.max(1, hunk.newLines) - 1} 行）`,
-      hasStyleGuide ? `- 领域风格指南：\`${styleGuidePath}\`` : '',
+      `- Worktree directory (isolated branch \`${doc.branch}\`): \`${doc.worktreePath}\``,
+      `- Anchor file: \`${hunk.file}\` (around lines ${hunk.newStart}–${hunk.newStart + Math.max(1, hunk.newLines) - 1})`,
       '',
-      isFollowUp ? '## 作者本轮追加精修指令（承接本对话上下文）' : '## 作者二次精修指令（跨节大改模式）',
+      isFollowUp ? '## Follow-up Instruction' : '## Author Instruction (Cross-Section Mode)',
       comment,
       ...collaboratorSection,
       '',
-      ...(isFollowUp ? [] : ['## 该改动块背景（对应原意见）', feedbackSummary, '']),
-      '## 执行要求',
-      '1. 仅在隔离工作树中完成本次跨节调整，遵守 `revise-anchor` 与正版 `humanizer`（严格学术事实模式，不编造新数据或新 `\\cite{}`，不碰未提及已定稿段落）。',
-      '2. 完成后请在下面路径写入一份回执 JSON（以便 Orca 审阅台立即亮灯通知作者刷新）：',
+      ...(isFollowUp ? [] : ['## Background Context', feedbackSummary, '']),
+      '## Safety & Output Contract',
+      `1. Edit files ONLY inside \`${doc.worktreePath}\`. Do not touch the default branch (\`${doc.defaultBranch || 'main'}\`), run \`git push\`, or alter unrelated sections. Preserve valid LaTeX syntax, labels, equations, and existing citations; never fabricate numbers or citations.`,
+      '2. When finished, write a receipt JSON file to:',
       `   \`${proposalPath}\``,
-      '   格式：',
+      '   Format:',
       '   ```json',
-      `   {"hunkId": "${hunk.hunkId}", "proposedText": "", "rationale": "简述跨节修改了哪些位置与理由", "warnings": [], "structuralApplied": true}`,
+      `   {"hunkId": "${hunk.hunkId}", "proposedText": "", "rationale": "Brief summary of what was changed and why", "warnings": [], "structuralApplied": true}`,
       '   ```'
     ]
       .filter(Boolean)
@@ -329,8 +320,8 @@ export function buildRefinementPrompt(
   }
 
   const outputInstruction = remoteMode
-    ? '3. 本请求来自配对的远程客户端，你**无需且不要读写本地磁盘文件**，请**直接在本条回复中只输出一个合法 JSON 对象**（可用 ```json 围栏包裹）：'
-    : `3. 将合法 UTF-8 JSON 直接写入文件：\`${proposalPath}\`（先写临时文件再原子重命名或一次性写入），也可以同时在回复中附带该 JSON：`
+    ? '3. This request is from a paired remote client. **Do NOT read or write local files**; reply directly with ONE valid JSON object (may be wrapped in a ```json code fence):'
+    : `3. Write valid UTF-8 JSON directly to \`${proposalPath}\` (and you may also include the JSON object in your reply):`
 
   if (isFollowUp) {
     const unappliedProposal =
@@ -342,41 +333,41 @@ export function buildRefinementPrompt(
         : null
 
     return [
-      `# 继续精修同一改动块（${doc.paperSlug} · ${doc.iterationTag} · ${hunk.hunkId}）`,
+      `# Continue Refining Block (${doc.paperSlug} · ${doc.branch} · ${hunk.hunkId})`,
       '',
-      '> **严格只读提案模式（同对话多轮打磨）**：请承接本对话已有上下文继续打磨这一段，**绝对不要直接修改磁盘上的 `.tex` 文件**，只需返回更新后的完整候选段落 JSON。',
+      '> **Strict read-only proposal mode**: Continue in this conversation without writing `.tex` files directly. Return the updated replacement block in JSON so the author can review and apply it cleanly.',
       '',
-      `- 目标文件：\`${hunk.file}\`（约第 ${hunk.newStart}–${hunk.newStart + Math.max(1, hunk.newLines) - 1} 行）`,
+      `- Target file: \`${hunk.file}\` (around lines ${hunk.newStart}–${hunk.newStart + Math.max(1, hunk.newLines) - 1})`,
       '',
-      '## 作者本轮追加精修要求',
+      '## Follow-up Instruction',
       comment,
       ...collaboratorSection,
       '',
-      '## 当前工作树 `.tex` 中的该块最新内容',
+      '## Current Worktree Block',
       '```tex',
       hunk.newText,
       '```',
       ...(unappliedProposal
         ? [
             '',
-            '## 你上一轮提交、尚未写入 `.tex` 的候选版本',
-            '（若作者是针对你上一轮候选版本继续提微调意见，请直接在该候选版本基础上打磨；若作者已手改或采纳进 `.tex`，请以「当前工作树 `.tex` 中的该块最新内容」为基准。）',
+            '## Your Previous Unapplied Proposal',
+            '(Build on this if the author is iterating on your previous proposal; otherwise build on the current worktree block above.)',
             '```tex',
             unappliedProposal,
             '```'
           ]
         : []),
       '',
-      '## 输出规范（必须严格遵守）',
-      '1. 遵守 `humanizer` 严格学术事实模式：行文自然克制无 AI 腔；严禁编造新数字、实验结果或不存在的 `\\cite{}`；保持全部 LaTeX 命令、公式、标签完好。',
-      '2. `proposedText` 必须是可直接完整替换上面「当前工作树 `.tex` 中的该块最新内容」的纯 LaTeX 文本（不要包 ```tex 围栏，不要把前后文上下文重复塞进去）。',
+      '## Output Contract',
+      '1. Keep all LaTeX commands, equations, labels, and citations valid; never fabricate numbers, experimental results, or nonexistent `\\cite{}` keys.',
+      '2. `proposedText` must be the exact drop-in LaTeX replacement for the Current Worktree Block above (no markdown ```tex fences, no duplicated surrounding context).',
       outputInstruction,
       '```json',
       `{`,
       `  "hunkId": "${hunk.hunkId}",`,
-      `  "proposedText": "<完整替换后的纯 LaTeX 段落>",`,
-      `  "rationale": "<1-3句中文说明：如何响应了本轮追加意见、相比上一轮调整了哪里>",`,
-      `  "warnings": ["<如有缺数据/需确认风险写在此数组，无则为空数组 []>"]`,
+      `  "proposedText": "<complete replacement LaTeX block>",`,
+      `  "rationale": "<1-3 sentence explanation in the same language as the author's instruction>",`,
+      `  "warnings": ["<any missing data or items needing author verification, or []>"]`,
       `}`,
       '```'
     ]
@@ -385,52 +376,50 @@ export function buildRefinementPrompt(
   }
 
   return [
-    `# 单块并行候选精修任务（${doc.paperSlug} · ${doc.iterationTag} · ${hunk.hunkId}）`,
+    `# Parallel Block Refinement Task (${doc.paperSlug} · ${doc.branch} · ${hunk.hunkId})`,
     '',
-    '> **严格只读提案模式**：本任务与其他段落的精修**并行运行**。为了零冲突，**绝对不要直接修改磁盘上的 `.tex` 文件**！只需按下方格式返回精修后的候选段落 JSON，审阅台会自动展示对比并由作者一键写入。',
+    '> **Strict read-only proposal mode**: Multiple blocks may be refined in parallel. To avoid file conflicts, **do NOT modify `.tex` files on disk** — return the revised block in JSON and the studio will show a side-by-side diff for one-click apply.',
     '',
-    remoteMode ? '' : `- 工作树参考路径（只读）：\`${doc.worktreePath}\``,
-    `- 目标文件：\`${hunk.file}\`（约第 ${hunk.newStart}–${hunk.newStart + Math.max(1, hunk.newLines) - 1} 行）`,
-    !remoteMode && hasStyleGuide ? `- 风格参考（可读）：\`${styleGuidePath}\`` : '',
+    remoteMode ? '' : `- Worktree path (read-only reference): \`${doc.worktreePath}\``,
+    `- Target file: \`${hunk.file}\` (around lines ${hunk.newStart}–${hunk.newStart + Math.max(1, hunk.newLines) - 1})`,
     '',
-    '## 作者的新增精修要求',
+    '## Author Instruction',
     comment,
     ...collaboratorSection,
     '',
-    '## 该块原修改背景',
+    '## Context',
     feedbackSummary,
-    ...(inlineStyleGuide ? ['', '## 论文风格参考（摘录）', inlineStyleGuide] : []),
     '',
-    '## 上下文（前文，仅供参考，不要包含在 proposedText 里）',
+    '## Preceding Context (reference only — do NOT include in proposedText)',
     '```tex',
-    hunk.contextBefore || '% (段首)',
+    hunk.contextBefore || '% (start of file)',
     '```',
     '',
-    '## main 基线原文（改前）',
+    '## Baseline Text (Before)',
     '```tex',
-    hunk.oldText || '% (新增段落)',
+    hunk.oldText || '% (new block)',
     '```',
     '',
-    '## 当前工作树版本（你需要在此基础上按作者要求精修）',
+    '## Current Worktree Text (Revise this block per the instruction above)',
     '```tex',
     hunk.newText,
     '```',
     '',
-    '## 上下文（后文，仅供参考，不要包含在 proposedText 里）',
+    '## Following Context (reference only — do NOT include in proposedText)',
     '```tex',
-    hunk.contextAfter || '% (段尾)',
+    hunk.contextAfter || '% (end of file)',
     '```',
     '',
-    '## 输出规范（必须严格遵守）',
-    '1. 遵守 `humanizer` 严格学术事实模式：行文自然克制无 AI 腔；严禁编造新数字、实验结果或不存在的 `\\cite{}`；保持全部 LaTeX 命令、公式、标签完好。',
-    '2. `proposedText` 必须是可直接完整替换上面「当前工作树版本」的纯 LaTeX 文本（不要包 ```tex 围栏，不要把前后文上下文重复塞进去）。',
+    '## Output Contract',
+    '1. Keep all LaTeX commands, equations, labels, and citations valid; never fabricate numbers, experimental results, or nonexistent `\\cite{}` keys.',
+    '2. `proposedText` must be the exact drop-in LaTeX replacement for the Current Worktree Text above (no markdown ```tex fences, no duplicated surrounding context).',
     outputInstruction,
     '```json',
     `{`,
     `  "hunkId": "${hunk.hunkId}",`,
-    `  "proposedText": "<完整替换后的纯 LaTeX 段落>",`,
-    `  "rationale": "<1-3句中文说明：如何响应了作者的新指令、改了哪里>",`,
-    `  "warnings": ["<如有缺数据/需确认风险写在此数组，无则为空数组 []>"]`,
+    `  "proposedText": "<complete replacement LaTeX block>",`,
+    `  "rationale": "<1-3 sentence explanation in the same language as the author's instruction>",`,
+    `  "warnings": ["<any missing data or items needing author verification, or []>"]`,
     `}`,
     '```'
   ]
@@ -448,40 +437,36 @@ export function buildGlobalOrBatchPrompt(opts: {
   mentionedBots?: AvailableBot[]
 }): string {
   const { doc, instruction, selectedHunks, selectedImages, proposalPath, kind, mentionedBots = [] } = opts
-  const styleGuidePath = path.join(doc.revisionsDir, 'style-guide.md')
-  const hasStyleGuide = Boolean(doc.revisionsDir && fs.existsSync(styleGuidePath))
   const collaboratorSection = formatCollaboratorBotsSection(mentionedBots)
 
   const title =
     kind === 'image'
-      ? `# 审阅台图片修改任务（${doc.paperSlug} · ${doc.branch}）`
+      ? `# Figure Revision Task (${doc.paperSlug} · ${doc.branch})`
       : kind === 'batch'
-        ? `# 审阅台多处批注打包修改任务（${doc.paperSlug} · ${doc.branch}）`
-        : `# 审阅台全局修改指令（${doc.paperSlug} · ${doc.branch}）`
+        ? `# Batch Multi-Item Revision Task (${doc.paperSlug} · ${doc.branch})`
+        : `# Manuscript-Wide Revision Instruction (${doc.paperSlug} · ${doc.branch})`
 
   const lines: string[] = [
     title,
     '',
-    '> **目标工作树已强绑定（派发前审阅台已自动保存可一键回退的安全快照）**：请严格仅在下方指定的工作树目录中修改文件，绝不要修改主仓 `main` 或其他工作树！',
+    `> **Bound worktree (a rollback snapshot was saved automatically before dispatch)**: Edit files ONLY inside the target worktree below. Never modify the default branch (\`${doc.defaultBranch || 'main'}\`) or other worktrees.`,
     '',
-    `- **论文标识**：\`${doc.paperSlug}\``,
-    `- **目标工作树目录（唯一允许写盘位置）**：\`${doc.worktreePath}\``,
-    `- **目标分支**：\`${doc.branch}\`（对比基线 \`${doc.baseCommit.slice(0, 7)}\`，主文件 \`${doc.mainTex}\`）`,
-    doc.revisionsDir && fs.existsSync(doc.revisionsDir) ? `- **伴随目录**：\`${doc.revisionsDir}\`` : '',
-    hasStyleGuide ? `- **领域风格指南**：\`${styleGuidePath}\`` : '',
+    `- **Paper**: \`${doc.paperSlug}\``,
+    `- **Bound worktree (only writable directory)**: \`${doc.worktreePath}\``,
+    `- **Target branch**: \`${doc.branch}\` (baseline \`${doc.baseCommit.slice(0, 7)}\`, main TeX \`${doc.mainTex}\`)`,
     '',
-    '## 作者指令',
+    '## Author Instruction',
     instruction,
     ...collaboratorSection
   ]
 
   if (selectedHunks.length > 0) {
-    lines.push('', `## 关联的文字改动块（共 ${selectedHunks.length} 处）`)
+    lines.push('', `## Selected Text Blocks (${selectedHunks.length})`)
     for (const h of selectedHunks) {
       const endLine = h.newStart + Math.max(1, h.newLines) - 1
       lines.push(
         `### ${h.hunkId} · \`${h.file}\` (L${h.newStart}–L${endLine})`,
-        ...(h.draftComment ? [`- 该块备注：${h.draftComment}`] : []),
+        ...(h.draftComment ? [`- Note: ${h.draftComment}`] : []),
         '```tex',
         h.newText.slice(0, 1800),
         '```'
@@ -490,27 +475,27 @@ export function buildGlobalOrBatchPrompt(opts: {
   }
 
   if (selectedImages.length > 0) {
-    lines.push('', `## 关联的图片资产（共 ${selectedImages.length} 张）`)
+    lines.push('', `## Selected Figures (${selectedImages.length})`)
     for (const img of selectedImages) {
       const refs =
         img.texRefs.length > 0
-          ? img.texRefs.map((r) => `\`${r.file}:L${r.line}\``).join('、')
-          : '未在 .tex 中检出直接引用'
+          ? img.texRefs.map((r) => `\`${r.file}:L${r.line}\``).join(', ')
+          : 'No direct \\includegraphics reference detected'
       lines.push(
-        `- **${img.imageId}** \`${img.file}\`（${img.changeKind}，格式 ${img.format.toUpperCase()}，引用位置：${refs}）` +
-          (img.draftComment ? `\n  - 备注：${img.draftComment}` : '')
+        `- **${img.imageId}** \`${img.file}\` (${img.changeKind}, ${img.format.toUpperCase()}, refs: ${refs})` +
+          (img.draftComment ? `\n  - Note: ${img.draftComment}` : '')
       )
     }
   }
 
   lines.push(
     '',
-    '## 执行与回执要求',
-    `1. 请在 \`${doc.worktreePath}\` 中直接完成所需文本或图表修改（遵守 \`humanizer\` 严格学术事实模式，不编造数据或不存在的 \`\\cite{}\`，不要执行 \`git push\` 或合并进 \`main\`）。`,
-    '2. 完成后请在下面路径写入一份回执 JSON（审阅台会自动刷新所有改动并展示你的增量摘要）：',
+    '## Execution & Receipt Contract',
+    `1. Apply the requested edits directly inside \`${doc.worktreePath}\`. Preserve valid LaTeX syntax and existing citations; never fabricate data; do NOT run \`git push\` or merge into \`${doc.defaultBranch || 'main'}\`.`,
+    '2. When done, write a receipt JSON to the path below so the studio refreshes automatically:',
     `   \`${proposalPath}\``,
     '   ```json',
-    `   {"hunkId": "${kind === 'image' && selectedImages[0] ? selectedImages[0].imageId : kind.toUpperCase()}", "proposedText": "", "rationale": "简述修改了哪些文件、段落或图片及理由", "warnings": [], "structuralApplied": true}`,
+    `   {"hunkId": "${kind === 'image' && selectedImages[0] ? selectedImages[0].imageId : kind.toUpperCase()}", "proposedText": "", "rationale": "Brief summary of modified files/sections/figures", "warnings": [], "structuralApplied": true}`,
     '   ```'
   )
 
@@ -877,10 +862,7 @@ export class ParallelRefinementScheduler {
     const ctrl = new AbortController()
     this.activeControllers.set(job.jobId, ctrl)
 
-    const proposalsDir =
-      doc.revisionsDir && fs.existsSync(doc.revisionsDir)
-        ? path.join(doc.revisionsDir, doc.round, 'proposals')
-        : path.join(os.tmpdir(), 'latex-revise-studio', 'proposals', doc.paperSlug || 'paper')
+    const proposalsDir = getBranchProposalsDir(doc.repoRoot || doc.worktreePath, doc.branch)
     fs.mkdirSync(proposalsDir, { recursive: true })
     const safeTag = job.hunkId.replace(/[^A-Za-z0-9._-]+/g, '_')
     const promptPath = path.join(proposalsDir, `prompt_${safeTag}_${job.jobId}.md`)
@@ -1245,19 +1227,19 @@ export class ParallelRefinementScheduler {
         } catch (retryErr) {
           const msg = retryErr instanceof Error ? retryErr.message : String(retryErr)
           throw new Error(
-            `唤醒${isRemote ? `远程（${target.serverOn}）` : ''} Orca Bot 新会话失败（${msg.slice(0, 180)}）。` +
+            `Failed to start${isRemote ? ` remote (${target.serverOn})` : ''} Orca Bot session (${msg.slice(0, 180)}). ` +
               (isRemote
-                ? '请确认 Tailscale 连接正常，且远程服务器已开启跨机 Bot 通信。'
-                : '可在插件设置切换为 Claude Code 或 Codex 并行引擎。')
+                ? 'Verify the paired remote Orca server is reachable and cross-host Bot messaging is enabled.'
+                : 'You can switch to Claude Code or Codex CLI in settings.')
           )
         }
       } else {
         const msg = err instanceof Error ? err.message : String(err)
         throw new Error(
-          `唤醒${isRemote ? `远程（${target.serverOn}）` : ''} Orca Bot 新会话失败（${msg.slice(0, 180)}）。` +
+          `Failed to start${isRemote ? ` remote (${target.serverOn})` : ''} Orca Bot session (${msg.slice(0, 180)}). ` +
             (isRemote
-              ? '请确认 Tailscale 连接正常，且远程服务器已开启跨机 Bot 通信。'
-              : '可在插件设置切换为 Claude Code 或 Codex 并行引擎。')
+              ? 'Verify the paired remote Orca server is reachable and cross-host Bot messaging is enabled.'
+              : 'You can switch to Claude Code or Codex CLI in settings.')
         )
       }
     }
@@ -1349,7 +1331,7 @@ export class ParallelRefinementScheduler {
           return text
         }
       }
-      // Poll Orca reply mailbox every ~2.4s (essential for remote Tailscale Bots, fallback for local)
+      // Poll Orca reply mailbox every ~2.4s (essential for remote paired-server Bots, fallback for local)
       if (runId && tick % 2 === 0) {
         const reply = await this.pollReplyMailbox(orcaBin, runId)
         if (reply) return reply
@@ -1400,9 +1382,10 @@ export class ParallelRefinementScheduler {
       '/opt/homebrew/bin/codex',
       '/usr/local/bin/codex'
     ])
+    const sandboxMode = job.structuralMode ? 'workspace-write' : 'read-only'
     const { stdout } = await execFileAsync(
       codexBin,
-      ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', promptText],
+      ['exec', '--sandbox', sandboxMode, '--skip-git-repo-check', promptText],
       { cwd, timeout: 240_000, maxBuffer: 8 * 1024 * 1024, signal }
     )
     if (fs.existsSync(proposalPath)) {

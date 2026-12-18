@@ -1,9 +1,12 @@
 import type { EditorSession } from 'orca/frame'
+import { resolveLocale, t, type Locale } from '../i18n'
 import { computeWordDiff } from '../lib/diff-engine'
 import type {
   AvailableBot,
   CommentPdfMark,
+  ConcreteRunnerMode,
   ImageCompareAssets,
+  LanguageSetting,
   PdfNormalizedRect,
   PlatformCredentialConfig,
   PlatformKind,
@@ -13,12 +16,15 @@ import type {
   ReviewComment,
   ReviewDocument,
   ReviewHunk,
-  ReviewImageChange,
-  RunnerMode
+  ReviewImageChange
 } from '../types'
 import { icon } from './icons'
 import { escapeHtml, renderDiffInlineHtml, renderDiffSideHtml, renderNoteWithMath } from './math'
-import { ContinuousPdfViewer } from './pdf-viewer'
+import {
+  computeClientPixelDiff,
+  ContinuousPdfViewer,
+  renderPdfFirstPageToDataUrl
+} from './pdf-viewer'
 import { startReviewSession } from './sync'
 
 type FilterKind = 'all' | 'pending' | 'decision' | 'images' | 'active'
@@ -98,14 +104,26 @@ let isRestoringSnapshot = false
 const selectedHunkIds = new Set<string>()
 const selectedImageIds = new Set<string>()
 
-// Phase 4: Git closeout & multi-platform online LaTeX sync state
+// Cloud sync & Git closeout state (Overleaf-first + encrypted keyring default)
+let languageSetting: LanguageSetting = 'auto'
+let resolvedAiEngine: ConcreteRunnerMode | 'none' = 'orca-bot'
+
+function uiLocale(): Locale {
+  const hostLang = typeof navigator !== 'undefined' ? navigator.language : 'en'
+  return resolveLocale(languageSetting, hostLang)
+}
+
+function L(zh: string, en: string): string {
+  return uiLocale() === 'zh-CN' ? zh : en
+}
+
 let showSyncModal = false
 let showSyncSettingsSection = false
 let syncPlatforms: PlatformCredentialConfig[] = []
 let syncBinding: RemoteProjectBinding | null = null
 let syncProjectUrlDraft = ''
-let syncActivePlatformId = 'cstcloud'
-let syncCookieModeDraft: 'file' | 'inline' = 'file'
+let syncActivePlatformId = 'overleaf'
+let syncCookieModeDraft: 'file' | 'inline' = 'inline'
 let syncCookieFileDraft = ''
 let syncInlineCookieDraft = ''
 let syncPreflight: RemoteSyncPreflightResult | null = null
@@ -351,7 +369,7 @@ async function ensureImageAssetsLoaded(img: ReviewImageChange): Promise<void> {
   if (imageAssetsCache.has(key) || imageAssetsLoading.has(key)) return
   imageAssetsLoading.add(key)
   try {
-    const res = await orca.plugin.request('studio.getImageCompare', {
+    const raw = await orca.plugin.request('studio.getImageCompare', {
       worktreePath: currentDoc.worktreePath,
       imageId: img.imageId,
       file: img.file,
@@ -361,7 +379,50 @@ async function ensureImageAssetsLoaded(img: ReviewImageChange): Promise<void> {
       targetRef: currentDoc.targetRef || currentDoc.branch,
       isReadOnly: Boolean(currentDoc.isReadOnly)
     })
-    imageAssetsCache.set(key, res)
+    const hydrated: ImageCompareAssets = { ...raw }
+    // Zero-PyMuPDF path: render vector PDF figures directly with bundled PDF.js
+    if (hydrated.ok && (hydrated.oldPdfBase64 || hydrated.newPdfBase64)) {
+      if (hydrated.oldPdfBase64 && !hydrated.oldDataUrl) {
+        try {
+          const r = await renderPdfFirstPageToDataUrl(hydrated.oldPdfBase64)
+          hydrated.oldDataUrl = r.dataUrl
+          hydrated.oldWidth = r.width
+          hydrated.oldHeight = r.height
+          hydrated.oldPages = r.pages
+        } catch {
+          // ignore
+        }
+      }
+      if (hydrated.newPdfBase64 && !hydrated.newDataUrl) {
+        try {
+          const r = await renderPdfFirstPageToDataUrl(hydrated.newPdfBase64)
+          hydrated.newDataUrl = r.dataUrl
+          hydrated.newWidth = r.width
+          hydrated.newHeight = r.height
+          hydrated.newPages = r.pages
+        } catch {
+          // ignore
+        }
+      }
+      // Drop raw PDF buffers once rasterized to keep memory lean
+      hydrated.oldPdfBase64 = null
+      hydrated.newPdfBase64 = null
+    }
+    // Zero-PyMuPDF client-side Canvas pixel diff
+    if (hydrated.ok && hydrated.clientDiffRequired && hydrated.oldDataUrl && hydrated.newDataUrl && !hydrated.diffDataUrl) {
+      try {
+        const diff = await computeClientPixelDiff(hydrated.oldDataUrl, hydrated.newDataUrl)
+        hydrated.diffDataUrl = diff.diffDataUrl
+        hydrated.diffPercent = diff.diffPercent
+        hydrated.oldWidth = hydrated.oldWidth ?? diff.oldWidth
+        hydrated.oldHeight = hydrated.oldHeight ?? diff.oldHeight
+        hydrated.newWidth = hydrated.newWidth ?? diff.newWidth
+        hydrated.newHeight = hydrated.newHeight ?? diff.newHeight
+      } catch {
+        // Non-fatal: side-by-side and swipe still render cleanly
+      }
+    }
+    imageAssetsCache.set(key, hydrated)
   } catch (err) {
     imageAssetsCache.set(key, {
       ok: false,
@@ -652,9 +713,16 @@ async function ensureBotsLoaded(force = false): Promise<void> {
     const wt = currentDoc?.worktreePath
     const res = await orca.plugin.request('studio.listBots', wt ? { worktreePath: wt } : {})
     if (res.ok) {
+      const prevLocale = uiLocale()
+      const prevAi = resolvedAiEngine
       availableBots = res.bots || []
       selfBotId = res.selfBotId ?? null
+      if (res.language) languageSetting = res.language
+      if (res.resolvedAiEngine) resolvedAiEngine = res.resolvedAiEngine
       botsLoaded = true
+      if (uiLocale() !== prevLocale || resolvedAiEngine !== prevAi) {
+        render()
+      }
       if (mentionState) {
         const ta = document.querySelector(
           `textarea[data-comment-input="${CSS.escape(mentionState.hunkId)}"]`
@@ -960,29 +1028,41 @@ async function syncHunkToPdf(
   try {
     const loadPromise = ensurePdfLoaded(false)
     const cacheKey = `${pdfPath}|${hunk.hunkId}`
+    const snippets = buildHunkSearchSnippets(hunk)
     let match = pdfMatchCache.get(cacheKey)
-    if (!match) {
-      const snippets = buildHunkSearchSnippets(hunk)
-      if (snippets.length > 0) {
-        try {
-          const found = await orca.plugin.request('studio.pdfFindText', { pdfPath, snippets })
-          if (found.ok && found.page) {
-            match = { page: found.page, rects: found.rects || [] }
-            pdfMatchCache.set(cacheKey, match)
-            hunk.pdfPageHint = found.page
-          }
-        } catch {
-          // fall back to the page hint below
+    if (!match && snippets.length > 0) {
+      try {
+        const found = await orca.plugin.request('studio.pdfFindText', { pdfPath, snippets })
+        if (found.ok && found.page) {
+          match = { page: found.page, rects: found.rects || [] }
+          pdfMatchCache.set(cacheKey, match)
+          hunk.pdfPageHint = found.page
         }
+      } catch {
+        // Fall through to client-side PDF.js text search
       }
     }
     await loadPromise
+    if (!match && snippets.length > 0 && pdfViewer) {
+      // Zero-PyMuPDF fallback: search directly inside loaded PDF.js text layers
+      const clientPage = await pdfViewer.findTextPageClient(snippets)
+      if (clientPage) {
+        match = { page: clientPage, rects: [] }
+        pdfMatchCache.set(cacheKey, match)
+        hunk.pdfPageHint = clientPage
+      }
+    }
     if (match) {
       pdfViewer?.scrollToAndHighlight(match.page, match.rects)
     } else if (hunk.pdfPageHint && hunk.pdfPageHint >= 1) {
       pdfViewer?.scrollToAndHighlight(hunk.pdfPageHint, [])
     } else if (showMissingToast) {
-      showToast(`在 PDF 里没找到 ${hunk.hunkId} 的位置，这处改动可能在注释或宏定义里。`)
+      showToast(
+        L(
+          `在 PDF 里没找到 ${hunk.hunkId} 的位置，这处改动可能在注释或宏定义里。`,
+          `Could not locate ${hunk.hunkId} in the PDF (it may be inside comments or macros).`
+        )
+      )
     }
   } finally {
     pdfSyncing = false
@@ -1262,30 +1342,32 @@ function setupResizer(): void {
 
 function renderPdfFloatingBar(): void {
   if (!pdfFloatingBarEl) return
+  const loc = uiLocale()
   const zoomPct = Math.round(pdfZoom * 100)
   pdfFloatingBarEl.innerHTML = [
-    `<div class="seg text" role="group" aria-label="PDF 版本">`,
-    `<button class="seg-btn ${pdfKind === 'original' ? 'active' : ''}" data-pdf-kind="original" title="改动之前的原稿，标出协作者批注">原稿</button>`,
-    `<button class="seg-btn ${pdfKind === 'diff' ? 'active' : ''}" data-pdf-kind="diff" title="带修订标记的 PDF">Diff</button>`,
-    `<button class="seg-btn ${pdfKind === 'clean' ? 'active' : ''}" data-pdf-kind="clean" title="修改后的干净 PDF">修订</button>`,
+    `<div class="seg text" role="group" aria-label="PDF">`,
+    `<button class="seg-btn ${pdfKind === 'original' ? 'active' : ''}" data-pdf-kind="original" title="${L('改动之前的原稿', 'Baseline manuscript PDF')}">${t(loc, 'ed.pdfOriginal')}</button>`,
+    `<button class="seg-btn ${pdfKind === 'diff' ? 'active' : ''}" data-pdf-kind="diff" title="${L('带修订标记的对比 PDF', 'Red/blue latexdiff PDF')}">${t(loc, 'ed.pdfDiff')}</button>`,
+    `<button class="seg-btn ${pdfKind === 'clean' ? 'active' : ''}" data-pdf-kind="clean" title="${L('修改后的干净 PDF', 'Clean compiled PDF')}">${t(loc, 'ed.pdfClean')}</button>`,
     `</div><span class="tool-sep"></span>`,
-    iconBtn('chevronUp', '上一页', 'data-action="pdf-prev"', { disabled: pdfCurrentPage <= 1 || pdfLoading }),
+    iconBtn('chevronUp', L('上一页', 'Previous page'), 'data-action="pdf-prev"', { disabled: pdfCurrentPage <= 1 || pdfLoading }),
     `<span class="pdf-page-num">${pdfPageCount > 0 ? `${pdfCurrentPage} / ${pdfPageCount}` : '–'}</span>`,
-    iconBtn('chevronDown', '下一页', 'data-action="pdf-next"', {
+    iconBtn('chevronDown', L('下一页', 'Next page'), 'data-action="pdf-next"', {
       disabled: pdfCurrentPage >= pdfPageCount || pdfLoading
     }),
     `<span class="tool-sep"></span>`,
-    iconBtn('minus', '缩小', 'data-action="pdf-zoom-out"'),
-    `<button class="pdf-zoom-num" data-action="pdf-zoom-reset" title="恢复适应宽度">${zoomPct}%</button>`,
-    iconBtn('plus', '放大', 'data-action="pdf-zoom-in"'),
+    iconBtn('minus', L('缩小', 'Zoom out'), 'data-action="pdf-zoom-out"'),
+    `<button class="pdf-zoom-num" data-action="pdf-zoom-reset" title="${L('恢复适应宽度', 'Reset zoom')}">${zoomPct}%</button>`,
+    iconBtn('plus', L('放大', 'Zoom in'), 'data-action="pdf-zoom-in"'),
     `<span class="tool-sep"></span>`,
-    iconBtn('link', pdfAutoFollow ? '跟随左侧：开' : '跟随左侧：关', 'data-action="pdf-toggle-follow"', {
+    iconBtn('link', pdfAutoFollow ? L('跟随左侧：开', 'Auto-follow: On') : L('跟随左侧：关', 'Auto-follow: Off'), 'data-action="pdf-toggle-follow"', {
       pressed: pdfAutoFollow
     }),
-    iconBtn('moon', pdfWarmTint ? '护眼纸色：开' : '护眼纸色：关', 'data-action="pdf-toggle-tint"', {
+    iconBtn('moon', pdfWarmTint ? L('护眼纸色：开', 'Warm tint: On') : L('护眼纸色：关', 'Warm tint: Off'), 'data-action="pdf-toggle-tint"', {
       pressed: pdfWarmTint
     }),
-    iconBtn('external', '用系统阅读器打开', 'data-action="pdf-open-ext"')
+    iconBtn('download', t(loc, 'ed.exportPdf'), 'data-action="pdf-export"', { disabled: pdfPageCount <= 0 }),
+    iconBtn('external', t(loc, 'ed.pdfOpenExternal'), 'data-action="pdf-open-ext"')
   ].join('')
 }
 
@@ -1324,7 +1406,7 @@ function renderRationaleHtml(h: ReviewHunk): string {
         row('分歧点', f.decisionDetail) +
         row('默认处理', f.defaultHandling) +
         row('改判参考', f.overrideHint) +
-        row('请导师确认', f.verifyWithAdvisor) +
+        row(L('待复核', 'Follow-up'), f.verifyWithAdvisor) +
         `</div>`
     )
     .join('')
@@ -1541,16 +1623,20 @@ function renderCardHtml(h: ReviewHunk, multiFile: boolean): string {
   const lineRange = `L${h.newStart}${endLine > h.newStart ? `–${endLine}` : ''}`
   const refs = h.feedbackItems.map((f) => escapeHtml(f.id)).join(' ')
 
+  const loc = uiLocale()
   const ro = Boolean(currentDoc?.isReadOnly)
   const acceptBtn =
     h.status === 'accepted'
-      ? `<button class="btn is-on" data-action="set-status" data-hunk="${id}" data-status="pending" title="取消采纳"${ro ? ' disabled' : ''}>${icon('check', 14)}已采纳</button>`
-      : `<button class="btn" data-action="set-status" data-hunk="${id}" data-status="accepted"${ro ? ' disabled' : ''}>${icon('check', 14)}采纳<span class="kbd">A</span></button>`
+      ? `<button class="btn is-on" data-action="set-status" data-hunk="${id}" data-status="pending" title="${L('取消保留', 'Mark pending')}"${ro ? ' disabled' : ''}>${icon('check', 14)}${t(loc, 'ed.accepted')}</button>`
+      : `<button class="btn" data-action="set-status" data-hunk="${id}" data-status="accepted"${ro ? ' disabled' : ''}>${icon('check', 14)}${t(loc, 'ed.accept')}<span class="kbd">A</span></button>`
   const revertBtn =
     h.status === 'reverted'
-      ? `<button class="btn is-off-danger" data-action="set-status" data-hunk="${id}" data-status="pending" title="恢复修改"${ro ? ' disabled' : ''}>${icon('undo', 14)}已撤回</button>`
-      : `<button class="btn quiet" data-action="set-status" data-hunk="${id}" data-status="reverted"${ro ? ' disabled' : ''}>${icon('undo', 14)}撤回<span class="kbd">R</span></button>`
-  const commentBtn = `<button class="btn quiet" data-action="toggle-composer" data-hunk="${id}" aria-expanded="${openComposerIds.has(h.hunkId)}"${ro ? ' disabled' : ''}>${icon('message', 14)}提意见<span class="kbd">C</span></button>`
+      ? `<button class="btn is-off-danger" data-action="set-status" data-hunk="${id}" data-status="pending" title="${t(loc, 'ed.undoRevert')}"${ro ? ' disabled' : ''}>${icon('undo', 14)}${t(loc, 'ed.reverted')}</button>`
+      : `<button class="btn quiet" data-action="set-status" data-hunk="${id}" data-status="reverted"${ro ? ' disabled' : ''}>${icon('undo', 14)}${t(loc, 'ed.revert')}<span class="kbd">R</span></button>`
+  const commentBtn =
+    resolvedAiEngine !== 'none'
+      ? `<button class="btn quiet" data-action="toggle-composer" data-hunk="${id}" aria-expanded="${openComposerIds.has(h.hunkId)}"${ro ? ' disabled' : ''}>${icon('message', 14)}${t(loc, 'ed.refineAi')}<span class="kbd">C</span></button>`
+      : ''
 
   const selectedHunk = selectedHunkIds.has(h.hunkId)
   return (
@@ -1591,8 +1677,17 @@ function renderGlobalBar(): void {
     globalBarHostEl.innerHTML = ''
     return
   }
+  const loc = uiLocale()
   const doc = currentDoc
   const snaps = doc.recentSnapshots ?? []
+  if (resolvedAiEngine === 'none' && snaps.length === 0) {
+    globalBarHostEl.hidden = false
+    globalBarHostEl.innerHTML =
+      `<div class="global-input-row" style="justify-content:space-between;opacity:0.82;">` +
+      `<span class="inline-edit-hint">${t(loc, 'ed.aiDisabledHint')}</span>` +
+      `</div>`
+    return
+  }
   const activeGlobalJobs = jobs.filter(
     (j) => j.worktreePath === doc.worktreePath && j.kind && j.kind !== 'hunk' && (j.status === 'running' || j.status === 'queued')
   )
@@ -1600,25 +1695,25 @@ function renderGlobalBar(): void {
   const selChips =
     selCount > 0
       ? `<div class="global-sel-bar">` +
-        `<span class="global-sel-label">已勾选打包（${selCount}）：</span>` +
+        `<span class="global-sel-label">${L(`已勾选打包（${selCount}）：`, `Selected (${selCount}):`)}</span>` +
         [...selectedHunkIds].map((id) => `<span class="tag-pill info">${escapeHtml(id)}</span>`).join('') +
         [...selectedImageIds].map((id) => `<span class="tag-pill info">${escapeHtml(id)}</span>`).join('') +
-        `<button class="btn quiet sm" data-action="clear-batch-sel">清空选择</button>` +
+        `<button class="btn quiet sm" data-action="clear-batch-sel">${t(loc, 'ed.clearSelection')}</button>` +
         `</div>`
       : ''
 
   const runningBanner =
     activeGlobalJobs.length > 0
       ? `<div class="global-running-bar">` +
-        `<span>${icon('loader', 13, 'spin')}Bot 正在工作树（${escapeHtml(doc.branch)}）执行：${escapeHtml(activeGlobalJobs[0].comment.slice(0, 60))}</span>` +
-        `<button class="btn quiet sm" data-action="cancel-job" data-job="${escapeHtml(activeGlobalJobs[0].jobId)}">停止</button>` +
+        `<span>${icon('loader', 13, 'spin')}${L(`AI 正在分支（${escapeHtml(doc.branch)}）执行：`, `AI running on ${escapeHtml(doc.branch)}: `)}${escapeHtml(activeGlobalJobs[0].comment.slice(0, 60))}</span>` +
+        `<button class="btn quiet sm" data-action="cancel-job" data-job="${escapeHtml(activeGlobalJobs[0].jobId)}">${t(loc, 'app.cancel')}</button>` +
         `</div>`
       : ''
 
   const snapDrawer =
     showSnapshotsDrawer && snaps.length > 0
       ? `<div class="snapshot-drawer">` +
-        `<div class="snapshot-drawer-head"><span>派发前安全快照（隐藏 Git 快照 · 不污染分支提交历史）</span>${iconBtn('x', '收起', 'data-action="toggle-snapshots"')}</div>` +
+        `<div class="snapshot-drawer-head"><span>${t(loc, 'ed.snapshotsTitle')} · ${t(loc, 'ed.snapshotsDesc')}</span>${iconBtn('x', t(loc, 'app.close'), 'data-action="toggle-snapshots"')}</div>` +
         `<ul class="snapshot-list">` +
         snaps
           .slice(0, 8)
@@ -1626,8 +1721,8 @@ function renderGlobalBar(): void {
             (s) =>
               `<li>` +
               `<div class="snap-info"><strong>${escapeHtml(s.label)}</strong>` +
-              `<span class="snap-meta">${formatCommentTime(s.createdAt)}${s.deltaSummary ? ` · ${escapeHtml(s.deltaSummary)}` : ''}${s.restoredAt ? ' · 已回退过' : ''}</span></div>` +
-              `<button class="btn quiet sm" data-action="restore-snapshot" data-snap="${escapeHtml(s.snapshotId)}"${isRestoringSnapshot ? ' disabled' : ''}>${icon('history', 12)}一键回退</button>` +
+              `<span class="snap-meta">${formatCommentTime(s.createdAt)}${s.deltaSummary ? ` · ${escapeHtml(s.deltaSummary)}` : ''}${s.restoredAt ? L(' · 已回退过', ' · restored') : ''}</span></div>` +
+              `<button class="btn quiet sm" data-action="restore-snapshot" data-snap="${escapeHtml(s.snapshotId)}"${isRestoringSnapshot ? ' disabled' : ''}>${icon('history', 12)}${t(loc, 'ed.snapshotRestore')}</button>` +
               `</li>`
           )
           .join('') +
@@ -1642,17 +1737,15 @@ function renderGlobalBar(): void {
     runningBanner +
     selChips +
     `<div class="global-input-row">` +
-    `<span class="global-bind-badge" title="所有指令强绑定到：${escapeHtml(doc.worktreePath)}">${icon('sparkles', 13)}${escapeHtml(doc.branch)}</span>` +
+    `<span class="global-bind-badge" title="${escapeHtml(doc.worktreePath)}">${icon('sparkles', 13)}${escapeHtml(doc.branch)}</span>` +
     `<textarea class="global-textarea" data-global-input rows="1" placeholder="${
-      selCount > 0
-        ? `给已勾选的 ${selCount} 处下达统一修改指令（支持 @协作 Bot，⌘↵ 发送，派发前自动存快照）…`
-        : '向 Bot 发全局/未改动段落指令（强绑定当前分支，支持 @协作 Bot，⌘↵ 发送，自动存快照）…'
+      selCount > 0 ? t(loc, 'ed.batchPlaceholder', { count: selCount }) : t(loc, 'ed.globalPlaceholder')
     }">${escapeHtml(globalInstructionDraft)}</textarea>` +
     (snaps.length > 0
-      ? `<button class="btn quiet sm" data-action="toggle-snapshots" title="查看并一键回退派发前安全快照">${icon('history', 13)}快照 ${snaps.length}</button>`
+      ? `<button class="btn quiet sm" data-action="toggle-snapshots">${icon('history', 13)}${t(loc, 'ed.snapshots')} ${snaps.length}</button>`
       : '') +
-    `<button class="btn primary sm" data-action="dispatch-global"${isDispatchingGlobal ? ' disabled' : ''}>` +
-    `${isDispatchingGlobal ? `${icon('loader', 12, 'spin')}派发中` : `${icon('send', 12)}${selCount > 0 ? `打包派发 (${selCount})` : '发送指令'}`}</button>` +
+    `<button class="btn primary sm" data-action="dispatch-global"${isDispatchingGlobal || resolvedAiEngine === 'none' ? ' disabled' : ''}>` +
+    `${isDispatchingGlobal ? `${icon('loader', 12, 'spin')}${t(loc, 'app.loading')}` : `${icon('send', 12)}${selCount > 0 ? t(loc, 'ed.batchDispatchBtn', { count: selCount }) : t(loc, 'ed.dispatchBtn')}`}</button>` +
     `</div>` +
     (mentionChips ? `<div class="composer-mentions global-mentions">${mentionChips}</div>` : '')
 }
@@ -1938,31 +2031,32 @@ function renderCompareBar(): void {
       ? `<span class="picker-tag neutral">主仓</span>`
       : `<span class="picker-tag ok">WT</span>`
 
+  const loc = uiLocale()
   const isDefaultBranch = doc.branch === defBr
   const closeoutTools = doc.isReadOnly
-    ? `<span class="ro-pill">${icon('alert', 12)}只读对比</span>` +
+    ? `<span class="ro-pill">${icon('alert', 12)}${L('只读对比', 'Read-only')}</span>` +
       `<button class="btn primary sm" data-action="create-worktree"${isCreatingWorktree ? ' disabled' : ''}>` +
-      `${isCreatingWorktree ? `${icon('loader', 12, 'spin')}创建中` : `${icon('branch', 12)}创建 Worktree 以编辑`}</button>`
-    : `<span class="live-dot" title="已开启工作树静默监听：主聊天或外部修改会自动同步">${icon('refresh', 11)}实时同步</span>` +
+      `${isCreatingWorktree ? `${icon('loader', 12, 'spin')}${t(loc, 'app.loading')}` : `${icon('branch', 12)}${t(loc, 'ed.createWorktreeBtn')}`}</button>`
+    : `<span class="live-dot" title="${L('已开启工作树静默监听：外部修改会自动同步', 'Live worktree watcher active: external edits sync automatically')}">${icon('refresh', 11)}${L('实时同步', 'Live')}</span>` +
       `<span class="tool-sep"></span>` +
-      `<button class="btn quiet sm" data-action="git-commit-wt"${isGitClosing ? ' disabled' : ''} title="在当前工作树做一次本地整理提交">${icon('gitCommit', 12)}提交</button>` +
+      `<button class="btn quiet sm" data-action="git-commit-wt"${isGitClosing ? ' disabled' : ''} title="${t(loc, 'ed.syncCommitBtn')}">${icon('gitCommit', 12)}${L('提交', 'Commit')}</button>` +
       (!isDefaultBranch
-        ? `<button class="btn quiet sm" data-action="git-merge-main"${isGitClosing ? ' disabled' : ''} title="将当前分支合并到本地 ${escapeHtml(defBr)}（带冲突保护）">${icon('gitMerge', 12)}合入 ${escapeHtml(defBr)}</button>`
+        ? `<button class="btn quiet sm" data-action="git-merge-main"${isGitClosing ? ' disabled' : ''} title="${t(loc, 'ed.syncMergeBtn', { branch: defBr })}">${icon('gitMerge', 12)}${L(`合入 ${escapeHtml(defBr)}`, `Merge → ${escapeHtml(defBr)}`)}</button>`
         : '') +
-      `<button class="btn sm sync-trigger" data-action="open-sync-modal" title="推送前强制只读拉取防覆盖，确认后增量同步到 Overleaf / 科技云 / 中科大 LaTeX">${icon('cloudUpload', 12)}同步线上</button>`
+      `<button class="btn sm sync-trigger" data-action="open-sync-modal" title="${L('可选：绑定 Overleaf 或任意自建 Overleaf CE 项目链接进行先拉后推安全同步', 'Optional: bind Overleaf or any self-hosted Overleaf CE project URL for pull-before-push sync')}">${icon('cloudUpload', 12)}${doc.remoteBinding ? L('同步线上', 'Cloud Sync') : L('线上同步', 'Overleaf Sync')}</button>`
 
   compareBarHostEl.hidden = false
   compareBarHostEl.innerHTML =
     `<div class="compare-group">` +
     `<div class="compare-rail">` +
-    `<button type="button" class="compare-picker-btn${openCompareMenu === 'base' ? ' open' : ''}" data-action="open-base-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'base'}"${isSwitchingBranch ? ' disabled' : ''} title="点击切换对比基线（原稿版本）">` +
-    `<span class="picker-k">原稿</span>` +
+    `<button type="button" class="compare-picker-btn${openCompareMenu === 'base' ? ' open' : ''}" data-action="open-base-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'base'}"${isSwitchingBranch ? ' disabled' : ''} title="${L('点击切换对比基线（原稿版本）', 'Switch baseline ref')}">` +
+    `<span class="picker-k">${t(loc, 'ed.baseLabel')}</span>` +
     `<span class="picker-v">${escapeHtml(baseShortLabel)}</span>` +
     `<span class="picker-sha">${escapeHtml(doc.baseCommit.slice(0, 7))}</span>` +
     `${icon('chevronDown', 12, 'picker-chev')}` +
     `</button>` +
     `<span class="compare-arrow">${icon('arrowRight', 13)}</span>` +
-    `<button type="button" class="compare-picker-btn${openCompareMenu === 'target' ? ' open' : ''}" data-action="open-target-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'target'}"${isSwitchingBranch ? ' disabled' : ''} title="点击切换本论文的其他分支或 Worktree">` +
+    `<button type="button" class="compare-picker-btn${openCompareMenu === 'target' ? ' open' : ''}" data-action="open-target-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'target'}"${isSwitchingBranch ? ' disabled' : ''} title="${L('点击切换本论文的其他分支或 Worktree', 'Switch target branch or worktree')}">` +
     `${icon('branch', 12, 'picker-ico')}` +
     `<span class="picker-v mono">${escapeHtml(doc.branch)}</span>` +
     targetRoleTag +
@@ -1979,7 +2073,7 @@ function hydratePlatformDraft(platformId: string): void {
   const p = syncPlatforms.find((x) => x.id === platformId) ?? syncPlatforms[0]
   if (!p) return
   syncActivePlatformId = p.id
-  syncCookieModeDraft = p.cookieMode
+  syncCookieModeDraft = p.cookieMode || 'inline'
   syncCookieFileDraft = p.cookieFilePath ?? ''
   syncInlineCookieDraft = ''
 }
@@ -2000,10 +2094,10 @@ async function openSyncModal(): Promise<void> {
       const matched = res.binding
         ? syncPlatforms.find((p) => p.baseUrl.toLowerCase() === res.binding!.baseUrl.toLowerCase())
         : null
-      hydratePlatformDraft(matched?.id ?? syncPlatforms[0]?.id ?? 'cstcloud')
+      hydratePlatformDraft(matched?.id ?? syncPlatforms[0]?.id ?? 'overleaf')
     }
   } catch (err) {
-    showToast(`读取同步配置失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    showToast(`${L('读取同步配置失败：', 'Failed to load sync config: ')}${err instanceof Error ? err.message : String(err)}`, 'error')
   }
   renderSyncModal()
 }
@@ -2015,6 +2109,7 @@ function renderSyncModal(): void {
     syncModalHostEl.innerHTML = ''
     return
   }
+  const loc = uiLocale()
   const doc = currentDoc
   const curPlat = syncPlatforms.find((p) => p.id === syncActivePlatformId) ?? syncPlatforms[0]
   const bindingBanner = syncBinding
@@ -2022,93 +2117,92 @@ function renderSyncModal(): void {
       `<div class="sync-binding-main">` +
       `<span class="tag-pill info">${escapeHtml(syncBinding.platformLabel)}</span>` +
       `<code class="sync-url-code">${escapeHtml(syncBinding.projectUrl)}</code>` +
-      (syncBinding.source === 'cstcloud-config' ? `<span class="tag-pill neutral">自动识别自已有脚本配置</span>` : '') +
       `</div>` +
       `<div class="sync-binding-sub">` +
-      `<span class="${syncBinding.cookieConfigured ? 'sync-ok' : 'sync-warn'}">凭据：${escapeHtml(syncBinding.cookieSourceLabel || '未配置')}</span>` +
-      `<button class="btn quiet sm" data-action="toggle-sync-settings">${icon('settings', 12)}${showSyncSettingsSection ? '收起配置' : '配置链接与 Cookie'}</button>` +
+      `<span class="${syncBinding.cookieConfigured ? 'sync-ok' : 'sync-warn'}">${L('凭据：', 'Credentials: ')}${escapeHtml(syncBinding.cookieSourceLabel || t(loc, 'ed.syncCookieMissing'))}</span>` +
+      `<button class="btn quiet sm" data-action="toggle-sync-settings">${icon('settings', 12)}${showSyncSettingsSection ? L('收起配置', 'Hide Settings') : t(loc, 'ed.syncSettingsToggle')}</button>` +
       `</div></div>`
     : `<div class="sync-binding-summary">` +
-      `<span class="sync-warn">尚未绑定线上项目链接（支持 Overleaf / 科技云 LaTeX / 中国科大 LaTeX）</span>` +
-      `<button class="btn quiet sm" data-action="toggle-sync-settings">${icon('settings', 12)}立即配置</button>` +
+      `<span class="sync-warn">${t(loc, 'ed.syncRemoteUnboundHint')}</span>` +
+      `<button class="btn quiet sm" data-action="toggle-sync-settings">${icon('settings', 12)}${t(loc, 'ed.syncSettingsToggle')}</button>` +
       `</div>`
 
   const settingsHtml = showSyncSettingsSection
     ? `<section class="sync-settings-box">` +
       `<div class="sync-field">` +
-      `<label>本篇论文线上项目 URL（${escapeHtml(doc.paperSlug)}）</label>` +
-      `<input type="url" class="sync-input" data-sync-project-url value="${escapeHtml(syncProjectUrlDraft)}" placeholder="例如 https://latex.cstcloud.cn/project/65f... 或 https://www.overleaf.com/project/..." />` +
+      `<label>${t(loc, 'ed.syncProjectUrlLabel')} (${escapeHtml(doc.paperSlug)})</label>` +
+      `<input type="url" class="sync-input" data-sync-project-url value="${escapeHtml(syncProjectUrlDraft)}" placeholder="${escapeHtml(t(loc, 'ed.syncProjectUrlPlaceholder'))}" />` +
       `</div>` +
       `<div class="sync-field-row">` +
       `<div class="sync-field">` +
-      `<label>平台级凭据设置（按站点复用）</label>` +
+      `<label>${t(loc, 'ed.syncPlatformLabel')}</label>` +
       `<select class="sync-input" data-sync-platform-select>` +
       syncPlatforms
         .map(
           (p) =>
-            `<option value="${escapeHtml(p.id)}"${p.id === syncActivePlatformId ? ' selected' : ''}>${escapeHtml(p.label)}（${escapeHtml(p.baseUrl)}）</option>`
+            `<option value="${escapeHtml(p.id)}"${p.id === syncActivePlatformId ? ' selected' : ''}>${escapeHtml(p.label)} (${escapeHtml(p.baseUrl)})</option>`
         )
         .join('') +
       `</select></div>` +
       `<div class="sync-field">` +
-      `<label>Cookie 存储方式</label>` +
+      `<label>${L('凭据存储方式', 'Credential Storage')}</label>` +
       `<select class="sync-input" data-sync-cookie-mode>` +
-      `<option value="file"${syncCookieModeDraft === 'file' ? ' selected' : ''}>本机 0600 Cookie 文件（推荐，与已有脚本共用）</option>` +
-      `<option value="inline"${syncCookieModeDraft === 'inline' ? ' selected' : ''}>插件加密内联存储（OS Keyring / 0600 隔离）</option>` +
+      `<option value="inline"${syncCookieModeDraft === 'inline' ? ' selected' : ''}>${t(loc, 'ed.syncCookieModeInline')}</option>` +
+      `<option value="file"${syncCookieModeDraft === 'file' ? ' selected' : ''}>${t(loc, 'ed.syncCookieModeFile')}</option>` +
       `</select></div>` +
       `</div>` +
       (syncCookieModeDraft === 'file'
-        ? `<div class="sync-field"><label>本地 Cookie 文件路径（要求 chmod 600）</label>` +
-          `<input type="text" class="sync-input" data-sync-cookie-file value="${escapeHtml(syncCookieFileDraft)}" placeholder="~/.config/researchos/cstcloud_latex.cookie" /></div>`
-        : `<div class="sync-field"><label>粘贴该平台 Cookie（${curPlat?.hasInlineCookie ? '已加密保存，留空保持不变' : '首次填写，保存后不会回显明文'}）</label>` +
-          `<input type="password" class="sync-input" data-sync-inline-cookie value="${escapeHtml(syncInlineCookieDraft)}" placeholder="overleaf.sid=...; ..." autocomplete="off" /></div>`) +
+        ? `<div class="sync-field"><label>${L('本地 Cookie 文件路径（要求 chmod 600）', 'Local Cookie File Path (chmod 600 required)')}</label>` +
+          `<input type="text" class="sync-input" data-sync-cookie-file value="${escapeHtml(syncCookieFileDraft)}" placeholder="${escapeHtml(t(loc, 'ed.syncCookieFilePlaceholder'))}" /></div>`
+        : `<div class="sync-field"><label>${L('粘贴该平台 Cookie', 'Paste platform Cookie')} (${curPlat?.hasInlineCookie ? t(loc, 'ed.syncCookieSaved') : L('保存后加密存储，不回显明文', 'Stored encrypted; never displayed in plaintext')})</label>` +
+          `<input type="password" class="sync-input" data-sync-inline-cookie value="${escapeHtml(syncInlineCookieDraft)}" placeholder="${escapeHtml(t(loc, 'ed.syncCookiePlaceholder'))}" autocomplete="off" /></div>`) +
       `<div class="sync-settings-foot">` +
-      `<span class="inline-edit-hint">Cookie 严禁写入论文目录、.revise-review.json 或日志</span>` +
-      `<button class="btn primary sm" data-action="save-sync-config"${syncSavingConfig ? ' disabled' : ''}>${syncSavingConfig ? '保存中…' : '保存配置'}</button>` +
+      `<span class="inline-edit-hint">${L('凭据仅存于系统钥匙串 / 0600 隔离目录，绝不写入论文仓库或日志', 'Credentials are stored in OS Keyring / 0600 config dir — never inside paper repos or logs.')}</span>` +
+      `<button class="btn primary sm" data-action="save-sync-config"${syncSavingConfig ? ' disabled' : ''}>${syncSavingConfig ? t(loc, 'app.loading') : t(loc, 'ed.syncSaveBinding')}</button>` +
       `</div></section>`
     : ''
 
   let preflightHtml = ''
   if (syncPreflightBusy) {
-    preflightHtml = `<div class="sync-loading">${icon('loader', 15, 'spin')}正在先只读拉取线上最新版本与批注，检测合作者并发修改…</div>`
+    preflightHtml = `<div class="sync-loading">${icon('loader', 15, 'spin')}${L('正在先只读拉取线上最新版本与批注，检测合作者并发修改…', 'Pulling latest remote snapshot & comments to guard against collaborator conflicts...')}</div>`
   } else if (syncPreflight) {
     if (syncPreflight.blocked) {
       preflightHtml =
         `<div class="sync-block-box">` +
-        `<div class="sync-block-title">${icon('alert', 15)}推送前强检已拦截（防止覆盖线上改动）</div>` +
-        `<p>${escapeHtml(syncPreflight.blockReason || syncPreflight.error || '请先检查线上最新状态')}</p>` +
+        `<div class="sync-block-title">${icon('alert', 15)}${L('推送前强检已拦截（防止覆盖线上改动）', 'Pre-push guard blocked sync (protects remote edits)')}</div>` +
+        `<p>${escapeHtml(syncPreflight.blockReason || syncPreflight.error || '')}</p>` +
         (syncPreflight.upstreamChangedFiles.length > 0
-          ? `<div class="sync-upstream-list">线上变动文件：${syncPreflight.upstreamChangedFiles.map((f) => `<code>${escapeHtml(f)}</code>`).join(' ')}</div>`
+          ? `<div class="sync-upstream-list">${L('线上变动文件：', 'Upstream changed files: ')}${syncPreflight.upstreamChangedFiles.map((f) => `<code>${escapeHtml(f)}</code>`).join(' ')}</div>`
           : '') +
         `<div class="action-group">` +
         (syncPreflight.upstreamChangedFiles.length > 0
-          ? `<button class="btn primary sm" data-action="sync-switch-latest-main">切到「最新 ${escapeHtml(doc.defaultBranch || 'main')}」对照合并</button>`
+          ? `<button class="btn primary sm" data-action="sync-switch-latest-main">${L(`切到「最新 ${escapeHtml(doc.defaultBranch || 'main')}」对照合并`, `Switch base to ${escapeHtml(doc.defaultBranch || 'main')} HEAD`)}</button>`
           : '') +
         (syncPreflight.newCommentsCount > 0
-          ? `<button class="btn sm" data-action="sync-view-comments">查看新增批注（${syncPreflight.newCommentsCount}）</button>`
+          ? `<button class="btn sm" data-action="sync-view-comments">${L(`查看新增批注（${syncPreflight.newCommentsCount}）`, `View new comments (${syncPreflight.newCommentsCount})`)}</button>`
           : '') +
         `</div></div>`
     } else {
       const pendingTotal = syncPreflight.pendingHunksCount + syncPreflight.pendingImagesCount
       const pendingWarn =
         pendingTotal > 0
-          ? `<div class="sync-pending-warn">${icon('alert', 13)}当前还有 ${syncPreflight.pendingHunksCount} 处文字与 ${syncPreflight.pendingImagesCount} 张图片尚未标记采纳/撤回（确认无误仍可继续推送）。</div>`
-          : `<div class="sync-pass-note">${icon('check', 13)}推送前线上只读强检通过：无合作者并发改动、无新增未读批注。</div>`
+          ? `<div class="sync-pending-warn">${icon('alert', 13)}${L(`还有 ${syncPreflight.pendingHunksCount} 处文字与 ${syncPreflight.pendingImagesCount} 张图片未标记处理（确认无误仍可推送）。`, `${syncPreflight.pendingHunksCount} text block(s) and ${syncPreflight.pendingImagesCount} figure(s) are still marked pending.`)}</div>`
+          : `<div class="sync-pass-note">${icon('check', 13)}${L('推送前线上只读强检通过：无合作者并发改动、无新增未读批注。', 'Pre-push check passed: no concurrent remote edits or unread comments.')}</div>`
 
       const actRows =
         syncPreflight.actions.length === 0
-          ? `<div class="sync-empty">当前工作树与线上基线没有需要推送的变更文件。</div>`
+          ? `<div class="sync-empty">${L('当前工作树与线上基线没有需要推送的变更文件。', 'No file changes to push.')}</div>`
           : `<ul class="sync-action-list">` +
             syncPreflight.actions
               .map((a) => {
                 const checked = syncSelectedFiles.has(a.file)
                 const badgeCls = a.action === 'delete' ? 'danger' : a.action === 'add' ? 'info' : 'neutral'
-                const badgeTxt = a.action === 'delete' ? '删除' : a.action === 'add' ? '新增' : '更新'
+                const badgeTxt = a.action === 'delete' ? L('删除', 'Delete') : a.action === 'add' ? L('新增', 'Add') : L('更新', 'Update')
                 return (
                   `<li><label class="sync-file-row">` +
                   `<input type="checkbox" data-sync-file="${escapeHtml(a.file)}"${checked ? ' checked' : ''} />` +
                   `<span class="tag-pill ${badgeCls}">${badgeTxt}</span>` +
-                  `<span class="tag-pill neutral">${a.kind === 'binary' ? '图片/二进制' : '文本'}</span>` +
+                  `<span class="tag-pill neutral">${a.kind === 'binary' ? L('图片/二进制', 'Binary') : L('文本', 'Text')}</span>` +
                   `<code>${escapeHtml(a.remotePath)}</code>` +
                   `<span class="other-file-size">${formatBytes(a.sizeBytes)}</span>` +
                   `</label></li>`
@@ -2124,10 +2218,10 @@ function renderSyncModal(): void {
         (syncPreflight.actions.length > 0
           ? `<div class="sync-push-opts">` +
             (hasDeletes
-              ? `<label><input type="checkbox" data-sync-allow-delete${syncAllowDelete ? ' checked' : ''} />我确认同步删除上述选中的远程文件</label>`
+              ? `<label><input type="checkbox" data-sync-allow-delete${syncAllowDelete ? ' checked' : ''} />${t(loc, 'ed.syncAllowDelete')}</label>`
               : '') +
             (doc.branch !== (doc.defaultBranch || 'main')
-              ? `<label><input type="checkbox" data-sync-merge-after${syncMergeAfter ? ' checked' : ''} />推送成功后自动将 ${escapeHtml(doc.branch)} 合并到本地 ${escapeHtml(doc.defaultBranch || 'main')}</label>`
+              ? `<label><input type="checkbox" data-sync-merge-after${syncMergeAfter ? ' checked' : ''} />${t(loc, 'ed.syncMergeAfter', { branch: doc.defaultBranch || 'main' })}</label>`
               : '') +
             `</div>`
           : '')
@@ -2138,17 +2232,17 @@ function renderSyncModal(): void {
 
   syncModalHostEl.hidden = false
   syncModalHostEl.innerHTML =
-    `<div class="sync-modal" role="dialog" aria-label="同步到线上 LaTeX 平台">` +
-    `<div class="sync-modal-head"><strong>${icon('cloudUpload', 15)}同步到 Overleaf / 科技云 / 中科大 LaTeX</strong>${iconBtn('x', '关闭', 'data-action="close-sync-modal"')}</div>` +
+    `<div class="sync-modal" role="dialog" aria-label="${escapeHtml(t(loc, 'ed.syncRemoteSection'))}">` +
+    `<div class="sync-modal-head"><strong>${icon('cloudUpload', 15)}${L('同步到 Overleaf / 自建 Overleaf CE', 'Sync to Overleaf / Self-Hosted Overleaf CE')}</strong>${iconBtn('x', t(loc, 'app.close'), 'data-action="close-sync-modal"')}</div>` +
     `<div class="sync-modal-body">${bindingBanner}${settingsHtml}${preflightHtml}</div>` +
     `<div class="sync-modal-foot">` +
     `<button class="btn quiet" data-action="run-sync-preflight"${syncPreflightBusy || syncPushBusy ? ' disabled' : ''}>${
-      syncPreflightBusy ? `${icon('loader', 13, 'spin')}强检中` : `${icon('refresh', 13)}拉取线上强检并预览清单`
+      syncPreflightBusy ? `${icon('loader', 13, 'spin')}${t(loc, 'app.loading')}` : `${icon('refresh', 13)}${t(loc, 'ed.syncPreflightBtn')}`
     }</button>` +
     `<div class="action-group">` +
-    `<button class="btn quiet" data-action="close-sync-modal">取消</button>` +
+    `<button class="btn quiet" data-action="close-sync-modal">${t(loc, 'app.cancel')}</button>` +
     `<button class="btn primary" data-action="confirm-sync-push"${canPush ? '' : ' disabled'}>${
-      syncPushBusy ? `${icon('loader', 13, 'spin')}同步中…` : `${icon('cloudUpload', 13)}确认增量推送（${syncSelectedFiles.size}）`
+      syncPushBusy ? `${icon('loader', 13, 'spin')}${t(loc, 'app.loading')}` : `${icon('cloudUpload', 13)}${t(loc, 'ed.syncPushBtn', { count: syncSelectedFiles.size })}`
     }</button>` +
     `</div></div></div>`
 }
@@ -2190,8 +2284,9 @@ function renderOtherFilesSection(doc: ReviewDocument): string {
 
 function renderTopbar(): void {
   if (!topbarHostEl) return
+  const loc = uiLocale()
   if (!currentDoc || !currentDoc.worktreePath) {
-    topbarHostEl.innerHTML = `<div class="topbar-left"><span class="paper-title">LaTeX 审阅台</span></div>`
+    topbarHostEl.innerHTML = `<div class="topbar-left"><span class="paper-title">${t(loc, 'app.title')}</span></div>`
     return
   }
   const doc = currentDoc
@@ -2215,48 +2310,48 @@ function renderTopbar(): void {
   topbarHostEl.innerHTML =
     `<div class="topbar-left">` +
     `<span class="paper-title">${escapeHtml(doc.paperSlug)}</span>` +
-    `<span class="paper-branch">${escapeHtml(doc.iterationTag)}，${escapeHtml(doc.branch)}</span>` +
-    `<span class="progress-inline" title="已采纳或撤回 ${handled} 处，共 ${total} 处"><span class="progress-track"><span class="progress-fill" style="width:${pct}%"></span></span>${handled}/${total}</span>` +
+    `<span class="paper-branch">${escapeHtml(doc.branch)}</span>` +
+    `<span class="progress-inline" title="${L(`已处理 ${handled}/${total}`, `Reviewed ${handled}/${total}`)}"><span class="progress-track"><span class="progress-fill" style="width:${pct}%"></span></span>${handled}/${total}</span>` +
     `</div>` +
-    `<nav class="tabs" aria-label="筛选改动">` +
-    tab('all', '全部') +
-    tab('pending', '未处理') +
-    (imageCount > 0 || filter === 'images' ? tab('images', '图片') : '') +
-    tab('decision', '待拍板', decisionCount > 0 ? 'warn' : '') +
-    (activeCount > 0 || filter === 'active' ? tab('active', '二次修改') : '') +
+    `<nav class="tabs" aria-label="${L('筛选改动', 'Filter changes')}">` +
+    tab('all', t(loc, 'ed.filterAll')) +
+    tab('pending', t(loc, 'ed.filterPending')) +
+    (imageCount > 0 || filter === 'images' ? tab('images', t(loc, 'ed.filterImages')) : '') +
+    (decisionCount > 0 || filter === 'decision' ? tab('decision', t(loc, 'ed.filterDecision'), decisionCount > 0 ? 'warn' : '') : '') +
+    (activeCount > 0 || filter === 'active' ? tab('active', t(loc, 'ed.filterActive')) : '') +
     `</nav>` +
     `<div class="topbar-right">` +
     (readyCount > 0
-      ? `<button class="btn primary" data-action="apply-all"${isApplying ? ' disabled' : ''}>${isApplying ? `${icon('loader', 14, 'spin')}写入中` : `${icon('fileCheck', 14)}写入全部新版本 ${readyCount}`}</button><span class="tool-sep"></span>`
+      ? `<button class="btn primary" data-action="apply-all"${isApplying ? ' disabled' : ''}>${isApplying ? `${icon('loader', 14, 'spin')}${t(loc, 'app.loading')}` : `${icon('fileCheck', 14)}${t(loc, 'ed.applyAllReady', { count: readyCount })}`}</button><span class="tool-sep"></span>`
       : '') +
-    `<button class="btn quiet" data-action="recompile-pdf"${isCompiling ? ' disabled' : ''} title="重新编译 clean 与 diff 两份 PDF">${isCompiling ? `${icon('loader', 14, 'spin')}编译中` : `${icon('play', 12)}编译 PDF`}</button>` +
+    `<button class="btn quiet" data-action="recompile-pdf"${isCompiling ? ' disabled' : ''} title="${L('重新编译 clean 与 diff 两份 PDF', 'Compile clean & red/blue diff PDFs')}">${isCompiling ? `${icon('loader', 14, 'spin')}${t(loc, 'ed.compiling')}` : `${icon('play', 12)}${t(loc, 'ed.compile')}`}</button>` +
     `<span class="tool-sep"></span>` +
-    `<div class="seg" role="group" aria-label="对比方式">` +
-    iconBtn('rows', '行内对比', 'data-diff-mode="inline"', { pressed: diffMode === 'inline' }) +
-    iconBtn('columns', '左右对照', 'data-diff-mode="split"', { pressed: diffMode === 'split' }) +
+    `<div class="seg" role="group" aria-label="${L('对比方式', 'Diff layout')}">` +
+    iconBtn('rows', t(loc, 'ed.viewInline'), 'data-diff-mode="inline"', { pressed: diffMode === 'inline' }) +
+    iconBtn('columns', t(loc, 'ed.viewSplit'), 'data-diff-mode="split"', { pressed: diffMode === 'split' }) +
     `</div>` +
-    `<div class="seg" role="group" aria-label="显示方式" style="margin-left:4px">` +
-    iconBtn('type', '排版后的正文', 'data-typo-mode="prose"', { pressed: typoMode === 'prose' }) +
-    iconBtn('code', 'LaTeX 源码', 'data-typo-mode="code"', { pressed: typoMode === 'code' }) +
+    `<div class="seg" role="group" aria-label="${L('显示方式', 'Typography')}" style="margin-left:4px">` +
+    iconBtn('type', t(loc, 'ed.typoProse'), 'data-typo-mode="prose"', { pressed: typoMode === 'prose' }) +
+    iconBtn('code', t(loc, 'ed.typoCode'), 'data-typo-mode="code"', { pressed: typoMode === 'code' }) +
     `</div>` +
     `<span class="tool-sep"></span>` +
     (comments.length > 0
-      ? iconBtn('message', `协作者批注（${comments.length}）`, 'data-action="toggle-comments"', {
+      ? iconBtn('message', `${t(loc, 'ed.comments')} (${comments.length})`, 'data-action="toggle-comments"', {
           pressed: showCommentsDrawer,
           badge: comments.length
         })
       : '') +
     (extraNotesCount > 0
-      ? iconBtn('flag', `未落到原稿的事项（${extraNotesCount}）`, 'data-action="toggle-notes"', {
+      ? iconBtn('flag', `${t(loc, 'ed.notes')} (${extraNotesCount})`, 'data-action="toggle-notes"', {
           pressed: showNotesDrawer,
           badge: extraNotesCount
         })
       : '') +
-    iconBtn('refresh', '重新读取工作树改动', 'data-action="refresh"') +
-    iconBtn('keyboard', '快捷键', 'data-action="toggle-shortcuts" id="shortcuts-btn"', {
+    iconBtn('refresh', t(loc, 'ed.refresh'), 'data-action="refresh"') +
+    iconBtn('keyboard', L('快捷键', 'Shortcuts'), 'data-action="toggle-shortcuts" id="shortcuts-btn"', {
       pressed: shortcutsPopoverEl ? !shortcutsPopoverEl.hidden : false
     }) +
-    iconBtn('panelRight', paneMode === 'review-only' ? '显示 PDF' : '收起 PDF', 'data-action="toggle-pdf"', {
+    iconBtn('panelRight', paneMode === 'review-only' ? L('显示 PDF', 'Show PDF') : L('收起 PDF', 'Hide PDF'), 'data-action="toggle-pdf"', {
       pressed: paneMode !== 'review-only'
     }) +
     `</div>`
@@ -2284,7 +2379,7 @@ function renderNotesDrawer(): void {
           `<li><strong>${escapeHtml(u.id)}</strong>（${escapeHtml(u.decisionTag || u.status)}）：${renderNoteWithMath(u.decisionDetail || u.rationale)}</li>`
       )
       .join('') +
-    doc.verifyWithAdvisor.map((v) => `<li>请导师确认：${renderNoteWithMath(v)}</li>`).join('') +
+    doc.verifyWithAdvisor.map((v) => `<li>${L('待复核：', 'Follow-up: ')}${renderNoteWithMath(v)}</li>`).join('') +
     `</ul></div>`
 }
 
@@ -3017,17 +3112,43 @@ async function handleAction(el: HTMLElement): Promise<void> {
       syncSavingConfig = true
       renderSyncModal()
       try {
-        const curPlat = syncPlatforms.find((p) => p.id === syncActivePlatformId)
+        let targetPlat = syncPlatforms.find((p) => p.id === syncActivePlatformId)
+        const trimmedUrl = syncProjectUrlDraft.trim()
+        if (trimmedUrl) {
+          try {
+            const u = new URL(trimmedUrl)
+            const urlBase = `${u.protocol}//${u.host}`.replace(/\/$/, '')
+            const hostLower = u.hostname.toLowerCase()
+            const isOverleaf = hostLower === 'overleaf.com' || hostLower.endsWith('.overleaf.com')
+            const matchedByUrl = syncPlatforms.find(
+              (p) => p.baseUrl.replace(/\/$/, '').toLowerCase() === urlBase.toLowerCase()
+            )
+            if (matchedByUrl) {
+              targetPlat = matchedByUrl
+            } else {
+              const safeHost = hostLower.replace(/[^a-z0-9._-]+/g, '-')
+              targetPlat = {
+                id: isOverleaf ? 'overleaf' : `custom-${safeHost}`,
+                kind: isOverleaf ? 'overleaf' : 'custom',
+                label: isOverleaf ? 'Overleaf' : u.host,
+                baseUrl: urlBase,
+                cookieMode: syncCookieModeDraft
+              }
+            }
+          } catch {
+            // Keep selected platform when URL is incomplete
+          }
+        }
         const res = await orca.plugin.request('studio.saveSyncConfig', {
           worktreePath: currentDoc.worktreePath,
           projectUrl: syncProjectUrlDraft,
-          ...(curPlat
+          ...(targetPlat
             ? {
                 platformUpdate: {
-                  id: curPlat.id,
-                  kind: curPlat.kind as PlatformKind,
-                  label: curPlat.label,
-                  baseUrl: curPlat.baseUrl,
+                  id: targetPlat.id,
+                  kind: targetPlat.kind as PlatformKind,
+                  label: targetPlat.label,
+                  baseUrl: targetPlat.baseUrl,
                   cookieMode: syncCookieModeDraft,
                   cookieFilePath: syncCookieFileDraft,
                   ...(syncCookieModeDraft === 'inline' && syncInlineCookieDraft.trim()
@@ -3038,18 +3159,19 @@ async function handleAction(el: HTMLElement): Promise<void> {
             : {})
         })
         if (!res.ok) {
-          showToast(`保存同步配置失败：${res.error || '未知错误'}`, 'error')
+          showToast(`${L('保存同步配置失败：', 'Failed to save sync config: ')}${res.error || 'Unknown error'}`, 'error')
           return
         }
         syncPlatforms = res.platforms
         syncBinding = res.binding
+        if (targetPlat) syncActivePlatformId = targetPlat.id
         syncInlineCookieDraft = ''
         if (res.document) {
           applyCommentDrafts(res.document)
           currentDoc = res.document
         }
         if (res.binding?.cookieConfigured) showSyncSettingsSection = false
-        showToast('平台凭据与论文项目链接已安全保存。')
+        showToast(L('平台凭据与论文项目链接已安全保存。', 'Project URL and credentials saved securely.'))
       } finally {
         syncSavingConfig = false
         renderSyncModal()
@@ -3288,6 +3410,28 @@ async function handleAction(el: HTMLElement): Promise<void> {
       pdfViewer?.setWarmTint(pdfWarmTint)
       renderPdfFloatingBar()
       return
+    case 'pdf-export': {
+      const bytes = pdfViewer?.getLoadedBytes()
+      if (!bytes || !currentDoc) {
+        showToast(L('当前没有可导出的已加载 PDF', 'No loaded PDF to export'), 'error')
+        return
+      }
+      const suffix = pdfKind === 'original' ? 'original' : pdfKind === 'clean' ? 'clean' : 'diff'
+      const suggestedName = `${currentDoc.paperSlug}_${currentDoc.branch.replace(/[^A-Za-z0-9._-]+/g, '-')}_${suffix}.pdf`
+      try {
+        const res = await orca.files.saveAs({
+          suggestedName,
+          mimeType: 'application/pdf',
+          data: bytes.buffer as ArrayBuffer
+        })
+        if (res.status === 'saved') {
+          showToast(t(uiLocale(), 'ed.pdfExportSuccess'))
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), 'error')
+      }
+      return
+    }
     case 'pdf-open-ext': {
       const p = getActivePdfPath()
       if (p) await orca.plugin.request('studio.openPdfExternal', { pdfPath: p })

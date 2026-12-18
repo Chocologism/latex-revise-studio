@@ -2,10 +2,13 @@ import {
   atom,
   Badge,
   Button,
+  Callout,
   Card,
-  EmptyState,
+  Collapsible,
+  env,
   Heading,
   IconButton,
+  Input,
   List,
   ListItem,
   plugin,
@@ -13,6 +16,7 @@ import {
   read,
   RelativeTime,
   Row,
+  Select,
   Separator,
   set,
   Spinner,
@@ -20,23 +24,49 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { PaperBranchInfo, PaperRepoSummary, RefinementJob, RunnerMode, WorktreeSummary } from './types'
+import { formatBytes, resolveLocale, t, type Locale } from './i18n'
+import type {
+  AvailableBot,
+  BoundLocalFolder,
+  CacheStats,
+  ConcreteRunnerMode,
+  EnvDoctorReport,
+  LanguageSetting,
+  NonGitFolderHint,
+  PaperRepoSummary,
+  RefinementJob,
+  RunnerMode,
+  WorktreeSummary
+} from './types'
 
 const repos = atom<PaperRepoSummary[]>([])
 const worktrees = atom<WorktreeSummary[]>([])
 const jobs = atom<RefinementJob[]>([])
+const boundFolders = atom<BoundLocalFolder[]>([])
+const nonGitFolders = atom<NonGitFolderHint[]>([])
+const availableBots = atom<AvailableBot[]>([])
 const selectedKey = atom<string | null>('selectedTargetKey', null, { persist: 'plugin' })
 const loading = atom(true)
 const busyAction = atom<string | null>(null)
 const notice = atom<string | null>(null)
+const bindInput = atom('')
+const bindKind = atom<'paper' | 'scan-root'>('paper')
+const showBindBox = atom(false)
+const envReport = atom<EnvDoctorReport | null>(null)
+const envChecking = atom(false)
+const cacheStats = atom<CacheStats | null>(null)
 const runnerInfo = atom<{
+  language: LanguageSetting
   botNameOrId: string
   botServerOn?: string
   runnerMode: RunnerMode
+  resolvedAiEngine: ConcreteRunnerMode | 'none'
   maxConcurrency: number
 }>({
+  language: 'auto',
   botNameOrId: '',
-  runnerMode: 'orca-bot',
+  runnerMode: 'auto',
+  resolvedAiEngine: 'none',
   maxConcurrency: 3
 })
 
@@ -63,13 +93,16 @@ type TargetItem = {
   remoteEnv?: string | null
 }
 
+function currentLocale(): Locale {
+  return resolveLocale(read(runnerInfo).language, env.locale)
+}
+
 function buildTargetItems(repoList: PaperRepoSummary[], wtList: WorktreeSummary[]): TargetItem[] {
   if (repoList.length > 0) {
     const wtByPath = new Map(wtList.map((w) => [w.worktreePath, w]))
     const items: TargetItem[] = []
     for (const r of repoList) {
       for (const b of r.branches) {
-        // Hide clean default branch when the repo has other revision branches, unless it has uncommitted changes
         if (b.isDefault && !b.isDirty && r.branches.length > 1) continue
         const wt = b.worktreePath ? wtByPath.get(b.worktreePath) : undefined
         items.push({
@@ -99,7 +132,6 @@ function buildTargetItems(repoList: PaperRepoSummary[], wtList: WorktreeSummary[
     if (items.length > 0) return items
   }
 
-  // Backward-compatible fallback when only legacy `worktrees` are returned
   return wtList.map((wt) => ({
     key: wt.worktreePath,
     paperSlug: wt.paperSlug,
@@ -123,6 +155,20 @@ function buildTargetItems(repoList: PaperRepoSummary[], wtList: WorktreeSummary[
   }))
 }
 
+async function refreshDiagnostics(): Promise<void> {
+  set(envChecking, true)
+  try {
+    const [doctor, cache] = await Promise.all([
+      plugin.request('studio.envDoctor', { refresh: true }).catch(() => null),
+      plugin.request('studio.cacheInfo', {}).catch(() => null)
+    ])
+    if (doctor) set(envReport, doctor)
+    if (cache) set(cacheStats, cache)
+  } finally {
+    set(envChecking, false)
+  }
+}
+
 async function refreshDiscovery(): Promise<void> {
   set(loading, true)
   try {
@@ -130,21 +176,125 @@ async function refreshDiscovery(): Promise<void> {
     set(repos, res.repos ?? [])
     set(worktrees, res.worktrees)
     set(jobs, res.jobs)
-    set(runnerInfo, res.settings)
+    set(boundFolders, res.boundFolders ?? [])
+    set(nonGitFolders, res.nonGitFolders ?? [])
+    set(availableBots, res.bots ?? [])
+    set(runnerInfo, {
+      language: res.settings.language ?? 'auto',
+      botNameOrId: res.settings.botNameOrId ?? '',
+      botServerOn: res.settings.botServerOn,
+      runnerMode: res.settings.runnerMode ?? 'auto',
+      resolvedAiEngine: res.settings.resolvedAiEngine ?? (res.settings.runnerMode === 'none' ? 'none' : 'orca-bot'),
+      maxConcurrency: res.settings.maxConcurrency ?? 3
+    })
     const targets = buildTargetItems(res.repos ?? [], res.worktrees)
     const cur = read(selectedKey)
-    if (targets.length > 0 && (!cur || !targets.some((t) => t.key === cur))) {
+    if (targets.length > 0 && (!cur || !targets.some((item) => item.key === cur))) {
       set(selectedKey, targets[0].key)
     }
     set(notice, null)
   } catch (err) {
-    set(notice, `读取失败：${err instanceof Error ? err.message : String(err)}`)
+    set(notice, `${err instanceof Error ? err.message : String(err)}`)
   } finally {
     set(loading, false)
   }
 }
 
+async function bindLocalFolder(useDialog: boolean): Promise<void> {
+  const pathVal = read(bindInput).trim()
+  if (!useDialog && !pathVal) return
+  set(busyAction, 'bind')
+  set(notice, null)
+  try {
+    const res = await plugin.request('studio.bindFolder', {
+      ...(useDialog ? { pickDialog: true } : { path: pathVal, kind: read(bindKind) })
+    })
+    if (res.cancelled) return
+    if (!res.ok) {
+      set(notice, res.error || 'Failed to bind folder')
+      return
+    }
+    set(bindInput, '')
+    set(showBindBox, false)
+    await refreshDiscovery()
+  } catch (err) {
+    set(notice, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function unbindLocalFolder(folderPath: string): Promise<void> {
+  set(busyAction, 'unbind')
+  try {
+    await plugin.request('studio.unbindFolder', { path: folderPath })
+    await refreshDiscovery()
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function initGitFolder(folder: NonGitFolderHint): Promise<void> {
+  const loc = currentLocale()
+  set(busyAction, 'gitinit')
+  set(notice, null)
+  try {
+    const res = await plugin.request('studio.initGitRepo', { dirPath: folder.path, initialBranch: 'main' })
+    if (!res.ok) {
+      set(notice, res.error || 'Git init failed')
+      return
+    }
+    set(notice, t(loc, 'panel.nonGitInited', { name: folder.name }))
+    await refreshDiscovery()
+  } catch (err) {
+    set(notice, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function updatePreference(patch: {
+  language?: LanguageSetting
+  runnerMode?: RunnerMode
+  botNameOrId?: string
+}): Promise<void> {
+  try {
+    const res = await plugin.request('studio.setPreferences', patch)
+    if (res.ok) {
+      set(runnerInfo, {
+        ...read(runnerInfo),
+        language: res.settings.language,
+        runnerMode: res.settings.runnerMode,
+        botNameOrId: res.settings.botNameOrId,
+        resolvedAiEngine: res.settings.resolvedAiEngine,
+        maxConcurrency: res.settings.maxConcurrency
+      })
+      void refreshDiagnostics()
+    }
+  } catch (err) {
+    set(notice, err instanceof Error ? err.message : String(err))
+  }
+}
+
+async function handleCacheAction(openFolder: boolean): Promise<void> {
+  const loc = currentLocale()
+  set(busyAction, 'cache')
+  try {
+    const res = await plugin.request('studio.clearCache', { openFolder })
+    if (res.stats) set(cacheStats, res.stats)
+    if (!openFolder && res.ok) {
+      set(notice, t(loc, 'panel.cacheCleared', { size: formatBytes(res.freedBytes ?? 0) }))
+      await refreshDiscovery()
+    } else if (!res.ok && res.error) {
+      set(notice, res.error)
+    }
+  } finally {
+    set(busyAction, null)
+  }
+}
+
 async function openWideReview(item: TargetItem, regenerate = false): Promise<void> {
+  const loc = currentLocale()
   set(busyAction, 'open')
   set(notice, null)
   try {
@@ -155,22 +305,27 @@ async function openWideReview(item: TargetItem, regenerate = false): Promise<voi
       ...(item.isReadOnly ? { targetBranch: item.branch } : {})
     })
     const imgCount = res.document.imageChanges?.length ?? 0
-    const imgNote = imgCount > 0 ? `，${imgCount} 张图片变化` : ''
     set(
       notice,
-      res.opened
-        ? `已打开 ${res.document.paperSlug} (${res.document.branch})，共 ${res.document.hunks.length} 处文字改动${imgNote}`
-        : `审阅文件已生成：${res.reviewFilePath}`
+      loc === 'zh-CN'
+        ? res.opened
+          ? `已打开 ${res.document.paperSlug} (${res.document.branch})，共 ${res.document.hunks.length} 处文字改动${imgCount > 0 ? `，${imgCount} 张图片` : ''}`
+          : `审阅会话已生成：${res.reviewFilePath}`
+        : res.opened
+          ? `Opened ${res.document.paperSlug} (${res.document.branch}): ${res.document.hunks.length} text block(s)${imgCount > 0 ? `, ${imgCount} figure(s)` : ''}`
+          : `Session ready: ${res.reviewFilePath}`
     )
     await refreshDiscovery()
+    void refreshDiagnostics()
   } catch (err) {
-    set(notice, `打开失败：${err instanceof Error ? err.message : String(err)}`)
+    set(notice, err instanceof Error ? err.message : String(err))
   } finally {
     set(busyAction, null)
   }
 }
 
 async function createWorktreeAndOpen(item: TargetItem): Promise<void> {
+  const loc = currentLocale()
   set(busyAction, 'worktree')
   set(notice, null)
   try {
@@ -179,20 +334,26 @@ async function createWorktreeAndOpen(item: TargetItem): Promise<void> {
       branchName: item.branch
     })
     if (!res.ok || !res.worktreePath) {
-      set(notice, `创建 Worktree 失败：${res.error || '未知错误'}`)
+      set(notice, res.error || 'Failed to create worktree')
       return
     }
     await plugin.request('studio.openReview', { worktreePath: res.worktreePath })
-    set(notice, `已为 ${item.branch} 创建可编辑 Worktree 并打开审阅台`)
+    set(
+      notice,
+      loc === 'zh-CN'
+        ? `已为 ${item.branch} 创建可编辑 Worktree 并打开审阅台`
+        : `Created editable worktree for ${item.branch} and opened studio`
+    )
     await refreshDiscovery()
   } catch (err) {
-    set(notice, `创建 Worktree 失败：${err instanceof Error ? err.message : String(err)}`)
+    set(notice, err instanceof Error ? err.message : String(err))
   } finally {
     set(busyAction, null)
   }
 }
 
 async function applyAllReady(wtPath: string): Promise<void> {
+  const loc = currentLocale()
   set(busyAction, 'apply')
   set(notice, null)
   try {
@@ -202,14 +363,18 @@ async function applyAllReady(wtPath: string): Promise<void> {
     })
     set(
       notice,
-      res.ok
-        ? `已写入 ${res.appliedCount} 处新版本（需要更新 PDF 时请手动点编译）` +
-            (res.skipped.length > 0 ? `，${res.skipped.length} 处没写入` : '')
-        : `没有写入：${res.error || '源码和预期不一致'}`
+      loc === 'zh-CN'
+        ? res.ok
+          ? `已写入 ${res.appliedCount} 处新版本（需要更新 PDF 时请手动点编译）` +
+            (res.skipped.length > 0 ? `，${res.skipped.length} 处跳过` : '')
+          : `未写入：${res.error || '源码与预期不一致'}`
+        : res.ok
+          ? `Applied ${res.appliedCount} proposal(s)${res.skipped.length > 0 ? ` (${res.skipped.length} skipped)` : ''}`
+          : `Apply failed: ${res.error || 'Source mismatch'}`
     )
     await refreshDiscovery()
   } catch (err) {
-    set(notice, `没有写入：${err instanceof Error ? err.message : String(err)}`)
+    set(notice, err instanceof Error ? err.message : String(err))
   } finally {
     set(busyAction, null)
   }
@@ -220,10 +385,11 @@ async function recompilePdf(wtPath: string): Promise<void> {
   set(notice, null)
   try {
     const res = await plugin.request('studio.recompilePdf', { worktreePath: wtPath })
-    set(notice, res.ok ? `编译完成。${res.summary}` : `编译失败：${res.error || res.summary}`)
+    set(notice, res.ok ? res.summary : res.error || res.summary)
     await refreshDiscovery()
+    void refreshDiagnostics()
   } catch (err) {
-    set(notice, `编译失败：${err instanceof Error ? err.message : String(err)}`)
+    set(notice, err instanceof Error ? err.message : String(err))
   } finally {
     set(busyAction, null)
   }
@@ -247,11 +413,13 @@ export function setup(ctx: PanelContext): void {
       void refreshDiscovery()
     }),
     plugin.on('studio.pdfUpdated', (ev) => {
-      set(notice, ev.ok ? `PDF 已更新。${ev.summary}` : `PDF 编译有警告：${ev.summary}`)
+      set(notice, ev.summary)
       void refreshDiscovery()
+      void refreshDiagnostics()
     })
   )
   void refreshDiscovery()
+  void refreshDiagnostics()
 }
 
 function jobTone(status: RefinementJob['status']): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
@@ -262,112 +430,291 @@ function jobTone(status: RefinementJob['status']): 'neutral' | 'accent' | 'succe
   return 'neutral'
 }
 
-function jobLabel(status: RefinementJob['status']): string {
+function jobLabel(locale: Locale, status: RefinementJob['status']): string {
   switch (status) {
     case 'queued':
-      return '排队中'
+      return t(locale, 'panel.jobQueued')
     case 'running':
-      return 'Bot 修改中'
+      return t(locale, 'panel.jobRunning')
     case 'ready':
-      return '新版本待确认'
+      return t(locale, 'panel.jobReady')
     case 'applied':
-      return '已写入'
+      return t(locale, 'panel.jobApplied')
     case 'failed':
-      return '失败'
+      return t(locale, 'panel.jobFailed')
     case 'cancelled':
-      return '已取消'
+      return t(locale, 'panel.jobCancelled')
   }
 }
 
-function describeBranchItem(item: TargetItem): string {
+function resolvedEngineLabel(locale: Locale, engine: ConcreteRunnerMode | 'none'): string {
+  switch (engine) {
+    case 'orca-bot':
+      return t(locale, 'panel.aiEngineOrca')
+    case 'claude':
+      return t(locale, 'panel.aiEngineClaude')
+    case 'codex':
+      return t(locale, 'panel.aiEngineCodex')
+    case 'none':
+      return t(locale, 'panel.aiEngineNone')
+  }
+}
+
+function describeBranchItem(locale: Locale, item: TargetItem): string {
   const parts: string[] = [item.branch]
-  if (item.isReadOnly) parts.push('普通分支·只读')
-  else if (item.isMainWorktree) parts.push('主仓工作区')
+  if (item.isReadOnly) parts.push(t(locale, 'panel.readOnlyTag'))
+  else if (item.isMainWorktree) parts.push(t(locale, 'panel.mainWorktreeTag'))
   if (item.totalHunks > 0) {
-    parts.push(`已处理 ${item.acceptedHunks + item.revertedHunks}/${item.totalHunks}`)
+    parts.push(
+      t(locale, 'panel.handledProgress', {
+        done: item.acceptedHunks + item.revertedHunks,
+        total: item.totalHunks
+      })
+    )
   }
   if (item.imageCount > 0) {
-    parts.push(`${item.imageCount} 图`)
+    parts.push(t(locale, 'panel.imagesCount', { count: item.imageCount }))
   }
   return parts.join(' · ')
 }
 
+function renderBindControls(locale: Locale, busy: string | null) {
+  const inputVal = read(bindInput)
+  const kindVal = read(bindKind)
+  return (
+    <Stack gap="xs">
+      <Row gap="xs" wrap>
+        <Button
+          variant="solid"
+          tone="accent"
+          size="sm"
+          icon="folder"
+          disabled={busy !== null}
+          onPress={() => bindLocalFolder(true)}
+        >
+          {t(locale, 'panel.bindFolderPick')}
+        </Button>
+      </Row>
+      <Input
+        label={t(locale, 'panel.bindFolder')}
+        labelHidden
+        value={inputVal}
+        placeholder={t(locale, 'panel.bindFolderPlaceholder')}
+        disabled={busy !== null}
+        onChange={(v) => set(bindInput, v)}
+        onSubmit={() => bindLocalFolder(false)}
+      />
+      <Row gap="xs" align="center" justify="between">
+        <Select
+          label="Folder kind"
+          labelHidden
+          value={kindVal}
+          options={[
+            { value: 'paper', label: t(locale, 'panel.bindKindPaper') },
+            { value: 'scan-root', label: t(locale, 'panel.bindKindScan') }
+          ]}
+          onChange={(v) => set(bindKind, v === 'scan-root' ? 'scan-root' : 'paper')}
+        />
+        <Button
+          variant="outline"
+          size="sm"
+          icon="add"
+          disabled={busy !== null || !inputVal.trim()}
+          onPress={() => bindLocalFolder(false)}
+        >
+          {t(locale, 'panel.bindAdd')}
+        </Button>
+      </Row>
+    </Stack>
+  )
+}
+
 export default function Panel() {
+  const cfg = read(runnerInfo)
+  const locale = resolveLocale(cfg.language, env.locale)
   const repoList = read(repos)
   const wtList = read(worktrees)
   const targets = buildTargetItems(repoList, wtList)
   const allJobs = read(jobs)
+  const boundList = read(boundFolders)
+  const nonGitList = read(nonGitFolders)
+  const bots = read(availableBots)
   const isLoading = read(loading)
   const busy = read(busyAction)
   const msg = read(notice)
-  const cfg = read(runnerInfo)
+  const doctor = read(envReport)
+  const checkingEnv = read(envChecking)
+  const cache = read(cacheStats)
+  const bindOpen = read(showBindBox)
   const selKey = read(selectedKey)
-  const selected = targets.find((t) => t.key === selKey) ?? targets[0] ?? null
+  const selected = targets.find((item) => item.key === selKey) ?? targets[0] ?? null
   const activeJobs = selected?.worktreePath
     ? allJobs.filter((j) => j.worktreePath === selected.worktreePath).slice(0, 8)
     : allJobs.slice(0, 6)
 
+  const missingCoreCount = doctor ? doctor.items.filter((i) => !i.ok).length : 0
+
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
-        <Heading level={2}>LaTeX 审阅台</Heading>
-        <IconButton
-          icon="refresh"
-          label="重新扫描"
-          tooltip="重新扫描全部论文仓库、分支与 Bot 任务"
-          variant="ghost"
-          size="sm"
-          disabled={isLoading || busy !== null}
-          onPress={refreshDiscovery}
-        />
+        <Heading level={2}>{t(locale, 'app.title')}</Heading>
+        <Row gap="xs">
+          <IconButton
+            icon="folder"
+            label={t(locale, 'panel.bindFolder')}
+            tooltip={t(locale, 'panel.bindFolder')}
+            variant="ghost"
+            size="sm"
+            disabled={busy !== null}
+            onPress={() => set(showBindBox, !bindOpen)}
+          />
+          <IconButton
+            icon="refresh"
+            label={t(locale, 'app.refresh')}
+            tooltip={t(locale, 'app.refreshTooltip')}
+            variant="ghost"
+            size="sm"
+            disabled={isLoading || busy !== null}
+            onPress={() => {
+              void refreshDiscovery()
+              void refreshDiagnostics()
+            }}
+          />
+        </Row>
       </Row>
 
       {msg ? (
-        <Text size="xs" muted>
-          {msg}
-        </Text>
+        <Callout tone="neutral" icon="info">
+          <Text size="xs">{msg}</Text>
+        </Callout>
+      ) : null}
+
+      {bindOpen && targets.length > 0 ? (
+        <Card title={t(locale, 'panel.bindFolder')}>
+          {renderBindControls(locale, busy)}
+        </Card>
+      ) : null}
+
+      {nonGitList.length > 0 ? (
+        <Stack gap="xs">
+          {nonGitList.map((ng) => (
+            <Callout key={ng.path} tone="warning" title={t(locale, 'panel.nonGitTitle')} icon="branch">
+              <Stack gap="xs">
+                <Text size="xs">
+                  {t(locale, 'panel.nonGitDesc', {
+                    name: ng.name,
+                    count: ng.texCount,
+                    mainTex: ng.mainTex
+                  })}
+                </Text>
+                <Row gap="xs">
+                  <Button
+                    variant="solid"
+                    tone="accent"
+                    size="sm"
+                    icon="branch"
+                    disabled={busy !== null}
+                    onPress={() => initGitFolder(ng)}
+                  >
+                    {t(locale, 'panel.nonGitInitBtn')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={busy !== null}
+                    onPress={() => unbindLocalFolder(ng.path)}
+                  >
+                    {t(locale, 'app.remove')}
+                  </Button>
+                </Row>
+              </Stack>
+            </Callout>
+          ))}
+        </Stack>
       ) : null}
 
       {isLoading && targets.length === 0 ? (
         <Row gap="xs" align="center">
-          <Spinner label="正在扫描" />
+          <Spinner label={t(locale, 'app.loading')} />
           <Text size="sm" muted>
-            正在扫描论文仓库与分支
+            {t(locale, 'app.scanning')}
           </Text>
         </Row>
       ) : targets.length === 0 ? (
-        <EmptyState
-          title="还没有发现论文仓库"
-          description="打开任意 LaTeX Git 仓库或在插件设置中配置论文镜像目录，其全部分支与工作树会出现在这里。"
-          icon="file-text"
-        >
-          <Button variant="outline" size="sm" onPress={refreshDiscovery}>
-            重新扫描
-          </Button>
-        </EmptyState>
+        <Card title={t(locale, 'panel.welcomeTitle')} description={t(locale, 'panel.welcomeDesc')}>
+          <Stack gap="md">
+            <Stack gap="xs">
+              <Text size="sm" weight="semibold">
+                {t(locale, 'panel.step1Title')}
+              </Text>
+              <Text size="xs" muted>
+                {t(locale, 'panel.step1Desc')}
+              </Text>
+              {renderBindControls(locale, busy)}
+            </Stack>
+
+            <Separator />
+
+            <Stack gap="xs">
+              <Text size="sm" weight="semibold">
+                {t(locale, 'panel.step2Title')}
+              </Text>
+              <Text size="xs" muted>
+                {t(locale, 'panel.step2Desc')}
+              </Text>
+              <Badge tone={cfg.resolvedAiEngine === 'none' ? 'neutral' : 'success'}>
+                {resolvedEngineLabel(locale, cfg.resolvedAiEngine)}
+              </Badge>
+            </Stack>
+
+            <Separator />
+
+            <Stack gap="xs">
+              <Text size="sm" weight="semibold">
+                {t(locale, 'panel.step3Title')}
+              </Text>
+              <Text size="xs" muted>
+                {t(locale, 'panel.step3Desc')}
+              </Text>
+            </Stack>
+          </Stack>
+        </Card>
       ) : (
         <Stack gap="sm">
-          <List label="论文与分支">
+          <List label={t(locale, 'panel.listLabel')}>
             {targets.map((item) => (
               <ListItem
                 key={item.key}
                 title={`${item.paperSlug} · ${item.iterationTag}`}
-                description={describeBranchItem(item)}
+                description={describeBranchItem(locale, item)}
                 icon="branch"
                 current={selected?.key === item.key}
                 onPress={() => set(selectedKey, item.key)}
               >
                 <Row gap="xs">
-                  {item.isReadOnly ? <Badge tone="neutral">只读</Badge> : null}
-                  {item.isDirty ? <Badge tone="warning">未提交 {item.dirtyCount}</Badge> : null}
+                  {item.remoteEnv ? (
+                    <Badge tone="neutral">{t(locale, 'panel.remoteTag', { env: item.remoteEnv })}</Badge>
+                  ) : null}
+                  {item.isReadOnly ? <Badge tone="neutral">{t(locale, 'panel.readOnlyTag')}</Badge> : null}
+                  {item.isDirty ? (
+                    <Badge tone="warning">
+                      {t(locale, 'panel.uncommittedChanges', { count: item.dirtyCount })}
+                    </Badge>
+                  ) : null}
                   {item.needsDecisionCount > 0 ? (
-                    <Badge tone="warning">待拍板 {item.needsDecisionCount}</Badge>
+                    <Badge tone="warning">
+                      {t(locale, 'panel.pendingDecision', { count: item.needsDecisionCount })}
+                    </Badge>
                   ) : null}
                   {item.readyProposals > 0 ? (
-                    <Badge tone="success">新版本 {item.readyProposals}</Badge>
+                    <Badge tone="success">
+                      {t(locale, 'panel.readyTag', { count: item.readyProposals })}
+                    </Badge>
                   ) : null}
                   {item.runningJobs > 0 ? (
-                    <Badge tone="accent">修改中 {item.runningJobs}</Badge>
+                    <Badge tone="accent">
+                      {t(locale, 'panel.runningTag', { count: item.runningJobs })}
+                    </Badge>
                   ) : null}
                 </Row>
               </ListItem>
@@ -379,8 +726,8 @@ export default function Panel() {
               title={`${selected.paperSlug} · ${selected.branch}`}
               description={
                 selected.isReadOnly
-                  ? `对比 ${selected.defaultBranch}（普通分支只读对比，可一键建 Worktree）`
-                  : `默认对比 ${selected.defaultBranch} 分叉点 → 当前工作树`
+                  ? `${selected.defaultBranch} → ${selected.branch} (${t(locale, 'panel.readOnlyTag')})`
+                  : `${selected.defaultBranch} → ${selected.branch}`
               }
             >
               <Stack gap="sm">
@@ -388,14 +735,14 @@ export default function Panel() {
                   <Stack gap="xs">
                     <Row justify="between">
                       <Text size="xs" muted>
-                        已处理
+                        {t(locale, 'panel.progressLabel')}
                       </Text>
                       <Text size="xs" weight="medium">
                         {selected.acceptedHunks + selected.revertedHunks} / {selected.totalHunks}
                       </Text>
                     </Row>
                     <Progress
-                      label="审阅进度"
+                      label={t(locale, 'panel.progressLabel')}
                       labelHidden
                       value={Math.round(
                         ((selected.acceptedHunks + selected.revertedHunks) /
@@ -404,11 +751,7 @@ export default function Panel() {
                       )}
                     />
                   </Stack>
-                ) : (
-                  <Text size="xs" muted>
-                    打开后会全量读取文本、未跟踪新文件与图片变化，并支持在顶栏切换任意分支和基线。
-                  </Text>
-                )}
+                ) : null}
 
                 <Button
                   variant="solid"
@@ -418,10 +761,10 @@ export default function Panel() {
                   onPress={() => openWideReview(selected, false)}
                 >
                   {busy === 'open'
-                    ? '正在打开'
+                    ? t(locale, 'app.loading')
                     : selected.isReadOnly
-                      ? '打开审阅台（只读对比）'
-                      : '打开审阅台'}
+                      ? t(locale, 'panel.openReadOnly')
+                      : t(locale, 'panel.openStudio')}
                 </Button>
 
                 {selected.isReadOnly ? (
@@ -432,7 +775,7 @@ export default function Panel() {
                     disabled={busy !== null}
                     onPress={() => createWorktreeAndOpen(selected)}
                   >
-                    {busy === 'worktree' ? '正在创建 Worktree' : '创建 Worktree 以编辑和派发 Bot'}
+                    {busy === 'worktree' ? t(locale, 'app.loading') : t(locale, 'panel.createWorktree')}
                   </Button>
                 ) : null}
 
@@ -445,8 +788,8 @@ export default function Panel() {
                     onPress={() => applyAllReady(selected.worktreePath!)}
                   >
                     {busy === 'apply'
-                      ? '正在写入'
-                      : `写入 ${selected.readyProposals} 处新版本`}
+                      ? t(locale, 'app.loading')
+                      : t(locale, 'panel.applyReady', { count: selected.readyProposals })}
                   </Button>
                 ) : null}
 
@@ -459,7 +802,7 @@ export default function Panel() {
                       disabled={busy !== null}
                       onPress={() => openWideReview(selected, true)}
                     >
-                      重新读取
+                      {t(locale, 'panel.refreshDiff')}
                     </Button>
                     <Button
                       variant="outline"
@@ -468,7 +811,7 @@ export default function Panel() {
                       disabled={busy !== null}
                       onPress={() => recompilePdf(selected.worktreePath!)}
                     >
-                      {busy === 'compile' ? '编译中' : '编译 PDF'}
+                      {busy === 'compile' ? t(locale, 'ed.compiling') : t(locale, 'panel.compilePdf')}
                     </Button>
                     {selected.diffPdfPath ? (
                       <Button
@@ -488,40 +831,30 @@ export default function Panel() {
         </Stack>
       )}
 
-      <Separator />
-
-      <Stack gap="xs">
-        <Row justify="between" align="center">
-          <Heading level={3}>Bot 修改队列</Heading>
-          <Badge tone="neutral">{activeJobs.length}</Badge>
-        </Row>
-
-        {activeJobs.length === 0 ? (
-          <Text size="xs" muted>
-            {`在审阅台里提意见或发全局指令后，进度会显示在这里。由 ${
-              cfg.runnerMode === 'orca-bot'
-                ? `${cfg.botNameOrId || '默认 Orca Bot'}${cfg.botServerOn ? `（远程 ${cfg.botServerOn}）` : ''}`
-                : cfg.runnerMode
-            } 修改，最多同时 ${cfg.maxConcurrency} 处。`}
-          </Text>
-        ) : (
-          <List label="后台并行任务">
+      {activeJobs.length > 0 ? (
+        <Stack gap="xs">
+          <Separator />
+          <Row justify="between" align="center">
+            <Heading level={3}>{t(locale, 'panel.jobsSection')}</Heading>
+            <Badge tone="neutral">{activeJobs.length}</Badge>
+          </Row>
+          <List label={t(locale, 'panel.jobsSection')}>
             {activeJobs.map((j) => (
               <ListItem
                 key={j.jobId}
-                title={`${j.hunkId}：${j.comment.slice(0, 32)}`}
+                title={`${j.hunkId}: ${j.comment.slice(0, 34)}`}
                 description={j.deltaSummary || j.proposal?.rationale?.slice(0, 56) || j.error || j.file}
                 icon="bot"
               >
                 <Row gap="xs" align="center">
-                  <Badge tone={jobTone(j.status)}>{jobLabel(j.status)}</Badge>
+                  <Badge tone={jobTone(j.status)}>{jobLabel(locale, j.status)}</Badge>
                   <Text size="xs" muted>
                     <RelativeTime at={j.finishedAt ?? j.startedAt ?? j.createdAt} />
                   </Text>
                   {j.status === 'running' || j.status === 'queued' ? (
                     <IconButton
                       icon="close"
-                      label={`取消 ${j.hunkId}`}
+                      label={t(locale, 'app.cancel')}
                       size="xs"
                       variant="ghost"
                       onPress={() => cancelJob(j.jobId)}
@@ -531,7 +864,179 @@ export default function Panel() {
               </ListItem>
             ))}
           </List>
-        )}
+        </Stack>
+      ) : null}
+
+      <Separator />
+
+      <Stack gap="xs">
+        <Collapsible
+          title={t(locale, 'panel.aiEngineTitle')}
+          description={resolvedEngineLabel(locale, cfg.resolvedAiEngine)}
+          defaultOpen={false}
+        >
+          <Stack gap="xs">
+            <Select
+              label={t(locale, 'panel.aiEngineTitle')}
+              value={cfg.runnerMode}
+              options={[
+                {
+                  value: 'auto',
+                  label: t(locale, 'panel.aiEngineAuto', {
+                    resolved: resolvedEngineLabel(locale, cfg.resolvedAiEngine)
+                  })
+                },
+                { value: 'orca-bot', label: t(locale, 'panel.aiEngineOrca') },
+                { value: 'claude', label: t(locale, 'panel.aiEngineClaude') },
+                { value: 'codex', label: t(locale, 'panel.aiEngineCodex') },
+                { value: 'none', label: t(locale, 'panel.aiEngineNone') }
+              ]}
+              onChange={(v) =>
+                updatePreference({
+                  runnerMode: v as RunnerMode
+                })
+              }
+            />
+            {bots.length > 0 && (cfg.runnerMode === 'auto' || cfg.runnerMode === 'orca-bot') ? (
+              <Select
+                label={t(locale, 'panel.botPickerLabel')}
+                value={cfg.botNameOrId || '__auto__'}
+                options={[
+                  { value: '__auto__', label: t(locale, 'panel.botAutoSelect') },
+                  ...bots.map((b) => ({
+                    value: b.id,
+                    label: b.serverOn ? `${b.name} (${b.serverOn})` : b.name
+                  }))
+                ]}
+                onChange={(v) => updatePreference({ botNameOrId: v === '__auto__' ? '' : v })}
+              />
+            ) : null}
+          </Stack>
+        </Collapsible>
+
+        {boundList.length > 0 ? (
+          <Collapsible
+            title={t(locale, 'panel.boundFolders')}
+            description={`${boundList.length}`}
+            defaultOpen={false}
+          >
+            <Stack gap="xs">
+              {boundList.map((bf) => (
+                <Row key={bf.path} justify="between" align="center" gap="xs">
+                  <Stack gap="none">
+                    <Text size="xs" truncate>
+                      {bf.path}
+                    </Text>
+                    <Text size="xs" muted>
+                      {bf.kind === 'scan-root'
+                        ? t(locale, 'panel.bindKindScan')
+                        : t(locale, 'panel.bindKindPaper')}
+                    </Text>
+                  </Stack>
+                  <IconButton
+                    icon="delete"
+                    label={t(locale, 'app.remove')}
+                    size="xs"
+                    variant="ghost"
+                    disabled={busy !== null}
+                    onPress={() => unbindLocalFolder(bf.path)}
+                  />
+                </Row>
+              ))}
+            </Stack>
+          </Collapsible>
+        ) : null}
+
+        <Collapsible
+          title={t(locale, 'panel.envDoctorTitle')}
+          description={
+            doctor
+              ? missingCoreCount === 0
+                ? t(locale, 'panel.envHealthy')
+                : t(locale, 'panel.envAttention', { count: missingCoreCount })
+              : t(locale, 'app.loading')
+          }
+          defaultOpen={false}
+        >
+          <Stack gap="xs">
+            {doctor ? (
+              doctor.items.map((item) => (
+                <Row key={item.id} justify="between" align="center" gap="xs">
+                  <Stack gap="none">
+                    <Text size="xs" weight="medium">
+                      {item.label}
+                    </Text>
+                    <Text size="xs" muted>
+                      {item.ok ? item.detail || 'OK' : item.installHint || 'Not installed'}
+                    </Text>
+                  </Stack>
+                  <Badge tone={item.ok ? 'success' : item.optional ? 'neutral' : 'danger'}>
+                    {item.ok ? 'OK' : item.optional ? t(locale, 'app.optional') : 'Missing'}
+                  </Badge>
+                </Row>
+              ))
+            ) : null}
+            <Row justify="between" align="center">
+              <Button
+                variant="ghost"
+                size="sm"
+                icon="refresh"
+                disabled={checkingEnv}
+                onPress={refreshDiagnostics}
+              >
+                {t(locale, 'panel.envRecheck')}
+              </Button>
+            </Row>
+          </Stack>
+        </Collapsible>
+
+        <Collapsible
+          title={t(locale, 'panel.cacheTitle')}
+          description={cache ? formatBytes(cache.totalBytes) : '0 B'}
+          defaultOpen={false}
+        >
+          <Stack gap="xs">
+            {cache ? (
+              <Text size="xs" muted>
+                {t(locale, 'panel.cacheSummary', {
+                  size: formatBytes(cache.totalBytes),
+                  repos: cache.repoCount
+                })}
+              </Text>
+            ) : null}
+            <Row gap="xs" wrap>
+              <Button
+                variant="outline"
+                size="sm"
+                icon="folder"
+                disabled={busy !== null}
+                onPress={() => handleCacheAction(true)}
+              >
+                {t(locale, 'panel.cacheOpen')}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                icon="delete"
+                disabled={busy !== null}
+                onPress={() => handleCacheAction(false)}
+              >
+                {t(locale, 'panel.cacheClear')}
+              </Button>
+            </Row>
+            <Separator />
+            <Select
+              label={t(locale, 'panel.langLabel')}
+              value={cfg.language}
+              options={[
+                { value: 'auto', label: 'Auto (Orca)' },
+                { value: 'en', label: 'English' },
+                { value: 'zh-CN', label: '简体中文' }
+              ]}
+              onChange={(v) => updatePreference({ language: v as LanguageSetting })}
+            />
+          </Stack>
+        </Collapsible>
       </Stack>
     </Stack>
   )

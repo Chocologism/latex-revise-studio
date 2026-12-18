@@ -4,6 +4,11 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import type { CommentPdfMark, ReviewComment, ReviewDocument } from '../types'
+import {
+  getOriginalBuildTempDir,
+  getOriginalPdfCachePath,
+  getRepoCommentsCachePath
+} from './storage-paths'
 
 const execFileAsync = promisify(execFile)
 
@@ -40,15 +45,21 @@ type RawThread = {
 }
 
 /**
- * The sync script writes review_history/comments.json into the main checkout; the
- * revision worktree may carry an older copy. Use whichever is newest.
+ * Locate the newest collaborator comments JSON, preferring the plugin's OS cache
+ * written by the built-in Overleaf/CE sync bridge, with optional fallback to
+ * `review_history/comments.json` if present in the repo.
  */
-export async function findCommentsFile(worktreePath: string): Promise<string | null> {
-  const candidates = new Set<string>([path.join(worktreePath, 'review_history', 'comments.json')])
+export async function findCommentsFile(worktreePath: string, repoRoot?: string): Promise<string | null> {
+  const candidates = new Set<string>([
+    getRepoCommentsCachePath(repoRoot || worktreePath),
+    path.join(worktreePath, 'review_history', 'comments.json')
+  ])
   try {
     const list = await git(worktreePath, ['worktree', 'list', '--porcelain'])
     for (const m of list.matchAll(/^worktree (.+)$/gm)) {
-      candidates.add(path.join(m[1].trim(), 'review_history', 'comments.json'))
+      const wt = m[1].trim()
+      candidates.add(getRepoCommentsCachePath(wt))
+      candidates.add(path.join(wt, 'review_history', 'comments.json'))
     }
   } catch {
     // not a git checkout; only the local copy applies
@@ -73,7 +84,7 @@ function lineStartsOf(text: string): number[] {
 
 function authorName(u?: { first_name?: string; last_name?: string; email?: string }): string {
   const name = [u?.first_name, u?.last_name].filter(Boolean).join(' ').trim()
-  return name || u?.email?.split('@')[0] || '协作者'
+  return name || u?.email?.split('@')[0] || 'Collaborator'
 }
 
 /** Find the anchor in the base revision: exact position first, else the nearest exact match. */
@@ -107,7 +118,7 @@ function locateInText(
 export async function loadReviewComments(
   doc: ReviewDocument
 ): Promise<{ sourcePath: string | null; comments: ReviewComment[] }> {
-  const sourcePath = await findCommentsFile(doc.worktreePath)
+  const sourcePath = await findCommentsFile(doc.worktreePath, doc.repoRoot)
   if (!sourcePath) return { sourcePath: null, comments: [] }
   let raw: Record<string, RawThread>
   try {
@@ -204,11 +215,11 @@ export async function loadReviewComments(
 /* ------------------------------------------------------ original-text PDF */
 
 export function originalBuildRoot(doc: ReviewDocument): string {
-  return path.join(os.tmpdir(), 'latex-revise-studio', `${doc.paperSlug}-${doc.baseCommit.slice(0, 12)}`)
+  return getOriginalBuildTempDir(doc.repoRoot || doc.worktreePath, doc.baseCommit)
 }
 
 export function originalPdfTarget(doc: ReviewDocument): string {
-  return path.join(doc.revisionsDir, doc.round, 'outputs', `${doc.iterationTag}_original.pdf`)
+  return getOriginalPdfCachePath(doc.repoRoot || doc.worktreePath, doc.branch)
 }
 
 function originalBuildPaths(doc: ReviewDocument) {
@@ -236,7 +247,8 @@ export function originalPdfIsFresh(doc: ReviewDocument): boolean {
 
 /** Compile the manuscript exactly as it was at the base commit, with SyncTeX for comment lookup. */
 export async function buildOriginalPdf(
-  doc: ReviewDocument
+  doc: ReviewDocument,
+  engine: 'pdflatex' | 'xelatex' | 'lualatex' = 'pdflatex'
 ): Promise<{ ok: boolean; pdfPath: string | null; summary: string }> {
   const p = originalBuildPaths(doc)
   fs.rmSync(p.root, { recursive: true, force: true })
@@ -248,11 +260,12 @@ export async function buildOriginalPdf(
   await execFileAsync('tar', ['-xf', tarPath, '-C', path.join(p.root, 'src')], { timeout: 60_000 })
   fs.rmSync(tarPath, { force: true })
 
+  const engineFlag = engine === 'xelatex' ? '-xelatex' : engine === 'lualatex' ? '-lualatex' : '-pdf'
   let log = ''
   try {
     const r = await execFileAsync(
       'latexmk',
-      ['-pdf', '-synctex=1', '-interaction=nonstopmode', `-outdir=${p.outDir}`, p.mainFile],
+      [engineFlag, '-synctex=1', '-interaction=nonstopmode', `-outdir=${p.outDir}`, p.mainFile],
       { cwd: p.texDir, env: texEnv(), timeout: 300_000, maxBuffer: 16 * 1024 * 1024 }
     )
     log = `${r.stdout}\n${r.stderr}`
@@ -261,13 +274,13 @@ export async function buildOriginalPdf(
     log = err instanceof Error ? err.message : String(err)
   }
   if (!fs.existsSync(p.pdf)) {
-    return { ok: false, pdfPath: null, summary: `原稿编译失败：${log.slice(-400)}` }
+    return { ok: false, pdfPath: null, summary: `Original PDF build failed: ${log.slice(-400)}` }
   }
   const target = originalPdfTarget(doc)
   fs.mkdirSync(path.dirname(target), { recursive: true })
   fs.copyFileSync(p.pdf, target)
   fs.writeFileSync(p.stamp, doc.baseCommit, 'utf8')
-  return { ok: true, pdfPath: target, summary: `原稿 PDF 已生成（${doc.baseCommit.slice(0, 7)}）` }
+  return { ok: true, pdfPath: target, summary: `Original PDF built (${doc.baseCommit.slice(0, 7)}, ${engine})` }
 }
 
 export async function locateCommentsInOriginal(

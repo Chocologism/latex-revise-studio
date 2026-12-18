@@ -51,6 +51,152 @@ function decodeBase64ToUint8Array(b64: string): Uint8Array {
   return out
 }
 
+async function openPdfJsBytes(data: Uint8Array): Promise<PDFDocumentProxy> {
+  const backup = data.slice()
+  try {
+    const task = pdfjsLib.getDocument({
+      data,
+      isEvalSupported: false,
+      useSystemFonts: true
+    })
+    return await task.promise
+  } catch {
+    await import('./vendor/pdfjs/pdf.worker.min.mjs')
+    const retryTask = pdfjsLib.getDocument({
+      data: backup,
+      isEvalSupported: false,
+      useSystemFonts: true
+    })
+    return await retryTask.promise
+  }
+}
+
+/**
+ * Zero-PyMuPDF helper: render page 1 of a vector PDF figure directly in the browser
+ * via bundled PDF.js onto an offscreen canvas and return a PNG data URL + dimensions.
+ */
+export async function renderPdfFirstPageToDataUrl(
+  base64Pdf: string,
+  scale = 1.75
+): Promise<{ dataUrl: string; width: number; height: number; pages: number }> {
+  const bytes = decodeBase64ToUint8Array(base64Pdf)
+  const doc = await openPdfJsBytes(bytes)
+  try {
+    const pages = doc.numPages
+    const page = await doc.getPage(1)
+    const vp = page.getViewport({ scale })
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(vp.width))
+    canvas.height = Math.max(1, Math.round(vp.height))
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('Canvas 2D context unavailable')
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    await page.render({ canvasContext: ctx, viewport: vp }).promise
+    return {
+      dataUrl: canvas.toDataURL('image/png'),
+      width: canvas.width,
+      height: canvas.height,
+      pages
+    }
+  } finally {
+    await doc.destroy().catch(() => {})
+  }
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => resolve(img)
+    img.onerror = () => reject(new Error('Failed to decode figure image'))
+    img.src = src
+  })
+}
+
+/**
+ * Zero-PyMuPDF client-side pixel diff: aligns two figure images onto a shared canvas,
+ * renders a crimson/emerald highlight overlay, and computes exact % changed pixels.
+ */
+export async function computeClientPixelDiff(
+  oldDataUrl: string,
+  newDataUrl: string
+): Promise<{
+  diffDataUrl: string
+  diffPercent: number
+  oldWidth: number
+  oldHeight: number
+  newWidth: number
+  newHeight: number
+}> {
+  const [oldImg, newImg] = await Promise.all([loadImageElement(oldDataUrl), loadImageElement(newDataUrl)])
+  const maxDim = 1400
+  const rawW = Math.max(oldImg.naturalWidth || 1, newImg.naturalWidth || 1)
+  const rawH = Math.max(oldImg.naturalHeight || 1, newImg.naturalHeight || 1)
+  const downscale = Math.min(1, maxDim / Math.max(rawW, rawH))
+  const w = Math.max(1, Math.round(rawW * downscale))
+  const h = Math.max(1, Math.round(rawH * downscale))
+
+  const c1 = document.createElement('canvas')
+  c1.width = w
+  c1.height = h
+  const ctx1 = c1.getContext('2d')!
+  ctx1.fillStyle = '#ffffff'
+  ctx1.fillRect(0, 0, w, h)
+  ctx1.drawImage(oldImg, 0, 0, w, h)
+
+  const c2 = document.createElement('canvas')
+  c2.width = w
+  c2.height = h
+  const ctx2 = c2.getContext('2d')!
+  ctx2.fillStyle = '#ffffff'
+  ctx2.fillRect(0, 0, w, h)
+  ctx2.drawImage(newImg, 0, 0, w, h)
+
+  const d1 = ctx1.getImageData(0, 0, w, h).data
+  const d2 = ctx2.getImageData(0, 0, w, h).data
+  const out = ctx2.createImageData(w, h)
+  const od = out.data
+
+  let changed = 0
+  const total = w * h
+  for (let i = 0; i < d1.length; i += 4) {
+    const dr = Math.abs(d1[i] - d2[i])
+    const dg = Math.abs(d1[i + 1] - d2[i + 1])
+    const db = Math.abs(d1[i + 2] - d2[i + 2])
+    const delta = dr + dg + db
+    if (delta > 28) {
+      changed += 1
+      // Blend changed pixels with crisp magenta-red highlight for immediate visibility
+      od[i] = 228
+      od[i + 1] = 48
+      od[i + 2] = 74
+      od[i + 3] = 235
+    } else {
+      // Muted grayscale background of the updated image so diffs pop out
+      const lum = Math.round(0.299 * d2[i] + 0.587 * d2[i + 1] + 0.114 * d2[i + 2])
+      const faded = Math.round(255 - (255 - lum) * 0.35)
+      od[i] = faded
+      od[i + 1] = faded
+      od[i + 2] = faded
+      od[i + 3] = 255
+    }
+  }
+
+  const outCanvas = document.createElement('canvas')
+  outCanvas.width = w
+  outCanvas.height = h
+  outCanvas.getContext('2d')!.putImageData(out, 0, 0)
+
+  return {
+    diffDataUrl: outCanvas.toDataURL('image/png'),
+    diffPercent: Math.round((changed / Math.max(1, total)) * 1000) / 10,
+    oldWidth: oldImg.naturalWidth,
+    oldHeight: oldImg.naturalHeight,
+    newWidth: newImg.naturalWidth,
+    newHeight: newImg.naturalHeight
+  }
+}
+
 export class ContinuousPdfViewer {
   private scrollEl: HTMLElement
   private stackEl: HTMLDivElement
@@ -58,6 +204,8 @@ export class ContinuousPdfViewer {
   private callbacks: PdfViewerCallbacks
 
   private pdfDoc: PDFDocumentProxy | null = null
+  private loadedBytes: Uint8Array | null = null
+  private pageTextCache = new Map<number, string>()
   private loadedKey = ''
   private loadSeq = 0
 
@@ -127,6 +275,74 @@ export class ContinuousPdfViewer {
     return this.userZoom
   }
 
+  getLoadedBytes(): Uint8Array | null {
+    return this.loadedBytes ? this.loadedBytes.slice() : null
+  }
+
+  /**
+   * Zero-PyMuPDF client-side text search across the loaded PDF.js pages so
+   * hunk-to-PDF navigation still jumps accurately when PyMuPDF is not installed.
+   */
+  async findTextPageClient(snippets: string[]): Promise<number | null> {
+    if (!this.pdfDoc || snippets.length === 0) return null
+    const cleanTerms = snippets
+      .map((s) =>
+        s
+          .replace(/\\[a-zA-Z@]+\*?(?:\[[^\]]*\])?/g, ' ')
+          .replace(/[{}$\\~]/g, ' ')
+          .replace(/[^a-zA-Z0-9\u4e00-\u9fff\s]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase()
+      )
+      .filter((s) => s.length >= 12)
+      .slice(0, 6)
+    if (cleanTerms.length === 0) return null
+
+    const pageCount = this.pdfDoc.numPages
+    let bestPage: number | null = null
+    let bestScore = 0
+
+    for (let p = 1; p <= pageCount; p += 1) {
+      let pageText = this.pageTextCache.get(p)
+      if (pageText === undefined) {
+        try {
+          const page = await this.pdfDoc.getPage(p)
+          const tc = await page.getTextContent()
+          pageText = tc.items
+            .map((it) => ('str' in it ? String(it.str) : ''))
+            .join(' ')
+            .replace(/[^a-zA-Z0-9\u4e00-\u9fff\s]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .toLowerCase()
+          this.pageTextCache.set(p, pageText)
+        } catch {
+          pageText = ''
+        }
+      }
+      if (!pageText) continue
+      for (const term of cleanTerms) {
+        // Direct substring hit on first 48 chars wins immediately
+        const probe = term.slice(0, Math.min(48, term.length))
+        if (probe.length >= 14 && pageText.includes(probe)) {
+          return p
+        }
+        const words = term.split(' ').filter((w) => w.length >= 4)
+        if (words.length < 3) continue
+        let hits = 0
+        for (const w of words.slice(0, 12)) {
+          if (pageText.includes(w)) hits += 1
+        }
+        const score = hits / Math.min(12, words.length)
+        if (score >= 0.55 && score > bestScore) {
+          bestScore = score
+          bestPage = p
+        }
+      }
+    }
+    return bestPage
+  }
+
   setWarmTint(enabled: boolean): void {
     this.warmTint = enabled
     this.stackEl.classList.toggle('warm-tint', enabled)
@@ -174,8 +390,8 @@ export class ContinuousPdfViewer {
       const info = await orca.plugin.request('studio.pdfInfo', { pdfPath }, { timeoutMs: 60_000 })
       if (seq !== this.loadSeq) return
 
-      if (!info.exists || info.pageCount <= 0 || info.byteLength <= 0) {
-        await this.clearDocument(info.error || '无法读取 PDF 文件')
+      if (!info.exists || info.byteLength <= 0) {
+        await this.clearDocument(info.error || 'Unable to read PDF file')
         return
       }
 
@@ -216,8 +432,9 @@ export class ContinuousPdfViewer {
         if (chunk.done) break
       }
 
-      this.setStatus('正在排版页面…')
-      const nextDoc = await this.openPdfJsDocument(merged)
+      const rawCopy = merged.slice()
+      this.setStatus('Rendering pages...')
+      const nextDoc = await openPdfJsBytes(merged)
       if (seq !== this.loadSeq) {
         await nextDoc.destroy().catch(() => {})
         return
@@ -225,6 +442,8 @@ export class ContinuousPdfViewer {
 
       await this.teardownCurrentDoc()
       this.pdfDoc = nextDoc
+      this.loadedBytes = rawCopy
+      this.pageTextCache.clear()
       this.loadedKey = key
       this.pageCount = nextDoc.numPages
       this.currentPage = Math.max(1, Math.min(this.pageCount, this.currentPage))
@@ -297,6 +516,8 @@ export class ContinuousPdfViewer {
       }
       this.pdfDoc = null
     }
+    this.loadedBytes = null
+    this.pageTextCache.clear()
   }
 
   private async clearDocument(msg: string): Promise<void> {

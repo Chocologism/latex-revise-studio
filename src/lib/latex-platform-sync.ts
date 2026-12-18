@@ -1,9 +1,7 @@
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import * as fs from 'node:fs'
-import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   PlatformCredentialConfig,
@@ -16,47 +14,39 @@ import type {
 } from '../types'
 import { collectAllChanges, isIgnoredArtifact, runGit } from './git-repo'
 import { resolvePythonBin } from './pdf-bridge'
-
-const execFileAsync = promisify(execFile)
+import {
+  expandHome,
+  getFallbackCredentialsDir,
+  getRepoCommentsCachePath,
+  sanitizePathSegment
+} from './storage-paths'
 
 const BRIDGE_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'overleaf_sync_bridge.py')
-const PLATFORMS_STORAGE_KEY = 'reviseStudio.platforms.v1'
+const PLATFORMS_STORAGE_KEY = 'reviseStudio.platforms.v2'
 const BINDINGS_STORAGE_KEY = 'reviseStudio.projectBindings.v1'
 const SECRET_KEY_PREFIX = 'reviseStudio.cookie.'
-const FALLBACK_COOKIE_DIR = path.join(os.homedir(), '.config', 'researchos', 'lrs_cookies')
-
-function expandHome(p: string): string {
-  if (!p) return ''
-  return p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p
-}
 
 export function defaultPlatforms(): PlatformCredentialConfig[] {
   return [
-    {
-      id: 'cstcloud',
-      kind: 'cstcloud',
-      label: '科技云 LaTeX',
-      baseUrl: 'https://latex.cstcloud.cn',
-      cookieMode: 'file',
-      cookieFilePath: '~/.config/researchos/cstcloud_latex.cookie'
-    },
-    {
-      id: 'ustc',
-      kind: 'ustc',
-      label: '中国科大 LaTeX',
-      baseUrl: 'https://latex.ustc.edu.cn',
-      cookieMode: 'file',
-      cookieFilePath: '~/.config/researchos/ustc_latex.cookie'
-    },
     {
       id: 'overleaf',
       kind: 'overleaf',
       label: 'Overleaf',
       baseUrl: 'https://www.overleaf.com',
-      cookieMode: 'file',
-      cookieFilePath: '~/.config/researchos/overleaf.cookie'
+      cookieMode: 'inline'
     }
   ]
+}
+
+export function platformIdForBaseUrl(baseUrl: string): string {
+  try {
+    const u = new URL(baseUrl)
+    const host = u.hostname.toLowerCase()
+    if (host === 'overleaf.com' || host.endsWith('.overleaf.com')) return 'overleaf'
+    return `custom-${sanitizePathSegment(host, 'host')}`
+  } catch {
+    return `custom-${sanitizePathSegment(baseUrl, 'host')}`
+  }
 }
 
 export function parseLatexProjectUrl(rawUrl: string): {
@@ -65,6 +55,7 @@ export function parseLatexProjectUrl(rawUrl: string): {
   projectId: string
   platformKind: PlatformKind
   platformLabel: string
+  platformId: string
 } | null {
   const trimmed = rawUrl.trim()
   if (!trimmed) return null
@@ -74,49 +65,17 @@ export function parseLatexProjectUrl(rawUrl: string): {
     if (!m) return null
     const baseUrl = `${u.protocol}//${u.host}`.replace(/\/$/, '')
     const host = u.hostname.toLowerCase()
-    let platformKind: PlatformKind = 'custom'
-    let platformLabel = u.host
-    if (host.includes('cstcloud.cn')) {
-      platformKind = 'cstcloud'
-      platformLabel = '科技云 LaTeX'
-    } else if (host.includes('ustc.edu.cn')) {
-      platformKind = 'ustc'
-      platformLabel = '中国科大 LaTeX'
-    } else if (host.includes('overleaf.com')) {
-      platformKind = 'overleaf'
-      platformLabel = 'Overleaf'
-    }
+    const isOverleaf = host === 'overleaf.com' || host.endsWith('.overleaf.com')
+    const platformKind: PlatformKind = isOverleaf ? 'overleaf' : 'custom'
+    const platformLabel = isOverleaf ? 'Overleaf' : u.host
+    const platformId = platformIdForBaseUrl(baseUrl)
     return {
       projectUrl: `${baseUrl}/project/${m[1]}`,
       baseUrl,
       projectId: m[1],
       platformKind,
-      platformLabel
-    }
-  } catch {
-    return null
-  }
-}
-
-type CstCloudConfigEntry = {
-  baseUrl: string
-  cookieFile: string
-  projects: { local_name?: string; project_id?: string; enabled?: boolean }[]
-}
-
-function readCstCloudConfig(customPath?: string): CstCloudConfigEntry | null {
-  const p = expandHome(customPath || '') || path.join(os.homedir(), '.config', 'researchos', 'cstcloud_papers.json')
-  if (!fs.existsSync(p)) return null
-  try {
-    const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as {
-      base_url?: string
-      cookie_file?: string
-      projects?: { local_name?: string; project_id?: string; enabled?: boolean }[]
-    }
-    return {
-      baseUrl: (raw.base_url || 'https://latex.cstcloud.cn').replace(/\/$/, ''),
-      cookieFile: raw.cookie_file || '~/.config/researchos/cstcloud_latex.cookie',
-      projects: Array.isArray(raw.projects) ? raw.projects : []
+      platformLabel,
+      platformId
     }
   } catch {
     return null
@@ -125,7 +84,7 @@ function readCstCloudConfig(customPath?: string): CstCloudConfigEntry | null {
 
 function fallbackCookieFile(platformId: string): string {
   const safe = platformId.replace(/[^A-Za-z0-9._-]+/g, '_')
-  return path.join(FALLBACK_COOKIE_DIR, `${safe}.cookie`)
+  return path.join(getFallbackCredentialsDir(), `${safe}.cookie`)
 }
 
 async function readSecretCookie(orca: OrcaWorkerApi, platformId: string): Promise<string | null> {
@@ -133,7 +92,7 @@ async function readSecretCookie(orca: OrcaWorkerApi, platformId: string): Promis
     const val = await orca.secrets.get(`${SECRET_KEY_PREFIX}${platformId}`)
     if (val && val.trim()) return val.trim()
   } catch {
-    // Secrets API may be unavailable in test/mock environments
+    // Secrets API may be unavailable in test/mock or Linux headless environments
   }
   const fb = fallbackCookieFile(platformId)
   if (fs.existsSync(fb)) {
@@ -162,8 +121,9 @@ async function writeSecretCookie(orca: OrcaWorkerApi, platformId: string, value:
     fs.rmSync(fallbackCookieFile(platformId), { force: true })
     return
   } catch {
-    // Fallback to chmod 0600 file outside any repo
-    fs.mkdirSync(FALLBACK_COOKIE_DIR, { recursive: true, mode: 0o700 })
+    // Fallback to chmod 0600 file inside standard config dir (never inside any paper repo)
+    const dir = getFallbackCredentialsDir()
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     const target = fallbackCookieFile(platformId)
     fs.writeFileSync(target, `${value.trim()}\n`, { mode: 0o600 })
     fs.chmodSync(target, 0o600)
@@ -173,36 +133,24 @@ async function writeSecretCookie(orca: OrcaWorkerApi, platformId: string, value:
 function readCookieFromFilePath(filePath: string): { cookie: string | null; error?: string } {
   const abs = expandHome(filePath)
   if (!abs || !fs.existsSync(abs)) {
-    return { cookie: null, error: `Cookie 文件不存在：${filePath}` }
+    return { cookie: null, error: `Cookie file not found: ${filePath}` }
   }
   const st = fs.lstatSync(abs)
   if (st.isSymbolicLink() || !st.isFile()) {
-    return { cookie: null, error: `Cookie 路径不是普通文件：${filePath}` }
+    return { cookie: null, error: `Cookie path is not a regular file: ${filePath}` }
   }
   if ((st.mode & 0o077) !== 0) {
-    return { cookie: null, error: `Cookie 文件权限过宽，请先执行 chmod 600 ${filePath}` }
+    return { cookie: null, error: `Cookie file permissions are too open; run: chmod 600 ${filePath}` }
   }
   const raw = fs.readFileSync(abs, 'utf8').trim()
   if (!raw || !raw.includes('=')) {
-    return { cookie: null, error: `Cookie 文件内容为空或格式无效：${filePath}` }
+    return { cookie: null, error: `Cookie file is empty or malformed: ${filePath}` }
   }
   return { cookie: raw }
 }
 
-export async function loadPlatformConfigs(
-  orca: OrcaWorkerApi,
-  cstcloudConfigPath?: string
-): Promise<PlatformCredentialConfig[]> {
+export async function loadPlatformConfigs(orca: OrcaWorkerApi): Promise<PlatformCredentialConfig[]> {
   const defaults = defaultPlatforms()
-  const cstCfg = readCstCloudConfig(cstcloudConfigPath)
-  if (cstCfg) {
-    const cst = defaults.find((p) => p.id === 'cstcloud')
-    if (cst) {
-      cst.baseUrl = cstCfg.baseUrl
-      cst.cookieFilePath = cstCfg.cookieFile
-    }
-  }
-
   let stored: PlatformCredentialConfig[] = []
   try {
     const raw = await orca.storage.get(PLATFORMS_STORAGE_KEY)
@@ -218,6 +166,7 @@ export async function loadPlatformConfigs(
       byId.set(s.id, {
         ...(byId.get(s.id) ?? {}),
         ...s,
+        kind: s.kind === 'overleaf' ? 'overleaf' : 'custom',
         hasInlineCookie: false
       })
     }
@@ -245,14 +194,13 @@ export async function savePlatformConfig(
     cookieFilePath?: string
     inlineCookie?: string
     clearInlineCookie?: boolean
-  },
-  cstcloudConfigPath?: string
+  }
 ): Promise<PlatformCredentialConfig[]> {
-  const list = await loadPlatformConfigs(orca, cstcloudConfigPath)
+  const list = await loadPlatformConfigs(orca)
   const cleanBase = update.baseUrl.trim().replace(/\/$/, '')
   const nextItem: PlatformCredentialConfig = {
     id: update.id,
-    kind: update.kind,
+    kind: update.kind === 'overleaf' ? 'overleaf' : 'custom',
     label: update.label.trim() || update.id,
     baseUrl: cleanBase,
     cookieMode: update.cookieMode,
@@ -272,7 +220,27 @@ export async function savePlatformConfig(
     await writeSecretCookie(orca, update.id, update.inlineCookie)
   }
 
-  return await loadPlatformConfigs(orca, cstcloudConfigPath)
+  return await loadPlatformConfigs(orca)
+}
+
+async function ensurePlatformForParsedUrl(
+  orca: OrcaWorkerApi,
+  parsed: NonNullable<ReturnType<typeof parseLatexProjectUrl>>
+): Promise<PlatformCredentialConfig> {
+  const existing = await loadPlatformConfigs(orca)
+  const found =
+    existing.find((p) => p.baseUrl.replace(/\/$/, '').toLowerCase() === parsed.baseUrl.toLowerCase()) ??
+    existing.find((p) => p.id === parsed.platformId)
+  if (found) return found
+
+  const updated = await savePlatformConfig(orca, {
+    id: parsed.platformId,
+    kind: parsed.platformKind,
+    label: parsed.platformLabel,
+    baseUrl: parsed.baseUrl,
+    cookieMode: 'inline'
+  })
+  return updated.find((p) => p.id === parsed.platformId) ?? updated[0]
 }
 
 async function loadProjectBindingsMap(orca: OrcaWorkerApi): Promise<Record<string, string>> {
@@ -299,6 +267,11 @@ export async function saveProjectBindingUrl(
     delete map[key]
   } else {
     map[key] = trimmed
+    const parsed = parseLatexProjectUrl(trimmed)
+    if (parsed) {
+      // Auto-register any self-hosted Overleaf CE / ShareLaTeX host so zero manual preset is needed
+      await ensurePlatformForParsedUrl(orca, parsed)
+    }
   }
   await orca.storage.set(BINDINGS_STORAGE_KEY, map as unknown as never)
 }
@@ -306,53 +279,40 @@ export async function saveProjectBindingUrl(
 export async function resolveProjectBinding(
   orca: OrcaWorkerApi,
   repoRoot: string,
-  paperSlug: string,
-  cstcloudConfigPath?: string
+  paperSlug: string
 ): Promise<{
   binding: RemoteProjectBinding | null
   platform: PlatformCredentialConfig | null
-  registeredInCstCloudScript: boolean
 }> {
-  const platforms = await loadPlatformConfigs(orca, cstcloudConfigPath)
+  const platforms = await loadPlatformConfigs(orca)
   const bindingsMap = await loadProjectBindingsMap(orca)
   const absRoot = path.resolve(repoRoot)
 
-  let projectUrl = bindingsMap[absRoot] || ''
-  let source: 'plugin' | 'cstcloud-config' = 'plugin'
-  let registeredInCstCloudScript = false
-
-  const cstCfg = readCstCloudConfig(cstcloudConfigPath)
-  const cstMatch = cstCfg?.projects.find((p) => p.local_name === paperSlug && p.project_id)
-  if (cstMatch) {
-    registeredInCstCloudScript = true
-    if (!projectUrl) {
-      projectUrl = `${cstCfg!.baseUrl}/project/${cstMatch.project_id}`
-      source = 'cstcloud-config'
-    }
-  }
-
+  const projectUrl = bindingsMap[absRoot] || ''
   const parsed = parseLatexProjectUrl(projectUrl)
   if (!parsed) {
-    return { binding: null, platform: null, registeredInCstCloudScript }
+    return { binding: null, platform: null }
   }
 
   const matchedPlatform =
     platforms.find((p) => p.baseUrl.replace(/\/$/, '').toLowerCase() === parsed.baseUrl.toLowerCase()) ??
-    platforms.find((p) => p.kind === parsed.platformKind) ??
-    null
+    platforms.find((p) => p.id === parsed.platformId) ??
+    (parsed.platformKind === 'overleaf' ? platforms.find((p) => p.kind === 'overleaf') ?? null : null)
 
   let cookieConfigured = false
-  let cookieSourceLabel = '未配置 Cookie'
+  let cookieSourceLabel = 'Credentials not configured'
   if (matchedPlatform) {
     if (matchedPlatform.cookieMode === 'inline') {
       cookieConfigured = Boolean(matchedPlatform.hasInlineCookie)
-      cookieSourceLabel = cookieConfigured ? '插件加密存储（OS Keyring / 0600）' : '未填入内联 Cookie'
+      cookieSourceLabel = cookieConfigured
+        ? 'Encrypted Keyring (OS Keychain / 0600)'
+        : 'Inline cookie not set'
     } else if (matchedPlatform.cookieFilePath) {
       const absFile = expandHome(matchedPlatform.cookieFilePath)
       cookieConfigured = fs.existsSync(absFile)
       cookieSourceLabel = cookieConfigured
-        ? `本地文件 ${matchedPlatform.cookieFilePath}`
-        : `缺少文件 ${matchedPlatform.cookieFilePath}`
+        ? `File ${matchedPlatform.cookieFilePath}`
+        : `Missing file ${matchedPlatform.cookieFilePath}`
     }
   }
 
@@ -364,13 +324,11 @@ export async function resolveProjectBinding(
       projectId: parsed.projectId,
       baseUrl: parsed.baseUrl,
       platformLabel: matchedPlatform?.label || parsed.platformLabel,
-      source,
+      source: 'plugin',
       cookieConfigured,
       cookieSourceLabel
     },
-    platform: matchedPlatform,
-    registeredInCstCloudScript:
-      registeredInCstCloudScript && Boolean(cstMatch && parsed.projectId === cstMatch.project_id)
+    platform: matchedPlatform
   }
 }
 
@@ -379,15 +337,15 @@ async function resolveActiveCookie(
   platform: PlatformCredentialConfig | null
 ): Promise<{ cookie: string | null; error?: string }> {
   if (!platform) {
-    return { cookie: null, error: '未匹配到该平台配置，请先在同步设置中配置对应平台 Cookie' }
+    return { cookie: null, error: 'No matching platform profile found. Configure credentials in Sync settings first.' }
   }
   if (platform.cookieMode === 'inline') {
     const val = await readSecretCookie(orca, platform.id)
-    if (!val) return { cookie: null, error: `请先在同步设置中填写「${platform.label}」的 Cookie` }
+    if (!val) return { cookie: null, error: `Please save your Cookie for "${platform.label}" in Sync settings.` }
     return { cookie: val }
   }
   if (!platform.cookieFilePath) {
-    return { cookie: null, error: `请为「${platform.label}」指定本地 Cookie 文件路径或改用加密内联存储` }
+    return { cookie: null, error: `Set a local Cookie file path for "${platform.label}" or switch to Encrypted Keyring.` }
   }
   return readCookieFromFilePath(platform.cookieFilePath)
 }
@@ -401,7 +359,7 @@ function invokeBridge(payload: Record<string, unknown>, timeoutMs = 120_000): Pr
     let stderr = ''
     const timer = setTimeout(() => {
       proc.kill('SIGTERM')
-      reject(new Error('线上同步桥接脚本执行超时'))
+      reject(new Error('Online LaTeX sync bridge timed out'))
     }, timeoutMs)
 
     proc.stdout.on('data', (chunk: Buffer) => {
@@ -419,7 +377,7 @@ function invokeBridge(payload: Record<string, unknown>, timeoutMs = 120_000): Pr
       try {
         resolve(JSON.parse(stdout.trim()) as Record<string, unknown>)
       } catch {
-        reject(new Error(stderr.trim() || stdout.trim() || '桥接脚本返回非 JSON 输出'))
+        reject(new Error(stderr.trim() || stdout.trim() || 'Sync bridge returned non-JSON output'))
       }
     })
     proc.stdin.write(JSON.stringify(payload))
@@ -429,8 +387,12 @@ function invokeBridge(payload: Record<string, unknown>, timeoutMs = 120_000): Pr
 
 function readOpenCommentSignatureMap(repoRoot: string): Map<string, string> {
   const map = new Map<string, string>()
-  const p = path.join(repoRoot, 'review_history', 'comments.json')
-  if (!fs.existsSync(p)) return map
+  const candidates = [
+    getRepoCommentsCachePath(repoRoot),
+    path.join(repoRoot, 'review_history', 'comments.json')
+  ]
+  const p = candidates.find((c) => fs.existsSync(c))
+  if (!p) return map
   try {
     const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as Record<
       string,
@@ -459,19 +421,12 @@ function mapLocalToRemotePath(localRel: string, hasSourceSubdir: boolean): strin
 export async function runRemoteSyncPreflight(opts: {
   orca: OrcaWorkerApi
   doc: ReviewDocument
-  syncPullScript?: string
-  cstcloudConfigPath?: string
 }): Promise<RemoteSyncPreflightResult> {
-  const { orca, doc, syncPullScript, cstcloudConfigPath } = opts
+  const { orca, doc } = opts
   const repoRoot = doc.repoRoot || doc.worktreePath
   const defaultBranch = doc.defaultBranch || 'main'
 
-  const { binding, platform, registeredInCstCloudScript } = await resolveProjectBinding(
-    orca,
-    repoRoot,
-    doc.paperSlug,
-    cstcloudConfigPath
-  )
+  const { binding, platform } = await resolveProjectBinding(orca, repoRoot, doc.paperSlug)
 
   const pendingHunksCount = doc.hunks.filter((h) => h.status === 'pending').length
   const pendingImagesCount = (doc.imageChanges ?? []).filter((im) => im.status === 'pending').length
@@ -480,7 +435,7 @@ export async function runRemoteSyncPreflight(opts: {
     return {
       ok: false,
       blocked: true,
-      blockReason: '尚未为此论文绑定 Overleaf / 科技云 / 中科大 LaTeX 项目链接，请先在下方填写项目 URL。',
+      blockReason: 'No Overleaf / self-hosted LaTeX project URL bound yet. Paste a project URL below to enable sync.',
       binding: null,
       pulledFresh: false,
       upstreamChangedFiles: [],
@@ -496,7 +451,7 @@ export async function runRemoteSyncPreflight(opts: {
     return {
       ok: false,
       blocked: true,
-      blockReason: cookieErr || '未配置有效 Cookie',
+      blockReason: cookieErr || 'Credentials are not configured',
       binding,
       pulledFresh: false,
       upstreamChangedFiles: [],
@@ -507,33 +462,26 @@ export async function runRemoteSyncPreflight(opts: {
     }
   }
 
-  // Record pre-pull comments & main HEAD
   const commentsBefore = readOpenCommentSignatureMap(repoRoot)
+  const commentsCachePath = getRepoCommentsCachePath(repoRoot)
   let pulledFresh = false
 
-  // Step 1: Mandatory single-paper read-only pull before pushing to prevent overwriting collaborator edits!
-  const pullScriptCandidate =
-    expandHome(syncPullScript || '') ||
-    path.join(os.homedir(), 'ResearchOS', '01_Vault', '90_Meta', 'Scripts', 'cstcloud_paper_sync.py')
-
-  if (registeredInCstCloudScript && fs.existsSync(pullScriptCandidate)) {
-    try {
-      const args = [pullScriptCandidate, '--project', doc.paperSlug, '--no-push', '--no-notify']
-      if (cstcloudConfigPath?.trim()) {
-        args.push('--config', expandHome(cstcloudConfigPath))
-      }
-      await execFileAsync(resolvePythonBin(), args, { timeout: 120_000, maxBuffer: 8 * 1024 * 1024 })
-      pulledFresh = true
-    } catch (err) {
-      const code = (err as { code?: number })?.code
-      const msg = err instanceof Error ? err.message : String(err)
+  // Mandatory built-in pull check before pushing to prevent overwriting collaborator edits
+  try {
+    const pullRes = await invokeBridge({
+      cmd: 'pull_check',
+      baseUrl: binding.baseUrl,
+      projectId: binding.projectId,
+      cookie,
+      repoRoot,
+      defaultBranch,
+      commentsCachePath
+    })
+    if (!pullRes.ok) {
       return {
         ok: false,
         blocked: true,
-        blockReason:
-          code === 2
-            ? '推送前只读拉取检测到 Cookie 已过期，请刷新平台 Cookie 后重试。'
-            : `推送前只读拉取失败，已安全中止（${msg.slice(0, 220)}）`,
+        blockReason: `Pre-push pull check failed (aborted safely): ${String(pullRes.error || 'Unknown error')}`,
         binding,
         pulledFresh: false,
         upstreamChangedFiles: [],
@@ -541,54 +489,28 @@ export async function runRemoteSyncPreflight(opts: {
         pendingHunksCount,
         pendingImagesCount,
         actions: [],
-        error: msg
+        error: String(pullRes.error || '')
       }
     }
-  } else {
-    try {
-      const pullRes = await invokeBridge({
-        cmd: 'pull_check',
-        baseUrl: binding.baseUrl,
-        projectId: binding.projectId,
-        cookie,
-        repoRoot,
-        defaultBranch
-      })
-      if (!pullRes.ok) {
-        return {
-          ok: false,
-          blocked: true,
-          blockReason: `推送前线上检查失败，已安全中止：${String(pullRes.error || '未知错误')}`,
-          binding,
-          pulledFresh: false,
-          upstreamChangedFiles: [],
-          newCommentsCount: 0,
-          pendingHunksCount,
-          pendingImagesCount,
-          actions: [],
-          error: String(pullRes.error || '')
-        }
-      }
-      pulledFresh = true
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      return {
-        ok: false,
-        blocked: true,
-        blockReason: `推送前线上检查异常，已安全中止：${msg}`,
-        binding,
-        pulledFresh: false,
-        upstreamChangedFiles: [],
-        newCommentsCount: 0,
-        pendingHunksCount,
-        pendingImagesCount,
-        actions: [],
-        error: msg
-      }
+    pulledFresh = true
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return {
+      ok: false,
+      blocked: true,
+      blockReason: `Pre-push pull check error (aborted safely): ${msg}`,
+      binding,
+      pulledFresh: false,
+      upstreamChangedFiles: [],
+      newCommentsCount: 0,
+      pendingHunksCount,
+      pendingImagesCount,
+      actions: [],
+      error: msg
     }
   }
 
-  // Step 2: Check whether main moved ahead of baseCommit with real manuscript changes (collaborator edits!)
+  // Detect upstream manuscript changes on defaultBranch ahead of baseCommit
   let upstreamChangedFiles: string[] = []
   try {
     const out = await runGit(repoRoot, ['diff', '--name-only', doc.baseCommit, defaultBranch])
@@ -600,14 +522,14 @@ export async function runRemoteSyncPreflight(opts: {
     upstreamChangedFiles = []
   }
 
-  // Also detect newly arrived/updated open collaborator comments
+  // Detect newly arrived/updated collaborator comments
   const commentsAfter = readOpenCommentSignatureMap(repoRoot)
   let newCommentsCount = 0
   for (const [tid, sig] of commentsAfter.entries()) {
     if (commentsBefore.get(tid) !== sig) newCommentsCount += 1
   }
 
-  // Step 3: Build exact incremental action list (current worktree vs baseCommit)
+  // Build exact incremental action list (current worktree vs baseCommit)
   const hasSourceSubdir = fs.existsSync(path.join(repoRoot, 'source'))
   const collected = await collectAllChanges({
     cwd: doc.worktreePath,
@@ -654,11 +576,11 @@ export async function runRemoteSyncPreflight(opts: {
   const blocked = upstreamChangedFiles.length > 0 || newCommentsCount > 0
   let blockReason: string | undefined
   if (upstreamChangedFiles.length > 0 && newCommentsCount > 0) {
-    blockReason = `检测到线上有合作者新修改（${upstreamChangedFiles.length} 个文件）且有 ${newCommentsCount} 条新增/更新批注！已拦截推送以防覆盖。请先在顶栏把基线切到「最新 ${defaultBranch}」对照处理。`
+    blockReason = `Detected ${upstreamChangedFiles.length} upstream collaborator file edit(s) and ${newCommentsCount} new/updated comment(s). Push blocked to prevent overwrites — switch Base to "${defaultBranch} HEAD" to reconcile first.`
   } else if (upstreamChangedFiles.length > 0) {
-    blockReason = `检测到线上有合作者直接修改（${upstreamChangedFiles.slice(0, 4).join('、')}${upstreamChangedFiles.length > 4 ? ' 等' : ''}）！已拦截推送以防覆盖。请先在顶栏把基线切到「最新 ${defaultBranch}」对照合并。`
+    blockReason = `Detected upstream collaborator edits (${upstreamChangedFiles.slice(0, 4).join(', ')}${upstreamChangedFiles.length > 4 ? '…' : ''}). Push blocked to prevent overwrites — switch Base to "${defaultBranch} HEAD" to reconcile first.`
   } else if (newCommentsCount > 0) {
-    blockReason = `刚刚拉取到 ${newCommentsCount} 条新增/更新的线上批注！已暂停推送，建议先点顶栏批注图标查看后再决定是否同步。`
+    blockReason = `Pulled ${newCommentsCount} new/updated online comment(s). Push paused so you can review them first.`
   }
 
   return {
@@ -680,17 +602,30 @@ export async function executeRemoteSyncPush(opts: {
   doc: ReviewDocument
   selectedFiles: string[]
   allowDelete?: boolean
-  cstcloudConfigPath?: string
 }): Promise<RemoteSyncPushResult> {
-  const { orca, doc, selectedFiles, allowDelete = false, cstcloudConfigPath } = opts
+  const { orca, doc, selectedFiles, allowDelete = false } = opts
   const repoRoot = doc.repoRoot || doc.worktreePath
-  const { binding, platform } = await resolveProjectBinding(orca, repoRoot, doc.paperSlug, cstcloudConfigPath)
+  const { binding, platform } = await resolveProjectBinding(orca, repoRoot, doc.paperSlug)
   if (!binding) {
-    return { ok: false, pushedCount: 0, deletedCount: 0, failedFiles: [], summary: '未绑定线上项目链接', error: '未绑定线上项目链接' }
+    return {
+      ok: false,
+      pushedCount: 0,
+      deletedCount: 0,
+      failedFiles: [],
+      summary: 'No remote project URL bound',
+      error: 'No remote project URL bound'
+    }
   }
   const { cookie, error: cookieErr } = await resolveActiveCookie(orca, platform)
   if (!cookie) {
-    return { ok: false, pushedCount: 0, deletedCount: 0, failedFiles: [], summary: '缺少平台 Cookie', error: cookieErr }
+    return {
+      ok: false,
+      pushedCount: 0,
+      deletedCount: 0,
+      failedFiles: [],
+      summary: 'Platform credentials missing',
+      error: cookieErr
+    }
   }
 
   const hasSourceSubdir = fs.existsSync(path.join(repoRoot, 'source'))
@@ -726,7 +661,7 @@ export async function executeRemoteSyncPush(opts: {
   }
 
   if (actions.length === 0) {
-    return { ok: true, pushedCount: 0, deletedCount: 0, failedFiles: [], summary: '没有选中的可同步变更文件' }
+    return { ok: true, pushedCount: 0, deletedCount: 0, failedFiles: [], summary: 'No selected files to sync' }
   }
 
   const res = await invokeBridge({
@@ -746,7 +681,7 @@ export async function executeRemoteSyncPush(opts: {
     failedFiles: Array.isArray(res.failedFiles)
       ? (res.failedFiles as { file: string; error: string }[])
       : [],
-    summary: String(res.summary || (res.ok ? '同步完成' : '同步失败')),
+    summary: String(res.summary || (res.ok ? 'Sync completed' : 'Sync failed')),
     ...(res.error ? { error: String(res.error) } : {})
   }
 }
@@ -759,20 +694,33 @@ export async function commitWorktreeChanges(
 ): Promise<{ ok: boolean; commit?: string; summary?: string; error?: string }> {
   const absWt = path.resolve(worktreePath)
   const msg = message.trim()
-  if (!msg) return { ok: false, error: '提交说明不能为空' }
+  if (!msg) return { ok: false, error: 'Commit message cannot be empty' }
 
   try {
     await runGit(absWt, ['add', '-A'])
     await runGit(absWt, ['reset', '-q', '--', '*.revise-review.json']).catch(() => {})
     try {
       await runGit(absWt, ['diff', '--cached', '--quiet'])
-      return { ok: false, error: '工作树当前没有需要提交的新改动' }
+      return { ok: false, error: 'No uncommitted changes in this worktree' }
     } catch {
       // Exit code 1 means there ARE staged changes to commit
     }
-    await runGit(absWt, ['commit', '-q', '-m', msg])
+    try {
+      await runGit(absWt, ['commit', '-q', '-m', msg])
+    } catch {
+      await runGit(absWt, [
+        '-c',
+        'user.name=LaTeX Revise Studio',
+        '-c',
+        'user.email=author@local',
+        'commit',
+        '-q',
+        '-m',
+        msg
+      ])
+    }
     const sha = (await runGit(absWt, ['rev-parse', '--short', 'HEAD'])).trim()
-    return { ok: true, commit: sha, summary: `已提交到本地分支（${sha}）` }
+    return { ok: true, commit: sha, summary: `Committed to branch (${sha})` }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
   }
@@ -791,10 +739,9 @@ export async function mergeBranchIntoDefault(opts: {
   const absWt = path.resolve(worktreePath)
 
   if (sourceBranch === defaultBranch) {
-    return { ok: false, error: `当前已在主分支 ${defaultBranch} 上，无需合并` }
+    return { ok: false, error: `Already on default branch ${defaultBranch}; nothing to merge` }
   }
 
-  // 1. Check worktree dirty state
   const wtStatus = (await runGit(absWt, ['status', '--porcelain=v1', '-uall']))
     .split('\n')
     .filter((l) => l.trim() && !l.includes('.revise-review.json'))
@@ -802,42 +749,40 @@ export async function mergeBranchIntoDefault(opts: {
     if (!commitDirtyFirst) {
       return {
         ok: false,
-        error: `当前工作树有 ${wtStatus.length} 处未提交改动，请先提交（或勾选「合并前自动提交当前工作树改动」）。`
+        error: `Worktree has ${wtStatus.length} uncommitted change(s). Commit first or enable auto-commit before merge.`
       }
     }
     const cRes = await commitWorktreeChanges(absWt, commitMessage || `Revise studio closeout (${sourceBranch})`)
     if (!cRes.ok) return { ok: false, error: cRes.error }
   }
 
-  // 2. Verify main repo checkout is clean and on defaultBranch
   const mainStatus = (await runGit(absRoot, ['status', '--porcelain=v1', '-uall']))
     .split('\n')
     .filter((l) => l.trim() && !l.includes('.revise-review.json'))
   if (mainStatus.length > 0) {
     return {
       ok: false,
-      error: `主仓（${defaultBranch}）存在未提交改动，已中止合并以免覆盖主仓内容。`
+      error: `Main checkout (${defaultBranch}) has uncommitted edits; merge aborted to protect your work.`
     }
   }
   const mainCur = (await runGit(absRoot, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim()
   if (mainCur !== defaultBranch) {
     return {
       ok: false,
-      error: `主仓当前检出在 ${mainCur} 而非 ${defaultBranch}，请先将主仓切回 ${defaultBranch}。`
+      error: `Main repo is currently on ${mainCur} instead of ${defaultBranch}. Switch back to ${defaultBranch} first.`
     }
   }
 
-  // 3. Perform safe --no-ff merge; abort cleanly on conflict
   try {
     await runGit(absRoot, ['merge', '--no-ff', '-m', `Merge branch '${sourceBranch}' into ${defaultBranch}`, sourceBranch], 30_000)
     const newSha = (await runGit(absRoot, ['rev-parse', '--short', 'HEAD'])).trim()
-    return { ok: true, summary: `已成功将 ${sourceBranch} 合并到本地 ${defaultBranch}（${newSha}）` }
+    return { ok: true, summary: `Merged ${sourceBranch} into ${defaultBranch} (${newSha})` }
   } catch (err) {
     await runGit(absRoot, ['merge', '--abort']).catch(() => {})
     const msg = err instanceof Error ? err.message : String(err)
     return {
       ok: false,
-      error: `合并到 ${defaultBranch} 发生冲突，已自动中止保护现场。请先将基线切到「最新 ${defaultBranch}」解决冲突：${msg.slice(0, 200)}`
+      error: `Merge into ${defaultBranch} conflicted and was safely aborted: ${msg.slice(0, 200)}`
     }
   }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deterministic Poteto-grade LaTeX compilation, log verification, and latexdiff builder for the revise-anchor skill.
+# Deterministic LaTeX compilation, log verification, and latexdiff builder for LaTeX Revise Studio.
 # - Supports both repo-root (`main.tex`) and nested (`source/main.tex`) manuscript layouts cleanly
 # - Compiles clean PDF from the isolated worktree and checks .log for errors & undefined refs/citations (??/[?])
 # - Auto-resolves latexdiff (PATH, Homebrew TeX Live latexdiff.pl, or /Library/TeX/texbin/latexdiff)
@@ -83,7 +83,7 @@ resolve_latexdiff() {
   return 1
 }
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/revise-anchor.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/latex-revise-studio.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 CLEAN_BUILD="$TMP_DIR/clean_build"

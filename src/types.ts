@@ -1,6 +1,49 @@
 export type HunkStatus = 'pending' | 'accepted' | 'reverted'
 
-export type RunnerMode = 'orca-bot' | 'claude' | 'codex'
+export type ConcreteRunnerMode = 'orca-bot' | 'claude' | 'codex'
+
+export type RunnerMode = 'auto' | ConcreteRunnerMode | 'none'
+
+export type LanguageSetting = 'auto' | 'en' | 'zh-CN'
+
+export type LatexEngineSetting = 'auto' | 'pdflatex' | 'xelatex' | 'lualatex'
+
+export type BoundLocalFolder = {
+  path: string
+  kind: 'paper' | 'scan-root'
+  addedAt: number
+}
+
+export type NonGitFolderHint = {
+  path: string
+  name: string
+  mainTex: string
+  texCount: number
+}
+
+export type EnvCheckItem = {
+  id: string
+  label: string
+  ok: boolean
+  optional?: boolean
+  detail?: string
+  installHint?: string
+}
+
+export type EnvDoctorReport = {
+  checkedAt: number
+  resolvedAiEngine: ConcreteRunnerMode | 'none'
+  availableBotsCount: number
+  hasPymupdf: boolean
+  items: EnvCheckItem[]
+}
+
+export type CacheStats = {
+  cacheDir: string
+  totalBytes: number
+  repoCount: number
+  fileCount: number
+}
 
 export type BaseRefMode = 'merge-base' | 'default-branch' | 'changelog' | 'custom'
 
@@ -41,7 +84,7 @@ export type ProposalCandidate = {
   jobId: string
   hunkId: string
   comment: string
-  runner: RunnerMode
+  runner: ConcreteRunnerMode
   structuralMode: boolean
   proposedText: string
   rationale: string
@@ -59,7 +102,7 @@ export type RefinementJob = {
   hunkId: string
   file: string
   comment: string
-  runner: RunnerMode
+  runner: ConcreteRunnerMode
   structuralMode: boolean
   status: RefinementJobStatus
   createdAt: number
@@ -142,6 +185,11 @@ export type ImageCompareAssets = {
   oldDataUrl?: string | null
   newDataUrl?: string | null
   diffDataUrl?: string | null
+  /** Raw PDF bytes (base64) for client-side PDF.js rendering when PyMuPDF is not installed */
+  oldPdfBase64?: string | null
+  newPdfBase64?: string | null
+  /** True when pixel diff should be computed in-browser via Canvas (zero PyMuPDF fallback) */
+  clientDiffRequired?: boolean
   oldWidth?: number
   oldHeight?: number
   newWidth?: number
@@ -204,7 +252,7 @@ export type WorktreeSnapshot = {
   restoredAt?: number
 }
 
-export type PlatformKind = 'overleaf' | 'cstcloud' | 'ustc' | 'custom'
+export type PlatformKind = 'overleaf' | 'custom'
 
 export type PlatformCredentialConfig = {
   id: string
@@ -224,7 +272,7 @@ export type RemoteProjectBinding = {
   projectId: string
   baseUrl: string
   platformLabel: string
-  source: 'plugin' | 'cstcloud-config'
+  source: 'plugin'
   cookieConfigured: boolean
   cookieSourceLabel?: string
 }
@@ -278,6 +326,7 @@ export type ReviewDocument = {
   generatedAt: number
   hunks: ReviewHunk[]
   unmatchedDecisions: FeedbackMeta[]
+  /** Collaborator follow-up checklist items (optional changelog section) */
   verifyWithAdvisor: string[]
   lastCompileSummary?: {
     ok: boolean
@@ -386,7 +435,7 @@ export type ReviewCommentMessage = {
   timestamp: number
 }
 
-/** A collaborator comment pulled from Overleaf/CSTCloud, anchored on the original (base) text. */
+/** A collaborator comment pulled from Overleaf / self-hosted Overleaf CE, anchored on the base text. */
 export type ReviewComment = {
   id: string
   /** Repo-relative file, e.g. source/main.tex */

@@ -46,7 +46,7 @@ const SAMPLE_CHANGELOG = `# Revision Change Log — R1.1
 | \`R1-C13\` | Advisor | \`OnlineThread:abc\` @ \`L41\` | \`applied\` | \`L41\` | 删去未约束斜率数值，强调单波段简并限制。 |
 | \`R1-C15\` | 原稿标记 | \`TODO\` @ \`L232\` | \`skipped\` | 原位保留未动 | 缺观测元数据，跳过不编造。 |
 
-## 5. Verify with Advisor Next Meeting (建议下次约导师顺嘴复核)
+## 5. Follow-up Checklist (Verify with Collaborator)
 - **确认 \`R1-C13\` 是否完全不写斜率数值**
 `
 

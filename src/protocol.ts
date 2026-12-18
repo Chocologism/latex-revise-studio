@@ -1,9 +1,16 @@
 import type {
   AvailableBot,
   BaseRefMode,
+  BoundLocalFolder,
+  CacheStats,
   CommentPdfMark,
+  ConcreteRunnerMode,
+  EnvDoctorReport,
   HunkStatus,
   ImageCompareAssets,
+  LanguageSetting,
+  LatexEngineSetting,
+  NonGitFolderHint,
   PaperRepoSummary,
   PdfChunkResult,
   PdfInfoResult,
@@ -32,11 +39,70 @@ declare module 'orca' {
         worktrees: WorktreeSummary[]
         repos?: PaperRepoSummary[]
         jobs: RefinementJob[]
+        boundFolders?: BoundLocalFolder[]
+        nonGitFolders?: NonGitFolderHint[]
+        bots?: AvailableBot[]
         settings: {
+          language: LanguageSetting
           botNameOrId: string
           botServerOn?: string
           runnerMode: RunnerMode
+          resolvedAiEngine?: ConcreteRunnerMode | 'none'
           maxConcurrency: number
+          latexEngine?: LatexEngineSetting
+        }
+      }
+    }
+    'studio.bindFolder': {
+      input: {
+        path?: string
+        kind?: 'paper' | 'scan-root'
+        pickDialog?: boolean
+      }
+      output: {
+        ok: boolean
+        cancelled?: boolean
+        bound?: BoundLocalFolder
+        nonGit?: NonGitFolderHint | null
+        error?: string
+      }
+    }
+    'studio.unbindFolder': {
+      input: { path: string }
+      output: { ok: boolean }
+    }
+    'studio.initGitRepo': {
+      input: { dirPath: string; initialBranch?: string }
+      output: { ok: boolean; repoRoot?: string; error?: string }
+    }
+    'studio.envDoctor': {
+      input?: { refresh?: boolean }
+      output: EnvDoctorReport
+    }
+    'studio.cacheInfo': {
+      input?: Record<string, never>
+      output: CacheStats
+    }
+    'studio.clearCache': {
+      input?: { openFolder?: boolean }
+      output: { ok: boolean; freedBytes?: number; stats: CacheStats; error?: string }
+    }
+    'studio.setPreferences': {
+      input: {
+        language?: LanguageSetting
+        runnerMode?: RunnerMode
+        botNameOrId?: string
+        latexEngine?: LatexEngineSetting
+      }
+      output: {
+        ok: boolean
+        settings: {
+          language: LanguageSetting
+          botNameOrId: string
+          runnerMode: RunnerMode
+          resolvedAiEngine: ConcreteRunnerMode | 'none'
+          maxConcurrency: number
+          latexEngine: LatexEngineSetting
         }
       }
     }
@@ -112,6 +178,10 @@ declare module 'orca' {
         ok: boolean
         bots: AvailableBot[]
         selfBotId?: string
+        resolvedAiEngine?: ConcreteRunnerMode | 'none'
+        language?: LanguageSetting
+        runnerMode?: RunnerMode
+        botNameOrId?: string
         error?: string
       }
     }
@@ -138,7 +208,8 @@ declare module 'orca' {
         hunkId: string
         comment: string
         structuralMode?: boolean
-        runnerOverride?: RunnerMode
+        runnerOverride?: ConcreteRunnerMode
+        botOverride?: string
       }
       output: {
         ok: boolean
@@ -152,7 +223,8 @@ declare module 'orca' {
         instruction: string
         selectedHunkIds?: string[]
         selectedImageIds?: string[]
-        runnerOverride?: RunnerMode
+        runnerOverride?: ConcreteRunnerMode
+        botOverride?: string
       }
       output: {
         ok: boolean

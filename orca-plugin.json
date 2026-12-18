@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "latex-revise-studio",
   "name": "LaTeX Revise Studio",
-  "version": "0.2.0",
-  "description": "Wide-screen LaTeX diff review studio with multi-branch comparison, first-class image/PDF figure diffs, synced PDF preview, parallel Bot refinement with safe snapshots, and Overleaf/CSTCloud/USTC sync.",
+  "version": "0.3.0",
+  "description": "Wide-screen LaTeX diff review studio with multi-branch comparison, first-class image/PDF figure diffs, synced PDF preview, optional AI refinement with rollback snapshots, and self-contained Overleaf / Overleaf CE sync.",
   "license": "MIT",
   "repository": "https://github.com/Chocologism/latex-revise-studio",
   "engines": {
@@ -17,7 +17,7 @@
     "panels": [
       {
         "id": "latex-revise-studio",
-        "title": "LaTeX 审阅台",
+        "title": "LaTeX Revise Studio",
         "icon": "file-text",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -26,7 +26,7 @@
     "customEditors": [
       {
         "id": "revise-review-editor",
-        "title": "LaTeX 审阅台",
+        "title": "LaTeX Revise Studio",
         "extensions": [".revise-review.json"],
         "entry": "src/editor/index.html",
         "frame": "any",
@@ -36,64 +36,69 @@
     "commands": [
       {
         "id": "latex-revise-studio.openReview",
-        "title": "打开当前论文宽屏审阅台",
+        "title": "Open LaTeX Revise Studio",
         "when": "global"
       }
     ],
     "settings": [
       {
-        "key": "botNameOrId",
-        "title": "默认并行精修 Bot（名称或 UUID）",
-        "description": "留评或全局派发精修时唤醒的 Orca Bot 名称或 UUID（留空则自动选择首个可用 Bot）。",
+        "key": "language",
+        "title": "Interface Language",
+        "description": "Follow Orca's UI locale automatically, or override to English or Simplified Chinese.",
         "type": "string",
-        "default": "",
-        "placeholder": "例如：Revision Bot 或 Bot UUID（留空自动选择）"
-      },
-      {
-        "key": "runnerMode",
-        "title": "后台精修执行引擎",
-        "description": "默认通过 Orca Bot 多会话并行执行；也可切换为本机 Claude Code 或 Codex 无头 CLI。",
-        "type": "string",
-        "default": "orca-bot",
-        "enum": ["orca-bot", "claude", "codex"],
+        "default": "auto",
+        "enum": ["auto", "en", "zh-CN"],
         "enumLabels": [
-          "Orca Bot 多会话并行（推荐）",
-          "Claude Code CLI（claude -p）",
-          "Codex CLI（codex exec）"
+          "Auto (Follow Orca Locale)",
+          "English",
+          "简体中文 (Simplified Chinese)"
         ]
       },
       {
+        "key": "runnerMode",
+        "title": "AI Refinement Engine",
+        "description": "Auto-detects Orca Bot, Claude Code CLI, or Codex CLI; choose Pure Diff/PDF Mode to disable AI refinement.",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "orca-bot", "claude", "codex", "none"],
+        "enumLabels": [
+          "Auto-detect (Recommended)",
+          "Orca Bot (Parallel Multi-Chat)",
+          "Claude Code CLI (claude -p)",
+          "Codex CLI (codex exec)",
+          "Pure Diff/PDF Mode (No AI)"
+        ]
+      },
+      {
+        "key": "botNameOrId",
+        "title": "Default Orca Bot (Name or UUID)",
+        "description": "Optional preferred Orca Bot for refinement requests. Leave blank to auto-select or pick directly in the studio.",
+        "type": "string",
+        "default": "",
+        "placeholder": "Optional Bot name or UUID"
+      },
+      {
         "key": "maxConcurrency",
-        "title": "最大并行精修数",
-        "description": "同时在后台运行的候选精修任务上限（支持同一 .tex 文件内多处真并行）。",
+        "title": "Max Parallel Refinements",
+        "description": "Maximum number of concurrent AI refinement jobs running in the background.",
         "type": "integer",
         "default": 3,
         "minimum": 1,
         "maximum": 6
       },
       {
-        "key": "manuscriptsRoot",
-        "title": "额外论文镜像根目录（可选）",
-        "description": "除 Orca 工作区列表外，额外扫描论文 Git 仓库与工作树的根目录（留空则自动扫描默认镜像目录）。",
+        "key": "latexEngine",
+        "title": "LaTeX Compiler Engine",
+        "description": "Auto-detects xelatex for CJK/fontspec manuscripts and pdflatex otherwise, or forces a specific engine.",
         "type": "string",
-        "default": "",
-        "placeholder": "~/ResearchOS/03_Code_Mirrors/manuscripts"
-      },
-      {
-        "key": "syncPullScript",
-        "title": "科技云/Overleaf 只读拉取脚本路径（可选）",
-        "description": "同步到线上前强制先只读拉取线上最新版本与批注所用的脚本路径（留空则自动探测 ResearchOS 默认脚本）。",
-        "type": "string",
-        "default": "",
-        "placeholder": "~/ResearchOS/01_Vault/90_Meta/Scripts/cstcloud_paper_sync.py"
-      },
-      {
-        "key": "cstcloudConfigPath",
-        "title": "已有论文同步配置文件（可选）",
-        "description": "自动读取已注册的论文项目链接与默认 Cookie 路径，免去重复填写。",
-        "type": "string",
-        "default": "",
-        "placeholder": "~/.config/researchos/cstcloud_papers.json"
+        "default": "auto",
+        "enum": ["auto", "pdflatex", "xelatex", "lualatex"],
+        "enumLabels": [
+          "Auto-detect (Recommended)",
+          "pdfLaTeX",
+          "XeLaTeX",
+          "LuaLaTeX"
+        ]
       }
     ]
   },

@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import { promisify } from 'node:util'
 import type {
   BaseRefMode,
+  NonGitFolderHint,
   OtherFileChange,
   PaperBranchInfo,
   ReviewImageChange,
@@ -124,27 +125,14 @@ export function classifyFile(
   return 'other'
 }
 
-export function detectMainTexInDir(dirPath: string, revisionsDir?: string | null): string {
-  if (revisionsDir) {
-    const profilePath = path.join(revisionsDir, 'profile.yaml')
-    if (fs.existsSync(profilePath)) {
-      try {
-        const prof = fs.readFileSync(profilePath, 'utf8')
-        const m = /^\s*main_tex\s*:\s*["']?([^"'\n#]+)["']?/m.exec(prof)
-        if (m) return m[1].trim()
-      } catch {
-        // ignore unreadable profile
-      }
-    }
-  }
-
+export function detectMainTexInDir(dirPath: string): string {
   const candidates = ['source/main.tex', 'main.tex', 'source/sn-article.tex', 'manuscript.tex', 'paper.tex']
   for (const c of candidates) {
     if (fs.existsSync(path.join(dirPath, c))) return c
   }
 
-  // Fallback: pick first .tex containing \documentclass in source/ or root
-  for (const sub of ['source', '.']) {
+  // Fallback: pick first .tex containing \documentclass in root or common subdirectories
+  for (const sub of ['.', 'source', 'src', 'tex', 'paper']) {
     const scanDir = sub === '.' ? dirPath : path.join(dirPath, sub)
     if (!fs.existsSync(scanDir)) continue
     try {
@@ -171,17 +159,11 @@ export function detectMainTexInDir(dirPath: string, revisionsDir?: string | null
     }
   }
 
-  return 'source/main.tex'
+  return 'main.tex'
 }
 
 export function isLikelyLatexDir(dirPath: string): boolean {
   if (!dirPath || !fs.existsSync(dirPath)) return false
-  const base = path.basename(dirPath)
-  const parent = path.dirname(dirPath)
-  const slug = base.replace(/-wt-[^-]+$/i, '')
-  if (fs.existsSync(path.join(parent, `${slug}-revisions`))) return true
-  if (fs.existsSync(path.join(dirPath, 'review_history', 'comments.json'))) return true
-
   for (const sub of ['.', 'source', 'src', 'tex', 'paper']) {
     const scanDir = sub === '.' ? dirPath : path.join(dirPath, sub)
     if (!fs.existsSync(scanDir)) continue
@@ -193,6 +175,94 @@ export function isLikelyLatexDir(dirPath: string): boolean {
     }
   }
   return false
+}
+
+export function inspectNonGitLatexDir(dirPath: string): NonGitFolderHint | null {
+  const abs = path.resolve(dirPath)
+  if (!fs.existsSync(abs) || fs.existsSync(path.join(abs, '.git'))) return null
+  let texCount = 0
+  for (const sub of ['.', 'source', 'src', 'tex', 'paper']) {
+    const scanDir = sub === '.' ? abs : path.join(abs, sub)
+    if (!fs.existsSync(scanDir)) continue
+    try {
+      texCount += fs.readdirSync(scanDir).filter((f) => f.toLowerCase().endsWith('.tex')).length
+    } catch {
+      // ignore
+    }
+  }
+  if (texCount === 0) return null
+  return {
+    path: abs,
+    name: path.basename(abs),
+    mainTex: detectMainTexInDir(abs),
+    texCount
+  }
+}
+
+const DEFAULT_LATEX_GITIGNORE = `# LaTeX build artifacts
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc
+*.lof
+*.lot
+*.nav
+*.snm
+*.vrb
+*.xdv
+*.dvi
+*.bcf
+*.run.xml
+_build/
+.DS_Store
+`
+
+/**
+ * One-click Git baseline initialization for a non-Git local LaTeX folder.
+ * Creates an initial baseline commit on `main` (without touching user files) so
+ * diffs, branches, and safe rollback snapshots work immediately.
+ */
+export async function initGitBaselineRepo(
+  dirPath: string,
+  initialBranch = 'main'
+): Promise<{ ok: boolean; repoRoot?: string; error?: string }> {
+  const abs = path.resolve(dirPath)
+  if (!fs.existsSync(abs)) {
+    return { ok: false, error: `Directory does not exist: ${abs}` }
+  }
+  if (fs.existsSync(path.join(abs, '.git'))) {
+    return { ok: true, repoRoot: abs }
+  }
+  try {
+    await runGit(abs, ['init', '-b', initialBranch])
+    const giPath = path.join(abs, '.gitignore')
+    if (!fs.existsSync(giPath)) {
+      fs.writeFileSync(giPath, DEFAULT_LATEX_GITIGNORE, 'utf8')
+    }
+    await runGit(abs, ['add', '-A'])
+    try {
+      await runGit(abs, ['commit', '-m', 'Initial manuscript baseline'])
+    } catch {
+      // Handle machines with unset global git user.name / user.email
+      await runGit(abs, [
+        '-c',
+        'user.name=LaTeX Revise Studio',
+        '-c',
+        'user.email=author@local',
+        'commit',
+        '-m',
+        'Initial manuscript baseline'
+      ])
+    }
+    return { ok: true, repoRoot: abs }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
 }
 
 export type ParsedGitWorktree = {

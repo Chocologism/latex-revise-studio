@@ -461,8 +461,8 @@ export function parseChangelogMarkdown(md: string): ParsedChangelog {
       }
     }
 
-    // Section 5: Verify with Advisor
-    if (/##\s*5\./.test(firstLine) || /Verify with Advisor/i.test(firstLine)) {
+    // Section 5: Follow-up checklist
+    if (/##\s*5\./.test(firstLine) || /Verify with (?:Advisor|Collaborator)|Follow-?up/i.test(firstLine)) {
       for (const line of sec.split('\n').slice(1)) {
         const trimmed = line.trim()
         if (trimmed.startsWith('- ')) {
@@ -637,7 +637,7 @@ export function attachMetadataToHunks(
     )
     unmatchedDecisions.push({
       id: dec.id,
-      author: tableItem?.author ?? '导师/原稿',
+      author: tableItem?.author ?? 'Collaborator',
       source: tableItem?.source ?? 'Decision Digest',
       status: tableItem?.status ?? 'pending',
       rationale: tableItem?.rationale ?? dec.defaultHandling,

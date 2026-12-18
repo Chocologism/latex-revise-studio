@@ -1,14 +1,14 @@
 import { execFile } from 'node:child_process'
 import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
-import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import type { PdfChunkResult, PdfInfoResult } from '../types'
+import { resolvePluginKey } from './plugin-identity'
 import { resolveOrcaBin } from './refinement-runner'
+import { getRemotePdfCacheDir } from './storage-paths'
 
 const execFileAsync = promisify(execFile)
-const PLUGIN_KEY = 'local.latex-revise-studio'
 
 export type PairedEnvironment = {
   id: string
@@ -16,14 +16,16 @@ export type PairedEnvironment = {
 }
 
 /**
- * Discovers paired Orca servers (e.g. a Tailscale-connected Mac mini `100.64.0.10`)
- * configured on this machine and relays `studio.*` worker requests to them
- * whenever a worktree or PDF lives on the remote server instead of local disk.
+ * Discovers paired remote Orca servers configured on this machine and relays
+ * `studio.*` worker requests to them whenever a worktree or PDF lives on a
+ * remote server instead of local disk.
  */
 export class PairedServerRelay {
   private envsCache: { at: number; envs: PairedEnvironment[] } | null = null
   private readonly pathToEnv = new Map<string, string>()
-  private readonly pdfCacheDir = path.join(os.tmpdir(), 'latex-revise-studio-remote-pdfs')
+  private get pdfCacheDir(): string {
+    return getRemotePdfCacheDir()
+  }
 
   rememberWorktree(worktreePath: string, envName: string, extraPaths: (string | null | undefined)[] = []): void {
     if (!envName) return
@@ -88,6 +90,7 @@ export class PairedServerRelay {
 
   async request<T>(envName: string, method: string, input: unknown, timeoutMs = 45_000): Promise<T> {
     const orcaBin = resolveOrcaBin()
+    const pluginKey = await resolvePluginKey()
     const cliTimeout = Math.min(120_000, Math.max(10_000, timeoutMs))
     const { stdout } = await execFileAsync(
       orcaBin,
@@ -95,7 +98,7 @@ export class PairedServerRelay {
         'plugin',
         'dev',
         'request',
-        PLUGIN_KEY,
+        pluginKey,
         method,
         '--environment',
         envName,
@@ -113,8 +116,8 @@ export class PairedServerRelay {
   }
 
   /**
-   * Cache a remote PDF locally in `/tmp` keyed by `(env, path, size, mtimeMs)`
-   * so switching tabs / PDF versions or opening in Preview.app on MacBook is instant.
+   * Cache a remote PDF locally in the standard cache dir keyed by `(env, path, size, mtimeMs)`
+   * so switching tabs / PDF versions or opening externally is instant.
    */
   private cachedPdfFile(envName: string, pdfPath: string, byteLength: number, mtimeMs: number): string {
     const hash = crypto
@@ -143,7 +146,7 @@ export class PairedServerRelay {
       offsets.push(off)
     }
 
-    // Fetch up to 4 chunks concurrently over Tailscale for snappy 1-2s load
+    // Fetch up to 4 chunks concurrently for snappy remote PDF loads
     const buffers = new Array<Buffer>(offsets.length)
     let cursor = 0
     const worker = async () => {
