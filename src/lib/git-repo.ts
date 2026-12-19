@@ -473,15 +473,23 @@ export async function inspectRepoBranches(
     }
   }
 
-  // Sort: non-default worktrees first (revise/* boosted), then non-default branches, then default branch last unless dirty
+  // Sort: active revision worktrees/branches (with commits ahead of default or dirty edits)
+  // first, then idle 0-change worktrees/branches, then default branch last unless dirty.
   branches.sort((a, b) => {
+    const hasChanges = (x: PaperBranchInfo) => (x.aheadCount ?? 0) > 0 || x.isDirty
     const score = (x: PaperBranchInfo) => {
-      if (!x.isDefault && x.worktreePath) return 0
-      if (!x.isDefault) return 1
-      return x.isDirty ? 2 : 3
+      if (!x.isDefault && x.worktreePath && hasChanges(x)) return 0
+      if (!x.isDefault && hasChanges(x)) return 1
+      if (!x.isDefault && x.worktreePath) return 2
+      if (!x.isDefault) return 3
+      return x.isDirty ? 4 : 5
     }
     const diff = score(a) - score(b)
     if (diff !== 0) return diff
+    const aheadDiff = (b.aheadCount ?? 0) - (a.aheadCount ?? 0)
+    if (aheadDiff !== 0) return aheadDiff
+    const dirtyDiff = (b.dirtyCount ?? 0) - (a.dirtyCount ?? 0)
+    if (dirtyDiff !== 0) return dirtyDiff
     return a.name.localeCompare(b.name)
   })
 

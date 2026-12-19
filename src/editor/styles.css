@@ -109,11 +109,11 @@ body {
 
 .topbar {
   flex: 0 0 auto;
-  height: 44px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  min-height: 44px;
+  display: flex;
   align-items: center;
-  gap: 12px;
+  justify-content: space-between;
+  gap: 10px;
   padding: 0 10px 0 14px;
   border-bottom: 1px solid var(--line);
   background: var(--bg);
@@ -122,8 +122,9 @@ body {
 .topbar-left {
   display: flex;
   align-items: baseline;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .paper-title {
@@ -170,7 +171,8 @@ body {
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
-  min-width: 0;
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .tool-sep {
@@ -2140,8 +2142,10 @@ html.light {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 4px 14px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  column-gap: 10px;
+  padding: 5px 14px;
   border-bottom: 1px solid var(--line);
   background: color-mix(in srgb, var(--card) 75%, var(--bg));
   font-size: 12px;
@@ -2151,12 +2155,24 @@ html.light {
   display: none;
 }
 
-.compare-group,
-.compare-right {
+.compare-group {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+}
+
+.compare-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+  flex: 0 1 auto;
+  margin-left: auto;
   flex-wrap: wrap;
 }
 
@@ -2171,13 +2187,16 @@ html.light {
   display: inline-flex;
   align-items: center;
   opacity: 0.7;
+  flex: 0 0 auto;
 }
 
 .compare-rail {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .compare-picker-btn {
@@ -2976,6 +2995,7 @@ html.light {
 
 .global-textarea {
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 30px;
   max-height: 140px;
   resize: none;
@@ -2987,6 +3007,12 @@ html.light {
   font-size: 12.5px;
   line-height: 1.45;
   padding: 5px 9px;
+}
+
+.global-textarea:placeholder-shown {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .global-sel-bar,

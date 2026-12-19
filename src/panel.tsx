@@ -129,7 +129,16 @@ function buildTargetItems(repoList: PaperRepoSummary[], wtList: WorktreeSummary[
         })
       }
     }
-    if (items.length > 0) return items
+    if (items.length > 0) {
+      items.sort((a, b) => {
+        const aChanges = a.totalHunks + a.imageCount + (a.isDirty ? 1 : 0)
+        const bChanges = b.totalHunks + b.imageCount + (b.isDirty ? 1 : 0)
+        if ((aChanges > 0) !== (bChanges > 0)) return bChanges > 0 ? 1 : -1
+        if (a.isReadOnly !== b.isReadOnly) return a.isReadOnly ? 1 : -1
+        return 0
+      })
+      return items
+    }
   }
 
   return wtList.map((wt) => ({

@@ -427,6 +427,7 @@ const imageCompareModes = new Map<string, ImageCompareMode>()
 const imageSwipePercents = new Map<string, number>()
 const openImageComposerIds = new Set<string>()
 const imageCommentDrafts = new Map<string, string>()
+const dispatchingImageIds = new Set<string>()
 
 function imageCacheKey(doc: ReviewDocument, img: ReviewImageChange): string {
   return `${doc.worktreePath}|${doc.baseCommit}|${doc.branch}|${img.imageId}|${img.contentHash || ''}`
@@ -676,7 +677,9 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
       `</div>` +
       `<div class="action-group">` +
       `<button class="btn quiet" data-action="toggle-img-composer" data-img="${id}">取消</button>` +
-      `<button class="btn primary" data-action="dispatch-img-refine" data-img="${id}">${icon('send', 13)}派发给 Bot</button>` +
+      `<button class="btn primary" data-action="dispatch-img-refine" data-img="${id}"${dispatchingImageIds.has(img.imageId) ? ' disabled' : ''}>${
+        dispatchingImageIds.has(img.imageId) ? `${icon('loader', 13, 'spin')}派发中…` : `${icon('send', 13)}派发给 Bot`
+      }</button>` +
       `</div></div></div>`
     : ''
 
@@ -2108,15 +2111,18 @@ function renderCardHtml(h: ReviewHunk, multiFile: boolean): string {
   )
 }
 
-function isGlobalBarShouldExpand(): boolean {
-  if (!currentDoc || !currentDoc.worktreePath || currentDoc.isReadOnly) return false
-  const activeGlobalJobs = jobs.filter(
+function getActiveGlobalJobs(worktreePath: string): RefinementJob[] {
+  return jobs.filter(
     (j) =>
-      j.worktreePath === currentDoc!.worktreePath &&
-      j.kind &&
-      j.kind !== 'hunk' &&
+      j.worktreePath === worktreePath &&
+      (j.kind === 'global' || j.kind === 'batch') &&
       (j.status === 'running' || j.status === 'queued')
   )
+}
+
+function isGlobalBarShouldExpand(): boolean {
+  if (!currentDoc || !currentDoc.worktreePath || currentDoc.isReadOnly) return false
+  const activeGlobalJobs = getActiveGlobalJobs(currentDoc.worktreePath)
   const selCount = selectedHunkIds.size + selectedImageIds.size
   return (
     globalBarExpanded ||
@@ -2155,9 +2161,7 @@ function renderGlobalBar(): void {
     globalBarHostEl.innerHTML = ''
     return
   }
-  const activeGlobalJobs = jobs.filter(
-    (j) => j.worktreePath === doc.worktreePath && j.kind && j.kind !== 'hunk' && (j.status === 'running' || j.status === 'queued')
-  )
+  const activeGlobalJobs = getActiveGlobalJobs(doc.worktreePath)
   const selCount = selectedHunkIds.size + selectedImageIds.size
   const shouldExpand = isGlobalBarShouldExpand()
 
@@ -3586,8 +3590,9 @@ async function handleAction(el: HTMLElement): Promise<void> {
         ta?.focus()
         return
       }
-      isDispatchingGlobal = true
-      renderGlobalBar()
+      if (dispatchingImageIds.has(imgId)) return
+      dispatchingImageIds.add(imgId)
+      render()
       try {
         const res = await orca.plugin.request('studio.dispatchGlobal', {
           worktreePath: currentDoc.worktreePath,
@@ -3609,8 +3614,8 @@ async function handleAction(el: HTMLElement): Promise<void> {
         render()
         showToast(`已保存安全快照并派发 ${imgId} 给 Bot，完成后审阅台将自动刷新。`)
       } finally {
-        isDispatchingGlobal = false
-        renderGlobalBar()
+        dispatchingImageIds.delete(imgId)
+        render()
       }
       return
     }
@@ -3784,13 +3789,7 @@ async function handleAction(el: HTMLElement): Promise<void> {
     }
     case 'toggle-global-bar': {
       const selCount = selectedHunkIds.size + selectedImageIds.size
-      const activeGlobalJobs = jobs.filter(
-        (j) =>
-          j.worktreePath === currentDoc!.worktreePath &&
-          j.kind &&
-          j.kind !== 'hunk' &&
-          (j.status === 'running' || j.status === 'queued')
-      )
+      const activeGlobalJobs = getActiveGlobalJobs(currentDoc.worktreePath)
       if (isGlobalBarShouldExpand() && selCount === 0 && activeGlobalJobs.length === 0) {
         globalBarExpanded = false
         showSnapshotsDrawer = false
