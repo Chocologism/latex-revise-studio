@@ -5,6 +5,7 @@ import type {
   AvailableBot,
   CommentPdfMark,
   ConcreteRunnerMode,
+  FeedbackMeta,
   ImageCompareAssets,
   LanguageSetting,
   PdfNormalizedRect,
@@ -134,6 +135,9 @@ let syncAllowDelete = false
 let syncMergeAfter = true
 const syncSelectedFiles = new Set<string>()
 let isGitClosing = false
+let showChangelogModal = false
+let changelogPathDraft = ''
+let changelogBusy = false
 
 // Persistent shell nodes: the PDF.js page stack is mounted once and never rebuilt.
 let shellMounted = false
@@ -145,6 +149,7 @@ let reviewPaneEl: HTMLElement | null = null
 let reviewStreamHostEl: HTMLElement | null = null
 let globalBarHostEl: HTMLElement | null = null
 let syncModalHostEl: HTMLElement | null = null
+let changelogModalHostEl: HTMLElement | null = null
 let comparePopoverEl: HTMLElement | null = null
 let splitResizerEl: HTMLElement | null = null
 let dividerSyncBtnEl: HTMLButtonElement | null = null
@@ -446,7 +451,7 @@ function matchesImageFilter(img: ReviewImageChange, kind: FilterKind): boolean {
     case 'pending':
       return img.status === 'pending'
     case 'decision':
-      return Boolean(img.reopenedAfterEdit)
+      return (Boolean(img.needsDecision) && img.status === 'pending') || Boolean(img.reopenedAfterEdit)
     case 'active': {
       const j = jobs.find((x) => x.hunkId === img.imageId)
       return Boolean(j && (j.status === 'queued' || j.status === 'running' || j.status === 'failed'))
@@ -489,6 +494,7 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
     `<span class="tag-pill neutral">${escapeHtml(img.format.toUpperCase())}</span>`
   ]
   if (img.isUntracked) badges.push(`<span class="tag-pill info">未跟踪</span>`)
+  else if (img.hasUncommittedChanges) badges.push(`<span class="tag-pill warn">${t(uiLocale(), 'ed.uncommittedBadge')}</span>`)
   if (img.reopenedAfterEdit) badges.push(`<span class="state warn"><span class="dot"></span>已更新·待复核</span>`)
   if (assets?.diffPercent !== undefined && hasBoth) {
     badges.push(`<span class="tag-pill neutral">像素变化 ${assets.diffPercent}%</span>`)
@@ -589,6 +595,14 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
     : ''
 
   const selectedImg = selectedImageIds.has(img.imageId)
+  const imgRefs = Array.from(new Set((img.feedbackItems ?? []).map((f) => f.id)))
+    .map((x) => escapeHtml(x))
+    .join(' ')
+  const imgRationaleHtml = renderRationaleItemsHtml(
+    `img:${img.imageId}`,
+    img.feedbackItems ?? [],
+    Boolean(img.needsDecision && img.status === 'pending')
+  )
   return (
     `<article class="hunk-card image-card${img.status === 'accepted' ? ' accepted' : ''}${img.status === 'reverted' ? ' reverted' : ''}${selectedImg ? ' batch-selected' : ''}" data-image-card="${id}">` +
     `<div class="hunk-header">` +
@@ -597,12 +611,14 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
       ? `<label class="batch-check" title="勾选以打包派发给 Bot"><input type="checkbox" data-select-img="${id}"${selectedImg ? ' checked' : ''} /></label>`
       : '') +
     `<span class="hunk-id img-id">${icon('image', 13)}${id}</span>` +
+    (imgRefs ? `<span class="hunk-refs">${imgRefs}</span>` : '') +
     `<span class="hunk-lines" title="${escapeHtml(img.file)}">${escapeHtml(img.oldFile ? `${img.oldFile} → ${img.file}` : img.file)}</span>` +
     badges.join('') +
     `</div>` +
     `<div class="hunk-tools">${modeBar}</div>` +
     `</div>` +
     `<div class="hunk-body">` +
+    imgRationaleHtml +
     visualBody +
     refsHtml +
     `<div class="hunk-actions"><div class="action-group">${acceptBtn}${revertBtn}${commentBtn}</div></div>` +
@@ -1140,6 +1156,7 @@ function mountShell(root: HTMLElement): void {
     <div id="mention-popover" class="popover mention-popover" role="listbox" aria-label="选择要联系的 Bot" hidden></div>
     <div id="compare-popover" class="popover compare-popover" role="menu" aria-label="切换对比版本" hidden></div>
     <div id="sync-modal-host" class="sync-modal-backdrop" hidden></div>
+    <div id="changelog-modal-host" class="sync-modal-backdrop" hidden></div>
     <div id="shortcuts-popover" class="popover" role="dialog" aria-label="快捷键" hidden>
       <dl class="shortcut-list">
         <dt><span class="kbd">J</span><span class="kbd">K</span></dt><dd>下一处 / 上一处</dd>
@@ -1162,6 +1179,7 @@ function mountShell(root: HTMLElement): void {
   reviewStreamHostEl = document.getElementById('review-stream-host')
   globalBarHostEl = document.getElementById('global-bar-host')
   syncModalHostEl = document.getElementById('sync-modal-host')
+  changelogModalHostEl = document.getElementById('changelog-modal-host')
   comparePopoverEl = document.getElementById('compare-popover')
   splitResizerEl = document.getElementById('split-resizer')
   dividerSyncBtnEl = document.getElementById('divider-sync-btn') as HTMLButtonElement | null
@@ -1374,50 +1392,123 @@ function renderPdfFloatingBar(): void {
 /* ---------------------------------------------------------------- render */
 
 function renderStateHtml(h: ReviewHunk): string {
+  const loc = uiLocale()
   const job = getLatestJobForHunk(h.hunkId)
   const badges: string[] = []
-  if (h.reopenedAfterEdit) badges.push(`<span class="state warn"><span class="dot"></span>已更新·待复核</span>`)
-  if (h.sourceKind === 'untracked') badges.push(`<span class="tag-pill info">未跟踪新文件</span>`)
-  else if (h.isDeletedFile) badges.push(`<span class="tag-pill danger">已删除</span>`)
-  else if (h.sourceKind === 'free-edit') badges.push(`<span class="tag-pill neutral">自由修改</span>`)
+  if (h.reopenedAfterEdit) badges.push(`<span class="state warn"><span class="dot"></span>${t(loc, 'ed.reopenedBadge')}</span>`)
+  if (h.sourceKind === 'untracked') badges.push(`<span class="tag-pill info">${t(loc, 'ed.untrackedBadge')}</span>`)
+  else if (h.isDeletedFile) badges.push(`<span class="tag-pill danger">${L('已删除', 'Deleted')}</span>`)
+  else if (h.hasUncommittedChanges) badges.push(`<span class="tag-pill warn">${t(loc, 'ed.uncommittedBadge')}</span>`)
 
-  if (job?.status === 'queued') badges.push(`<span class="state run"><span class="dot"></span>排队中</span>`)
-  else if (job?.status === 'running') badges.push(`<span class="state run"><span class="dot"></span>Bot 修改中</span>`)
-  else if (readyProposal(h)) badges.push(`<span class="state ok"><span class="dot"></span>新版本待确认</span>`)
-  else if (job?.status === 'failed') badges.push(`<span class="state danger"><span class="dot"></span>修改失败</span>`)
-  else if (h.status === 'accepted') badges.push(`<span class="state ok"><span class="dot"></span>已采纳</span>`)
-  else if (h.status === 'reverted') badges.push(`<span class="state danger"><span class="dot"></span>已撤回</span>`)
+  if ((h.appliedAiNotes?.length ?? 0) > 0) {
+    badges.push(`<span class="tag-pill info">${t(loc, 'ed.aiRefinedBadge')}</span>`)
+  }
+
+  if (job?.status === 'queued') badges.push(`<span class="state run"><span class="dot"></span>${L('排队中', 'Queued')}</span>`)
+  else if (job?.status === 'running') badges.push(`<span class="state run"><span class="dot"></span>${L('Bot 修改中', 'AI running')}</span>`)
+  else if (readyProposal(h)) badges.push(`<span class="state ok"><span class="dot"></span>${L('新版本待确认', 'Proposal ready')}</span>`)
+  else if (job?.status === 'failed') badges.push(`<span class="state danger"><span class="dot"></span>${L('修改失败', 'Failed')}</span>`)
+  else if (h.status === 'accepted') badges.push(`<span class="state ok"><span class="dot"></span>${L('已采纳', 'Kept')}</span>`)
+  else if (h.status === 'reverted') badges.push(`<span class="state danger"><span class="dot"></span>${L('已撤回', 'Reverted')}</span>`)
   return badges.join('')
 }
 
-function renderRationaleHtml(h: ReviewHunk): string {
-  if (h.feedbackItems.length === 0) return ''
-  const primary = h.feedbackItems[0]
-  const decision = h.needsDecision && h.status === 'pending'
-  const headline = primary.needsDecision ? primary.decisionTag || primary.rationale : primary.rationale
+function renderRationaleItemsHtml(
+  key: string,
+  items: FeedbackMeta[],
+  decision: boolean
+): string {
+  if (items.length === 0) return ''
+  const primary = items[0]
+  const rawHeadline = primary.needsDecision
+    ? primary.decisionTag || primary.rationale
+    : primary.rationale
+  const headline = (rawHeadline || '').split('\n')[0] || rawHeadline
+  const isCommitOnly = items.every((f) => f.origin === 'git-commit')
   const row = (k: string, v?: string) =>
     v ? `<span class="feedback-k">${k}</span><span class="feedback-v">${renderNoteWithMath(v)}</span>` : ''
-  const blocks = h.feedbackItems
-    .map(
-      (f) =>
+
+  const blocks = items
+    .map((f) => {
+      if (f.origin === 'git-commit') {
+        const sha = escapeHtml(f.commitSha || f.id)
+        const metaParts = [
+          `<code>${sha}</code>`,
+          f.author ? escapeHtml(f.author) : '',
+          f.commitDate ? escapeHtml(f.commitDate) : ''
+        ]
+          .filter(Boolean)
+          .join(' · ')
+        return (
+          `<div class="feedback-block">` +
+          `<span class="feedback-k">${L('提交记录', 'Commit')}</span><span class="feedback-v">${metaParts}</span>` +
+          row(L('提交说明', 'Message'), f.rationale) +
+          `</div>`
+        )
+      }
+      if (f.origin === 'studio-ai') {
+        const header = [
+          escapeHtml(f.author || 'AI'),
+          f.userInstruction ? `${L('指令：', 'Prompt: ')}${escapeHtml(f.userInstruction)}` : ''
+        ]
+          .filter(Boolean)
+          .join(' · ')
+        return (
+          `<div class="feedback-block">` +
+          `<span class="feedback-k">${L('AI 精修', 'AI Edit')}</span><span class="feedback-v">${header}</span>` +
+          row(L('修改说明', 'Rationale'), f.rationale) +
+          `</div>`
+        )
+      }
+      if (f.origin === 'changelog-delta') {
+        const prefix = f.iterationTag ? `<code>${escapeHtml(f.iterationTag)}</code> ` : ''
+        const idPart = f.id && f.id !== f.iterationTag ? `${escapeHtml(f.id)} · ` : ''
+        const srcHtml = f.source ? renderNoteWithMath(f.source) : ''
+        return (
+          `<div class="feedback-block">` +
+          `<span class="feedback-k">${L('迭代更新', 'Iteration')}</span><span class="feedback-v">${prefix}${idPart}${srcHtml}</span>` +
+          row(L('更新说明', 'Change'), f.rationale) +
+          `</div>`
+        )
+      }
+      const sourceText = [
+        escapeHtml(f.id),
+        f.author ? `，${escapeHtml(f.author)}` : '',
+        f.source ? `：${renderNoteWithMath(f.source)}` : ''
+      ].join('')
+      return (
         `<div class="feedback-block">` +
-        `<span class="feedback-k">来源</span><span class="feedback-v">${escapeHtml(f.id)}，${escapeHtml(f.author)}：${renderNoteWithMath(f.source)}</span>` +
-        row('修改说明', f.rationale) +
-        row('分歧点', f.decisionDetail) +
-        row('默认处理', f.defaultHandling) +
-        row('改判参考', f.overrideHint) +
+        `<span class="feedback-k">${L('来源', 'Source')}</span><span class="feedback-v">${sourceText}</span>` +
+        row(L('修改说明', 'Rationale'), f.rationale) +
+        row(L('分歧点', 'Conflict'), f.decisionDetail) +
+        row(L('默认处理', 'Default'), f.defaultHandling) +
+        row(L('改判参考', 'Override'), f.overrideHint) +
         row(L('待复核', 'Follow-up'), f.verifyWithAdvisor) +
         `</div>`
-    )
+      )
+    })
     .join('')
+
+  const originPrefix =
+    !decision && primary.origin === 'git-commit'
+      ? `<span class="rationale-origin-chip">${icon('gitCommit', 11)} ${escapeHtml(primary.commitSha || primary.id)}</span>`
+      : !decision && primary.origin === 'studio-ai'
+        ? `<span class="rationale-origin-chip">${L('AI 精修', 'AI')}</span>`
+        : ''
+
   return (
-    `<details class="rationale${decision ? ' decision' : ''}" data-rationale-hunk="${escapeHtml(h.hunkId)}"${openRationaleIds.has(h.hunkId) ? ' open' : ''}>` +
-    `<summary>${decision ? '<span class="rationale-flag">待拍板</span>' : ''}` +
+    `<details class="rationale${decision ? ' decision' : ''}${isCommitOnly ? ' from-commit' : ''}" data-rationale-hunk="${escapeHtml(key)}"${openRationaleIds.has(key) ? ' open' : ''}>` +
+    `<summary>${decision ? `<span class="rationale-flag">${L('待拍板', 'Decision')}</span>` : ''}` +
+    originPrefix +
     `<span class="rationale-text">${renderNoteWithMath(headline)}</span>` +
-    `${h.feedbackItems.length > 1 ? `<span class="tab-count">${h.feedbackItems.length} 条</span>` : ''}` +
+    `${items.length > 1 ? `<span class="tab-count">${items.length} ${L('条', 'items')}</span>` : ''}` +
     `${icon('chevronDown', 14, 'chev')}</summary>` +
     `<div class="rationale-details">${blocks}</div></details>`
   )
+}
+
+function renderRationaleHtml(h: ReviewHunk): string {
+  return renderRationaleItemsHtml(h.hunkId, h.feedbackItems, h.needsDecision && h.status === 'pending')
 }
 
 function renderDiffHtml(h: ReviewHunk): string {
@@ -1621,7 +1712,9 @@ function renderCardHtml(h: ReviewHunk, multiFile: boolean): string {
   const fileName = h.file.split('/').pop() || h.file
   const endLine = h.newStart + Math.max(1, h.newLines) - 1
   const lineRange = `L${h.newStart}${endLine > h.newStart ? `–${endLine}` : ''}`
-  const refs = h.feedbackItems.map((f) => escapeHtml(f.id)).join(' ')
+  const refs = Array.from(new Set(h.feedbackItems.map((f) => f.id)))
+    .map((x) => escapeHtml(x))
+    .join(' ')
 
   const loc = uiLocale()
   const ro = Boolean(currentDoc?.isReadOnly)
@@ -2033,8 +2126,18 @@ function renderCompareBar(): void {
 
   const loc = uiLocale()
   const isDefaultBranch = doc.branch === defBr
+  const clSource = doc.changelogSource
+  const clFileCount = clSource?.loadedFiles?.length ?? 0
+  const clHasLoaded = clFileCount > 0
+  const clBtnHtml =
+    `<button class="btn quiet sm changelog-trigger${clHasLoaded ? ' is-bound' : ''}" data-action="open-changelog-modal" ` +
+    `title="${escapeHtml(clSource?.bindingPath || L('可选：绑定单份 .md 修改日志或整个日志目录', 'Optional: bind a Markdown changelog file or folder for this branch'))}">` +
+    `${clHasLoaded ? '<span class="changelog-dot"></span>' : icon('file', 12)}` +
+    `${t(loc, 'ed.changelogBtn')}${clHasLoaded ? ` (${clFileCount})` : ''}</button>`
+
   const closeoutTools = doc.isReadOnly
     ? `<span class="ro-pill">${icon('alert', 12)}${L('只读对比', 'Read-only')}</span>` +
+      clBtnHtml +
       `<button class="btn primary sm" data-action="create-worktree"${isCreatingWorktree ? ' disabled' : ''}>` +
       `${isCreatingWorktree ? `${icon('loader', 12, 'spin')}${t(loc, 'app.loading')}` : `${icon('branch', 12)}${t(loc, 'ed.createWorktreeBtn')}`}</button>`
     : `<span class="live-dot" title="${L('已开启工作树静默监听：外部修改会自动同步', 'Live worktree watcher active: external edits sync automatically')}">${icon('refresh', 11)}${L('实时同步', 'Live')}</span>` +
@@ -2043,6 +2146,7 @@ function renderCompareBar(): void {
       (!isDefaultBranch
         ? `<button class="btn quiet sm" data-action="git-merge-main"${isGitClosing ? ' disabled' : ''} title="${t(loc, 'ed.syncMergeBtn', { branch: defBr })}">${icon('gitMerge', 12)}${L(`合入 ${escapeHtml(defBr)}`, `Merge → ${escapeHtml(defBr)}`)}</button>`
         : '') +
+      clBtnHtml +
       `<button class="btn sm sync-trigger" data-action="open-sync-modal" title="${L('可选：绑定 Overleaf 或任意自建 Overleaf CE 项目链接进行先拉后推安全同步', 'Optional: bind Overleaf or any self-hosted Overleaf CE project URL for pull-before-push sync')}">${icon('cloudUpload', 12)}${doc.remoteBinding ? L('同步线上', 'Cloud Sync') : L('线上同步', 'Overleaf Sync')}</button>`
 
   compareBarHostEl.hidden = false
@@ -2066,6 +2170,147 @@ function renderCompareBar(): void {
     `</div>` +
     `</div>` +
     `<div class="compare-right">${closeoutTools}</div>`
+}
+
+function openChangelogModal(): void {
+  if (!currentDoc) return
+  showChangelogModal = true
+  changelogPathDraft = currentDoc.changelogSource?.mode === 'bound'
+    ? (currentDoc.changelogSource.bindingPath ?? '')
+    : ''
+  renderChangelogModal()
+}
+
+function renderChangelogModal(): void {
+  if (!changelogModalHostEl) return
+  if (!showChangelogModal || !currentDoc) {
+    changelogModalHostEl.hidden = true
+    changelogModalHostEl.innerHTML = ''
+    return
+  }
+  const loc = uiLocale()
+  const doc = currentDoc
+  const src = doc.changelogSource ?? { mode: 'none' as const, bindingPath: null, loadedFiles: [] }
+
+  const desc =
+    src.mode === 'bound'
+      ? t(loc, 'ed.changelogBoundDesc', { branch: doc.branch })
+      : src.mode === 'repo-standard'
+        ? t(loc, 'ed.changelogRepoStdDesc')
+        : t(loc, 'ed.changelogNoneDesc')
+
+  const statusBox =
+    `<div class="cl-status-box">` +
+    `<div>${escapeHtml(desc)}</div>` +
+    (src.bindingPath ? `<div class="cl-status-path">${escapeHtml(src.bindingPath)}</div>` : '') +
+    (src.error ? `<div class="sync-warn">${escapeHtml(src.error)}</div>` : '') +
+    `</div>`
+
+  const filesHtml =
+    src.loadedFiles.length > 0
+      ? `<div><div class="inline-edit-hint" style="margin-bottom:6px">${t(loc, 'ed.changelogLoadedFiles', { count: src.loadedFiles.length })}</div>` +
+        `<ul class="cl-file-list">` +
+        src.loadedFiles
+          .map(
+            (f) =>
+              `<li><span class="cl-file-name" title="${escapeHtml(f.path)}">${escapeHtml(f.name)}</span>` +
+              `<span class="cl-file-meta">${f.iterationTag ? `<span class="tag-pill neutral">${escapeHtml(f.iterationTag)}</span>` : ''}<span>${f.itemCount} ${L('条', 'items')}</span></span></li>`
+          )
+          .join('') +
+        `</ul></div>`
+      : ''
+
+  const formatExample = [
+    '| ID | Location | Summary / Rationale |',
+    '| :--- | :--- | :--- |',
+    '| `C01` | `main.tex:L42-48` | Clarify radial scaling factor |',
+    '| `C02` | `figures/fig2.pdf` | Replace Fig. 2 with inset panel |'
+  ].join('\n')
+
+  changelogModalHostEl.hidden = false
+  changelogModalHostEl.innerHTML =
+    `<div class="sync-modal cl-modal" role="dialog" aria-label="${escapeHtml(t(loc, 'ed.changelogModalTitle'))}">` +
+    `<div class="sync-modal-head"><strong>${icon('file', 15)}${t(loc, 'ed.changelogModalTitle')} · <code>${escapeHtml(doc.branch)}</code></strong>${iconBtn('x', t(loc, 'app.close'), 'data-action="close-changelog-modal"')}</div>` +
+    `<div class="sync-modal-body">` +
+    statusBox +
+    filesHtml +
+    `<div class="cl-pick-row">` +
+    `<button class="btn sm" data-action="bind-changelog-file"${changelogBusy ? ' disabled' : ''}>${icon('file', 12)}${t(loc, 'ed.changelogPickFile')}</button>` +
+    `<button class="btn sm" data-action="bind-changelog-dir"${changelogBusy ? ' disabled' : ''}>${icon('layers', 12)}${t(loc, 'ed.changelogPickDir')}</button>` +
+    (src.mode === 'bound'
+      ? `<button class="btn quiet sm" data-action="clear-changelog-binding"${changelogBusy ? ' disabled' : ''}>${t(loc, 'ed.changelogUnbind')}</button>`
+      : '') +
+    `</div>` +
+    `<div class="cl-manual-row">` +
+    `<input type="text" class="sync-input" data-changelog-path-input value="${escapeHtml(changelogPathDraft)}" placeholder="${escapeHtml(t(loc, 'ed.changelogManualPlaceholder'))}" />` +
+    `<button class="btn primary sm" data-action="bind-changelog-manual"${changelogBusy ? ' disabled' : ''}>${changelogBusy ? t(loc, 'app.loading') : t(loc, 'ed.changelogManualBind')}</button>` +
+    `</div>` +
+    `<details class="cl-format-hint"><summary>${t(loc, 'ed.changelogFormatHint')}</summary>` +
+    `<pre class="cl-format-pre">${escapeHtml(formatExample)}</pre>` +
+    `<div class="inline-edit-hint" style="margin-top:6px">${L('也支持仓库根目录放 REVISION_CHANGELOG.md 自动识别，或 3~6 列中英文追踪表 / 多轮增量表自动合并。', 'You can also place REVISION_CHANGELOG.md in the repo root for zero-config auto-detection, or bind a folder of multi-pass changelogs.')}</div>` +
+    `</details>` +
+    `</div>` +
+    `<div class="sync-modal-foot"><span></span><button class="btn quiet" data-action="close-changelog-modal">${t(loc, 'app.close')}</button></div>` +
+    `</div>`
+}
+
+async function submitChangelogBinding(opts: { path?: string; pickKind?: 'file' | 'dir' }): Promise<void> {
+  if (!currentDoc || changelogBusy) return
+  changelogBusy = true
+  renderChangelogModal()
+  try {
+    const res = await orca.plugin.request('studio.bindChangelog', {
+      worktreePath: currentDoc.worktreePath,
+      targetBranch: currentDoc.branch,
+      ...opts
+    })
+    if (res.cancelled) return
+    if (!res.ok || !res.document) {
+      showToast(`${L('绑定修改日志失败：', 'Failed to bind changelog: ')}${res.error || ''}`, 'error')
+      return
+    }
+    applyCommentDrafts(res.document)
+    currentDoc = res.document
+    changelogPathDraft = currentDoc.changelogSource?.bindingPath ?? ''
+    render()
+    renderChangelogModal()
+    const cnt = currentDoc.changelogSource?.loadedFiles?.length ?? 0
+    showToast(
+      cnt > 0
+        ? L(`已加载 ${cnt} 份修改日志并更新展开理由。`, `Loaded ${cnt} changelog file(s) and updated rationales.`)
+        : L('已绑定路径，但未在其中解析到 Markdown 修改日志条目。', 'Path bound, but no Markdown changelog entries were found.')
+    )
+  } catch (err) {
+    showToast(`${L('绑定修改日志失败：', 'Failed to bind changelog: ')}${err instanceof Error ? err.message : String(err)}`, 'error')
+  } finally {
+    changelogBusy = false
+    renderChangelogModal()
+  }
+}
+
+async function clearChangelogBindingAction(): Promise<void> {
+  if (!currentDoc || changelogBusy) return
+  changelogBusy = true
+  renderChangelogModal()
+  try {
+    const res = await orca.plugin.request('studio.clearChangelogBinding', {
+      worktreePath: currentDoc.worktreePath,
+      targetBranch: currentDoc.branch
+    })
+    if (!res.ok || !res.document) {
+      showToast(`${L('解绑失败：', 'Failed to unbind: ')}${res.error || ''}`, 'error')
+      return
+    }
+    applyCommentDrafts(res.document)
+    currentDoc = res.document
+    changelogPathDraft = ''
+    render()
+    renderChangelogModal()
+    showToast(L('已解除当前分支的修改日志绑定。', 'Unbound changelog for this branch.'))
+  } finally {
+    changelogBusy = false
+    renderChangelogModal()
+  }
 }
 
 function hydratePlatformDraft(platformId: string): void {
@@ -3096,6 +3341,31 @@ async function handleAction(el: HTMLElement): Promise<void> {
       }
       return
     }
+    case 'open-changelog-modal':
+      openChangelogModal()
+      return
+    case 'close-changelog-modal':
+      showChangelogModal = false
+      renderChangelogModal()
+      return
+    case 'bind-changelog-file':
+      await submitChangelogBinding({ pickKind: 'file' })
+      return
+    case 'bind-changelog-dir':
+      await submitChangelogBinding({ pickKind: 'dir' })
+      return
+    case 'bind-changelog-manual': {
+      const p = changelogPathDraft.trim()
+      if (!p) {
+        showToast(L('请先输入或粘贴本地路径。', 'Please enter a local path first.'), 'error')
+        return
+      }
+      await submitChangelogBinding({ path: p })
+      return
+    }
+    case 'clear-changelog-binding':
+      await clearChangelogBindingAction()
+      return
     case 'open-sync-modal':
       await openSyncModal()
       return
@@ -3499,6 +3769,16 @@ async function boot(): Promise<void> {
     ) {
       closeCompareMenu()
     }
+    if (showChangelogModal && target === changelogModalHostEl) {
+      showChangelogModal = false
+      renderChangelogModal()
+      return
+    }
+    if (showSyncModal && target === syncModalHostEl) {
+      showSyncModal = false
+      renderSyncModal()
+      return
+    }
 
     // Highlighter marks on the original text open their comments
     const markEl = target.closest('mark[data-cmt]') as HTMLElement | null
@@ -3573,6 +3853,10 @@ async function boot(): Promise<void> {
     }
     if (target instanceof HTMLInputElement && target.hasAttribute('data-custom-base-input')) {
       customBaseInputDraft = target.value
+      return
+    }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-changelog-path-input')) {
+      changelogPathDraft = target.value
       return
     }
     if (target instanceof HTMLInputElement && target.hasAttribute('data-sync-project-url')) {
@@ -3692,6 +3976,22 @@ async function boot(): Promise<void> {
     if (ev.key === 'Escape' && openCompareMenu) {
       ev.preventDefault()
       closeCompareMenu()
+      return
+    }
+
+    if (ev.key === 'Escape' && showChangelogModal) {
+      ev.preventDefault()
+      showChangelogModal = false
+      renderChangelogModal()
+      return
+    }
+
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-changelog-path-input')) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault()
+        const p = changelogPathDraft.trim()
+        if (p) void submitChangelogBinding({ path: p })
+      }
       return
     }
 

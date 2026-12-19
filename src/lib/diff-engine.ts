@@ -1,4 +1,11 @@
-import type { FeedbackMeta, HunkSourceKind, ReviewHunk, WordDiffSegment } from '../types'
+import type {
+  AppliedAiNote,
+  FeedbackMeta,
+  HunkSourceKind,
+  ReviewHunk,
+  ReviewImageChange,
+  WordDiffSegment
+} from '../types'
 
 export type RawDiffHunk = {
   file: string
@@ -334,145 +341,619 @@ export function computeWordDiff(oldText: string, newText: string): WordDiffSegme
   return lcsDiffTokens(tokenizeLatex(oldText), tokenizeLatex(newText))
 }
 
+export type ParsedDecisionEntry = {
+  id: string
+  tag: string
+  detail: string
+  defaultHandling: string
+  overrideHint: string
+}
+
+export type ParsedTableItem = {
+  id: string
+  author: string
+  source: string
+  status: string
+  spanRaw: string
+  fileHint: string | null
+  imageHints?: string[]
+  lineRanges: { start: number; end: number }[]
+  rationale: string
+  origin?: 'changelog' | 'changelog-delta'
+  iterationTag?: string
+}
+
 export type ParsedChangelog = {
   round: string
   iterationTag: string
   baseCommit: string | null
   draftCommit: string | null
   defaultTexFile: string | null
-  decisions: Map<
-    string,
-    {
-      id: string
-      tag: string
-      detail: string
-      defaultHandling: string
-      overrideHint: string
-    }
-  >
-  tableItems: {
-    id: string
-    author: string
-    source: string
-    status: string
-    spanRaw: string
-    fileHint: string | null
-    lineRanges: { start: number; end: number }[]
-    rationale: string
-  }[]
+  decisions: Map<string, ParsedDecisionEntry>
+  hasDecisionSection?: boolean
+  decisionsAllClosed?: boolean
+  openDecisionIds?: Set<string>
+  tableItems: ParsedTableItem[]
+  deltaItems?: ParsedTableItem[]
   verifyWithAdvisor: string[]
 }
 
-export function parseLineRanges(spanRaw: string): { start: number; end: number }[] {
-  const ranges: { start: number; end: number }[] = []
-  const re = /L(\d+)(?:\s*[–—-]\s*L?(\d+))?/g
+export type GitCommitMeta = {
+  sha: string
+  shortSha: string
+  subject: string
+  body: string
+  author: string
+  date: string
+  timestamp: number
+}
+
+export type DiffProvenanceMap = {
+  commitsByHunkKey: Map<string, GitCommitMeta[]>
+  uncommittedHunkKeys: Set<string>
+  commitsByImageFile: Map<string, GitCommitMeta[]>
+  uncommittedImageFiles: Set<string>
+  latestChangelogTimestamp?: number | null
+}
+
+const IMAGE_PATH_RE = /([A-Za-z0-9_./-]+\.(?:pdf|png|jpe?g|svg|eps|webp|gif))/gi
+const TEX_PATH_RE = /([A-Za-z0-9_./-]+\.(?:tex|bib|sty|cls|bst|tikz|ltx|dtx))/gi
+
+function extractFileAndImageHints(
+  raw: string,
+  fallbackTexFile: string | null
+): { fileHint: string | null; imageHints: string[] } {
+  const imageSet = new Set<string>()
   let m: RegExpExecArray | null
-  while ((m = re.exec(spanRaw)) !== null) {
-    const start = Number(m[1])
-    const end = m[2] ? Number(m[2]) : start
-    if (!Number.isNaN(start) && !Number.isNaN(end)) {
-      ranges.push({ start: Math.min(start, end), end: Math.max(start, end) })
+  IMAGE_PATH_RE.lastIndex = 0
+  while ((m = IMAGE_PATH_RE.exec(raw)) !== null) {
+    imageSet.add(m[1].replace(/\\/g, '/').replace(/^\.\//, ''))
+  }
+  let fileHint: string | null = null
+  TEX_PATH_RE.lastIndex = 0
+  const texMatch = TEX_PATH_RE.exec(raw)
+  if (texMatch) {
+    fileHint = texMatch[1].replace(/\\/g, '/').replace(/^\.\//, '')
+  } else {
+    fileHint = fallbackTexFile
+  }
+  return { fileHint, imageHints: [...imageSet] }
+}
+
+export function parseLineRanges(
+  spanRaw: string,
+  allowBareNumbers = false
+): { start: number; end: number }[] {
+  const ranges: { start: number; end: number }[] = []
+  const seen = new Set<string>()
+  const push = (a: number, b: number) => {
+    if (Number.isNaN(a) || Number.isNaN(b) || a <= 0 || b <= 0) return
+    const start = Math.min(a, b)
+    const end = Math.max(a, b)
+    const key = `${start}-${end}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      ranges.push({ start, end })
     }
   }
+
+  // Pattern 1: L302, L307–313, L522-L525
+  const reL = /\bL(\d+)(?:\s*[–—-]\s*L?(\d+))?/g
+  let m: RegExpExecArray | null
+  while ((m = reL.exec(spanRaw)) !== null) {
+    push(Number(m[1]), m[2] ? Number(m[2]) : Number(m[1]))
+  }
+
+  // Pattern 2: file.tex:42 or file.tex:42-55
+  const reColon = /\.(?:tex|bib|sty|cls|tikz|ltx):(\d+)(?:\s*[–—-]\s*(\d+))?/gi
+  while ((m = reColon.exec(spanRaw)) !== null) {
+    push(Number(m[1]), m[2] ? Number(m[2]) : Number(m[1]))
+  }
+
+  // Pattern 3: line 42, lines 42-55
+  const reWord = /\blines?\s+(\d+)(?:\s*[–—-]\s*(\d+))?/gi
+  while ((m = reWord.exec(spanRaw)) !== null) {
+    push(Number(m[1]), m[2] ? Number(m[2]) : Number(m[1]))
+  }
+
+  // Pattern 4: bare numeric ranges like "42-55" or "42, 88" in a dedicated line column
+  if (allowBareNumbers && ranges.length === 0) {
+    const cleaned = spanRaw.replace(/`/g, '').trim()
+    if (/^\d+(?:\s*[–—-]\s*\d+)?(?:\s*[,;]\s*\d+(?:\s*[–—-]\s*\d+)?)*$/.test(cleaned)) {
+      const reBare = /(\d+)(?:\s*[–—-]\s*(\d+))?/g
+      while ((m = reBare.exec(cleaned)) !== null) {
+        push(Number(m[1]), m[2] ? Number(m[2]) : Number(m[1]))
+      }
+    }
+  }
+
   return ranges
 }
 
-export function parseChangelogMarkdown(md: string): ParsedChangelog {
+function splitMarkdownRow(line: string): string[] {
+  const trimmed = line.trim()
+  const inner = trimmed.slice(trimmed.startsWith('|') ? 1 : 0, trimmed.endsWith('|') ? -1 : undefined)
+  return inner.split('|').map((c) => c.trim())
+}
+
+function isMarkdownTableSep(line: string): boolean {
+  const trimmed = line.trim()
+  if (!trimmed.includes('|')) return false
+  const cells = splitMarkdownRow(trimmed)
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c))
+}
+
+function extractMarkdownTables(text: string): { headers: string[]; rows: string[][] }[] {
+  const lines = text.split('\n')
+  const tables: { headers: string[]; rows: string[][] }[] = []
+  let i = 0
+  while (i < lines.length - 1) {
+    const cur = lines[i].trim()
+    const next = lines[i + 1]?.trim() ?? ''
+    if (cur.includes('|') && isMarkdownTableSep(next)) {
+      const headers = splitMarkdownRow(cur)
+      const rows: string[][] = []
+      i += 2
+      while (i < lines.length) {
+        const rowLine = lines[i].trim()
+        if (!rowLine || !rowLine.includes('|')) break
+        rows.push(splitMarkdownRow(rowLine))
+        i += 1
+      }
+      if (headers.length >= 2 && rows.length > 0) {
+        tables.push({ headers, rows })
+      }
+      continue
+    }
+    i += 1
+  }
+  return tables
+}
+
+function extractIdToken(cell: string): string | null {
+  const cleaned = cell.replace(/\*\*/g, '').trim()
+  // Prefer structured review IDs like R1-C01, R1-C13a, C01, REV-1, F01, #12
+  const structured =
+    /`((?:R\d+-[A-Za-z]\d+[a-z]?|[A-Za-z]{1,6}[-_.]?\d+[a-z]?|#\d+))`/.exec(cleaned) ||
+    /\b(R\d+-[A-Za-z]\d+[a-z]?)\b/.exec(cleaned) ||
+    /^`([^`\s]{1,24})`$/.exec(cleaned) ||
+    /^([A-Za-z][A-Za-z0-9._-]{0,20}|#\d+)$/.exec(cleaned)
+  return structured ? structured[1].trim() : null
+}
+
+function extractAllIdsFromText(text: string): string[] {
+  const ids: string[] = []
+  const seen = new Set<string>()
+  const re = /`(R\d+-[A-Za-z]\d+[a-z]?|[A-Za-z]{1,6}[-_]\d+[a-z]?|C\d+[a-z]?|#\d+)`/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) {
+    if (!seen.has(m[1])) {
+      seen.add(m[1])
+      ids.push(m[1])
+    }
+  }
+  return ids
+}
+
+function inferIterationFromFilename(filename?: string): string | null {
+  if (!filename) return null
+  const base = filename.replace(/^.*[\\/]/, '')
+  const m = /\b(R\d+(?:\.\d+)?|v\d+(?:\.\d+)?)\b/i.exec(base)
+  return m ? m[1] : null
+}
+
+export function naturalCompareNames(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
+}
+
+export function parseChangelogMarkdown(md: string, hintFilename?: string): ParsedChangelog {
+  const inferredIter = inferIterationFromFilename(hintFilename)
   const result: ParsedChangelog = {
-    round: 'R1',
-    iterationTag: 'R1.1',
+    round: inferredIter ? inferredIter.split('.')[0] : 'R1',
+    iterationTag: inferredIter || 'R1.1',
     baseCommit: null,
     draftCommit: null,
     defaultTexFile: null,
     decisions: new Map(),
+    hasDecisionSection: false,
+    decisionsAllClosed: false,
+    openDecisionIds: new Set(),
     tableItems: [],
+    deltaItems: [],
     verifyWithAdvisor: []
   }
   if (!md) return result
 
-  const iterMatch = /# Revision Change Log\s*[—-]\s*(R\d+(?:\.\d+)?)/i.exec(md)
+  const iterMatch =
+    /#\s*(?:Revision\s*)?Change\s*Log\s*[—–-]\s*([A-Za-z0-9._-]+)/i.exec(md) ||
+    /\*\*Round\s*\/\s*Iteration\*\*:\s*`([^`]+)`/i.exec(md)
   if (iterMatch) {
-    result.iterationTag = iterMatch[1]
-    result.round = iterMatch[1].split('.')[0]
+    result.iterationTag = iterMatch[1].trim()
+    result.round = result.iterationTag.split('.')[0]
   }
-  const baseMatch = /\*\*Base Commit(?:\s*\([^)]*\))?\*\*:\s*`([0-9a-f]{7,40})`/i.exec(md)
+  const baseMatch = /\*\*Base\s*Commit(?:\s*\([^)]*\))?\*\*:\s*`([0-9a-f]{7,40})`/i.exec(md)
   if (baseMatch) result.baseCommit = baseMatch[1]
-  const draftMatch = /\*\*(?:Draft|Current)\s*(?:Commit|Snapshot)(?:\s*\([^)]*\))?\*\*:\s*`([0-9a-f]{7,40})`/i.exec(md)
+  const draftMatch =
+    /\*\*(?:Draft|Current|Final)\s*(?:Commit|Snapshot)(?:\s*\([^)]*\))?\*\*:\s*`([0-9a-f]{7,40})`/i.exec(md)
   if (draftMatch) result.draftCommit = draftMatch[1]
 
-  // Split by ## headings
+  // Split by ## headings (also handle files with no ## headings by keeping whole text)
   const sections = md.split(/\n(?=##\s)/)
   for (const sec of sections) {
     const firstLine = sec.split('\n')[0] || ''
 
-    // Section 1: Consolidated Decision Digest
-    if (/##\s*1\./.test(firstLine) || /Decision Digest/i.test(firstLine)) {
-      const blocks = sec.split(/\n(?=\d+\.\s+\*\*`R\d+-C)/)
+    // Decision Digest / Open Decisions section
+    if (
+      /##\s*1\./.test(firstLine) ||
+      /Decision\s*Digest|Open\s*Decisions?|Pending\s*Decisions?|待拍板|集中待拍板/i.test(firstLine)
+    ) {
+      result.hasDecisionSection = true
+      if (
+        /本轮无新增争议项|无新增争议|全部闭环|no\s+new\s+(?:conflicts|decisions|disputes)|no\s+open\s+decisions|all\s+(?:items|decisions)\s+(?:resolved|closed)/i.test(
+          sec
+        )
+      ) {
+        result.decisionsAllClosed = true
+      }
+
+      // Rich numbered or top-level bullet decision blocks (never split indented sub-bullets like `   - **详情**`)
+      const blocks = sec.split(/\n(?=(?: {0,2}\d+\.\s+|-\s+)\*\*)/)
       for (const blk of blocks.slice(1)) {
-        const idMatches = [...blk.matchAll(/`(R\d+-[CA]\d+[a-z]?)`/g)].map((x) => x[1])
-        const tagMatch = /\[([^\]]+)\]/.exec(blk.split('\n')[0] || '')
-        const detailMatch = /-\s*\*\*(?:冲突\/张力详情|详情)\*\*[:：]\s*(.+)/.exec(blk)
-        const defMatch = /-\s*\*\*本轮默认处理\*\*[:：]\s*(.+)/.exec(blk)
-        const ovMatch = /-\s*\*\*如需改判\*\*[:：]\s*(.+)/.exec(blk)
-        const primaryIds = idMatches.length > 0 ? idMatches.slice(0, 2) : []
+        const headerLine = blk.split('\n')[0] || ''
+        const idMatches = extractAllIdsFromText(headerLine)
+        // Capture optional advisor/collaborator talking points inside Section 1
+        if (
+          idMatches.length === 0 &&
+          /与导师沟通|可选看点|follow-?up|verify\s+with|advisor\s+check/i.test(headerLine)
+        ) {
+          const cleaned = blk
+            .replace(/^\s*(?:\d+\.|-)\s*/, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+          if (cleaned) result.verifyWithAdvisor.push(cleaned)
+          continue
+        }
+        if (idMatches.length === 0) continue
+
+        const colonIdx = Math.max(headerLine.indexOf('：'), headerLine.indexOf(':'))
+        const headingPrefix = colonIdx >= 0 ? headerLine.slice(0, colonIdx) : headerLine
+        const bracketMatch = /\[([^\]]+)\]/.exec(headerLine)
+        const tagMatch =
+          (bracketMatch && (colonIdx < 0 || bracketMatch.index < colonIdx)
+            ? bracketMatch
+            : null) || /[（(]([^）)]+)[）)]/.exec(headingPrefix)
+        const rawTag = tagMatch ? tagMatch[1].replace(/`/g, '').trim() : ''
+        const cleanedTag = rawTag
+          .replace(new RegExp(`^${idMatches[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[，,\\s—–-]*`), '')
+          .trim()
+        const detailMatch =
+          /-\s*\*\*(?:冲突\/张力详情|详情|Detail|Details|Conflict)\*\*[:：]\s*(.+)/i.exec(blk)
+        const defMatch =
+          /-\s*\*\*(?:本轮默认处理|默认处理|Default(?:\s*handling)?)\*\*[:：]\s*(.+)/i.exec(blk)
+        const ovMatch =
+          /-\s*\*\*(?:如需改判|改判|Override(?:\s*hint)?)\*\*[:：]\s*(.+)/i.exec(blk)
+
+        // Single-line compact decision bullet fallback (e.g. R1.2/R1.3/R1.4)
+        const inlineDetail =
+          !detailMatch && colonIdx >= 0 ? headerLine.slice(colonIdx + 1).trim() : ''
+
+        const primaryIds = idMatches.slice(0, 2)
         for (const id of primaryIds) {
           const baseId = id.replace(/[a-z]$/, '')
-          const entry = {
+          const entry: ParsedDecisionEntry = {
             id,
-            tag: tagMatch ? tagMatch[1].trim() : '待拍板',
-            detail: detailMatch ? detailMatch[1].trim() : '',
+            tag: cleanedTag || '待拍板',
+            detail: detailMatch ? detailMatch[1].trim() : inlineDetail,
             defaultHandling: defMatch ? defMatch[1].trim() : '',
             overrideHint: ovMatch ? ovMatch[1].trim() : ''
           }
           result.decisions.set(id, entry)
+          result.openDecisionIds?.add(id)
           if (baseId !== id && !result.decisions.has(baseId)) {
             result.decisions.set(baseId, entry)
+            result.openDecisionIds?.add(baseId)
           }
         }
       }
     }
 
-    // Section 3: Traceability Table
-    if (/##\s*3\./.test(firstLine) || /Traceability Table/i.test(firstLine)) {
-      const colFileMatch = /Modified Span\s*\(`([^`]+)`\)/i.exec(sec)
-      if (colFileMatch) result.defaultTexFile = colFileMatch[1]
-
-      for (const line of sec.split('\n')) {
+    // Follow-up / Verify with Advisor section
+    if (
+      /##\s*5\./.test(firstLine) ||
+      /Verify\s+with\s+(?:Advisor|Collaborator)|Follow-?up|待复核|导师复核/i.test(firstLine)
+    ) {
+      for (const line of sec.split('\n').slice(1)) {
         const trimmed = line.trim()
-        if (!trimmed.startsWith('|')) continue
-        const cells = trimmed
-          .slice(1, trimmed.endsWith('|') ? -1 : undefined)
-          .split('|')
-          .map((c) => c.trim())
-        if (cells.length < 6) continue
-        const idMatch = /`(R\d+-[CA]\d+[a-z]?)`/.exec(cells[0])
-        if (!idMatch) continue
-        const fileInSpan = /`([^`]+\.tex)(?::[^`]*)?`/.exec(cells[4])
-        result.tableItems.push({
-          id: idMatch[1],
-          author: cells[1],
-          source: cells[2].replace(/`/g, ''),
-          status: cells[3].replace(/`/g, ''),
-          spanRaw: cells[4],
-          fileHint: fileInSpan ? fileInSpan[1] : result.defaultTexFile,
-          lineRanges: parseLineRanges(cells[4]),
-          rationale: cells[5]
-        })
+        if (trimmed.startsWith('- ') || /^\d+\.\s+/.test(trimmed)) {
+          const item = trimmed.replace(/^(?:-\s+|\d+\.\s+)/, '').trim()
+          if (item && !result.verifyWithAdvisor.includes(item)) {
+            result.verifyWithAdvisor.push(item)
+          }
+        }
       }
     }
 
-    // Section 5: Follow-up checklist
-    if (/##\s*5\./.test(firstLine) || /Verify with (?:Advisor|Collaborator)|Follow-?up/i.test(firstLine)) {
-      for (const line of sec.split('\n').slice(1)) {
-        const trimmed = line.trim()
-        if (trimmed.startsWith('- ')) {
-          result.verifyWithAdvisor.push(trimmed.slice(2).trim())
+    // Parse any Markdown tables in this section (full traceability tables AND delta tables)
+    const tables = extractMarkdownTables(sec)
+    for (const tbl of tables) {
+      const headers = tbl.headers
+      let tableDefaultTexFile = result.defaultTexFile
+      for (const h of headers) {
+        const colFileMatch = /\(`([^`]+\.(?:tex|bib|sty|cls|ltx))`\)/i.exec(h)
+        if (colFileMatch) {
+          tableDefaultTexFile = colFileMatch[1].replace(/\\/g, '/').replace(/^\.\//, '')
+          if (!result.defaultTexFile) result.defaultTexFile = tableDefaultTexFile
+        }
+      }
+
+      const findCol = (re: RegExp, exclude = new Set<number>()): number =>
+        headers.findIndex((h, idx) => !exclude.has(idx) && re.test(h))
+
+      const idIdx = findCol(/^(?:id|#|item(?:\s*id)?|ref|编号|条目)$/i)
+      const used = new Set<number>()
+      if (idIdx >= 0) used.add(idIdx)
+      const authorIdx = findCol(/(?:author|reviewer|owner|who|作者|审稿人)/i, used)
+      if (authorIdx >= 0) used.add(authorIdx)
+      const spanIdx = findCol(
+        /(?:target|modified\s*span|span|location|file|line|where|目标|位置|文件|行号|范围)/i,
+        used
+      )
+      if (spanIdx >= 0) used.add(spanIdx)
+      const statusIdx = findCol(/(?:status|state|disposition|状态)/i, used)
+      if (statusIdx >= 0) used.add(statusIdx)
+      const sourceIdx = findCol(/(?:source|anchor|related|origin|来源|关联)/i, used)
+      if (sourceIdx >= 0) used.add(sourceIdx)
+      let summaryIdx = findCol(
+        /(?:summary|rationale|reason|change|description|detail|note|说明|原因|摘要|改动|处理)/i,
+        used
+      )
+      if (summaryIdx < 0 && headers.length >= 3) {
+        const last = headers.length - 1
+        if (!used.has(last)) summaryIdx = last
+      }
+
+      if (summaryIdx < 0) continue
+
+      // Case A: Full traceability / generic item table (has an ID column)
+      if (idIdx >= 0) {
+        for (const cells of tbl.rows) {
+          if (cells.length <= Math.max(idIdx, summaryIdx)) continue
+          const id = extractIdToken(cells[idIdx] || '')
+          if (!id) continue
+          const author = authorIdx >= 0 ? (cells[authorIdx] || '').trim() : ''
+          const source = sourceIdx >= 0 ? (cells[sourceIdx] || '').replace(/`/g, '').trim() : ''
+          const status = statusIdx >= 0 ? (cells[statusIdx] || '').replace(/`/g, '').trim() : 'applied'
+          const spanRaw = spanIdx >= 0 ? (cells[spanIdx] || '').trim() : ''
+          const rationale = (cells[summaryIdx] || '').trim()
+          if (!rationale) continue
+
+          const combinedPathText = `${spanRaw} ${source}`
+          const { fileHint, imageHints } = extractFileAndImageHints(
+            combinedPathText,
+            tableDefaultTexFile
+          )
+          const lineRanges = parseLineRanges(spanRaw, true)
+          if (lineRanges.length === 0 && source) {
+            lineRanges.push(...parseLineRanges(source, false))
+          }
+
+          result.tableItems.push({
+            id,
+            author,
+            source,
+            status,
+            spanRaw,
+            fileHint,
+            ...(imageHints.length > 0 ? { imageHints } : {}),
+            lineRanges,
+            rationale,
+            origin: 'changelog',
+            iterationTag: result.iterationTag
+          })
+        }
+      } else if (spanIdx >= 0) {
+        // Case B: Delta / Target table (e.g. `Target | Related ID / Source | Summary of Change`)
+        for (const cells of tbl.rows) {
+          if (cells.length <= Math.max(spanIdx, summaryIdx)) continue
+          const spanRaw = (cells[spanIdx] || '').trim()
+          const sourceCell = sourceIdx >= 0 ? (cells[sourceIdx] || '').trim() : ''
+          const rationale = (cells[summaryIdx] || '').trim()
+          if (!spanRaw || !rationale) continue
+
+          const relatedIds = extractAllIdsFromText(sourceCell)
+          const id = relatedIds[0] || result.iterationTag || 'Delta'
+          const { fileHint, imageHints } = extractFileAndImageHints(
+            `${spanRaw} ${sourceCell}`,
+            tableDefaultTexFile
+          )
+          const lineRanges = parseLineRanges(spanRaw, true)
+          if (lineRanges.length === 0 && imageHints.length === 0) continue
+
+          result.deltaItems?.push({
+            id,
+            author: authorIdx >= 0 ? (cells[authorIdx] || '').trim() : '',
+            source: sourceCell.replace(/`/g, '').trim() || result.iterationTag,
+            status: statusIdx >= 0 ? (cells[statusIdx] || '').replace(/`/g, '').trim() : 'updated',
+            spanRaw,
+            fileHint,
+            ...(imageHints.length > 0 ? { imageHints } : {}),
+            lineRanges,
+            rationale,
+            origin: 'changelog-delta',
+            iterationTag: result.iterationTag
+          })
         }
       }
     }
   }
 
   return result
+}
+
+export function mergeParsedChangelogs(
+  sources: { name: string; path: string; content: string }[]
+): {
+  parsed: ParsedChangelog
+  loadedFiles: { name: string; path: string; iterationTag?: string; itemCount: number }[]
+} {
+  const empty: ParsedChangelog = {
+    round: 'R1',
+    iterationTag: 'R1.1',
+    baseCommit: null,
+    draftCommit: null,
+    defaultTexFile: null,
+    decisions: new Map(),
+    hasDecisionSection: false,
+    decisionsAllClosed: false,
+    openDecisionIds: new Set(),
+    tableItems: [],
+    deltaItems: [],
+    verifyWithAdvisor: []
+  }
+  if (sources.length === 0) return { parsed: empty, loadedFiles: [] }
+
+  const sorted = [...sources].sort((a, b) => naturalCompareNames(a.name, b.name))
+  const parsedList = sorted.map((s) => ({
+    meta: s,
+    parsed: parseChangelogMarkdown(s.content, s.name)
+  }))
+
+  const loadedFiles = parsedList.map(({ meta, parsed }) => ({
+    name: meta.name,
+    path: meta.path,
+    iterationTag: parsed.iterationTag,
+    itemCount: parsed.tableItems.length + (parsed.deltaItems?.length ?? 0)
+  }))
+
+  if (parsedList.length === 1) {
+    return { parsed: parsedList[0].parsed, loadedFiles }
+  }
+
+  const merged: ParsedChangelog = {
+    round: empty.round,
+    iterationTag: empty.iterationTag,
+    baseCommit: null,
+    draftCommit: null,
+    defaultTexFile: null,
+    decisions: new Map(),
+    hasDecisionSection: false,
+    decisionsAllClosed: false,
+    openDecisionIds: new Set(),
+    tableItems: [],
+    deltaItems: [],
+    verifyWithAdvisor: []
+  }
+
+  const tableById = new Map<string, ParsedTableItem>()
+  const historicalDecisions = new Map<string, ParsedDecisionEntry>()
+  let lastFullTablePassIdx = -1
+
+  for (let i = 0; i < parsedList.length; i += 1) {
+    const p = parsedList[i].parsed
+    if (!merged.baseCommit && p.baseCommit) merged.baseCommit = p.baseCommit
+    if (p.draftCommit) merged.draftCommit = p.draftCommit
+    if (p.defaultTexFile) merged.defaultTexFile = p.defaultTexFile
+    if (p.iterationTag) {
+      merged.iterationTag = p.iterationTag
+      merged.round = p.round
+    }
+
+    if (p.tableItems.length > 0) {
+      lastFullTablePassIdx = i
+      for (const item of p.tableItems) {
+        const prev = tableById.get(item.id)
+        if (!prev) {
+          tableById.set(item.id, { ...item })
+        } else {
+          const mergedImageHints = Array.from(
+            new Set([...(prev.imageHints ?? []), ...(item.imageHints ?? [])])
+          )
+          tableById.set(item.id, {
+            ...prev,
+            ...item,
+            author: item.author || prev.author,
+            source: item.source || prev.source,
+            fileHint: item.fileHint || prev.fileHint,
+            lineRanges: item.lineRanges.length > 0 ? item.lineRanges : prev.lineRanges,
+            ...(mergedImageHints.length > 0 ? { imageHints: mergedImageHints } : {})
+          })
+        }
+      }
+    }
+
+    for (const [k, d] of p.decisions.entries()) {
+      historicalDecisions.set(k, d)
+    }
+  }
+
+  merged.tableItems = [...tableById.values()]
+
+  // Keep all delta items from passes strictly after the latest full traceability table,
+  // plus any image-targeting delta from earlier passes (which carry richer figure details).
+  const seenDeltaKeys = new Set<string>()
+  for (let i = 0; i < parsedList.length; i += 1) {
+    const p = parsedList[i].parsed
+    const deltas = p.deltaItems ?? []
+    for (const d of deltas) {
+      const include =
+        lastFullTablePassIdx < 0 ||
+        i > lastFullTablePassIdx ||
+        (d.imageHints && d.imageHints.length > 0)
+      if (!include) continue
+      const key = `${d.iterationTag ?? ''}::${d.spanRaw}::${d.rationale.slice(0, 48)}`
+      if (seenDeltaKeys.has(key)) continue
+      seenDeltaKeys.add(key)
+      merged.deltaItems?.push({ ...d })
+    }
+  }
+
+  // Smart latest-pass decision resolution:
+  // Inspect the latest pass that contains a Decision Digest section.
+  let latestDecisionPass: ParsedChangelog | null = null
+  for (let i = parsedList.length - 1; i >= 0; i -= 1) {
+    if (parsedList[i].parsed.hasDecisionSection) {
+      latestDecisionPass = parsedList[i].parsed
+      break
+    }
+  }
+  if (latestDecisionPass) {
+    merged.hasDecisionSection = true
+    merged.decisionsAllClosed = Boolean(latestDecisionPass.decisionsAllClosed)
+    for (const [k, d] of latestDecisionPass.decisions.entries()) {
+      const prior = historicalDecisions.get(k)
+      merged.decisions.set(k, {
+        id: d.id,
+        tag: d.tag || prior?.tag || '待拍板',
+        detail: d.detail || prior?.detail || '',
+        defaultHandling: d.defaultHandling || prior?.defaultHandling || '',
+        overrideHint: d.overrideHint || prior?.overrideHint || ''
+      })
+      merged.openDecisionIds?.add(k)
+    }
+  } else {
+    for (const [k, d] of historicalDecisions.entries()) {
+      merged.decisions.set(k, d)
+    }
+  }
+
+  // Follow-up checklist: if latest pass closed decisions, take only latest pass's explicit follow-ups;
+  // otherwise merge unique follow-up items whose referenced IDs aren't closed.
+  const latestPass = parsedList[parsedList.length - 1].parsed
+  if (latestDecisionPass?.decisionsAllClosed) {
+    merged.verifyWithAdvisor = [...latestPass.verifyWithAdvisor]
+  } else {
+    const seenVerify = new Set<string>()
+    for (const { parsed: p } of parsedList) {
+      for (const v of p.verifyWithAdvisor) {
+        if (!seenVerify.has(v)) {
+          seenVerify.add(v)
+          merged.verifyWithAdvisor.push(v)
+        }
+      }
+    }
+  }
+
+  return { parsed: merged, loadedFiles }
 }
 
 function rangesOverlap(
@@ -485,12 +966,39 @@ function rangesOverlap(
   return aStart <= bEnd + margin && bStart <= aEnd + margin
 }
 
+function fileMatchesHint(file: string, hint: string | null): boolean {
+  if (!hint) return true
+  const normFile = file.replace(/\\/g, '/').replace(/^\.\//, '')
+  const normHint = hint.replace(/\\/g, '/').replace(/^\.\//, '')
+  if (normFile === normHint || normFile.endsWith(`/${normHint}`) || normFile.endsWith(normHint)) {
+    return true
+  }
+  const baseFile = normFile.split('/').pop() || normFile
+  const baseHint = normHint.split('/').pop() || normHint
+  return baseFile.toLowerCase() === baseHint.toLowerCase()
+}
+
+function appliedAiNotesToFeedback(notes?: AppliedAiNote[]): FeedbackMeta[] {
+  if (!notes || notes.length === 0) return []
+  return notes.map((n, idx) => ({
+    id: `AI-${idx + 1}`,
+    author: n.runner === 'orca-bot' ? 'Bot' : n.runner,
+    source: n.comment || 'Studio AI Refinement',
+    status: 'applied',
+    rationale: n.rationale || n.comment,
+    needsDecision: false,
+    origin: 'studio-ai',
+    userInstruction: n.comment
+  }))
+}
+
 export function attachMetadataToHunks(
   rawHunks: RawDiffHunk[],
   parsed: ParsedChangelog,
   previousHunks?: Map<string, ReviewHunk>
 ): { hunks: ReviewHunk[]; unmatchedDecisions: FeedbackMeta[] } {
   const matchedDecisionIds = new Set<string>()
+  const deltaItems = parsed.deltaItems ?? []
 
   const hunks: ReviewHunk[] = rawHunks.map((raw, idx) => {
     const hunkId = `H${String(idx + 1).padStart(2, '0')}`
@@ -498,31 +1006,27 @@ export function attachMetadataToHunks(
     const hEnd = raw.newStart + Math.max(1, raw.newLines) - 1
 
     const exactItems = parsed.tableItems.filter((item) => {
-      if (item.fileHint && item.fileHint !== raw.file && !raw.file.endsWith(item.fileHint)) {
-        return false
-      }
+      if (!fileMatchesHint(raw.file, item.fileHint)) return false
       return item.lineRanges.some((r) => rangesOverlap(hStart, hEnd, r.start, r.end, 1))
     })
     const matchedItems =
       exactItems.length > 0
         ? exactItems
         : parsed.tableItems.filter((item) => {
-            if (item.fileHint && item.fileHint !== raw.file && !raw.file.endsWith(item.fileHint)) {
-              return false
-            }
+            if (!fileMatchesHint(raw.file, item.fileHint)) return false
             return item.lineRanges.some((r) => rangesOverlap(hStart, hEnd, r.start, r.end, 6))
           })
+
+    const matchedDeltas = deltaItems.filter((item) => {
+      if (item.lineRanges.length === 0) return false
+      if (!fileMatchesHint(raw.file, item.fileHint)) return false
+      return item.lineRanges.some((r) => rangesOverlap(hStart, hEnd, r.start, r.end, 2))
+    })
 
     const feedbackItems: FeedbackMeta[] = []
     for (const item of matchedItems) {
       // Collect both exact decision (e.g. R1-C06) and sub-decisions (e.g. R1-C13a, R1-C13b)
-      const matchingDecs: {
-        id: string
-        tag: string
-        detail: string
-        defaultHandling: string
-        overrideHint: string
-      }[] = []
+      const matchingDecs: ParsedDecisionEntry[] = []
       const seenDec = new Set<string>()
       for (const [k, d] of parsed.decisions.entries()) {
         if (k === item.id || d.id === item.id || d.id.replace(/[a-z]$/, '') === item.id) {
@@ -557,9 +1061,25 @@ export function attachMetadataToHunks(
         needsDecision: matchingDecs.length > 0,
         decisionTag: primaryDec?.tag,
         decisionDetail: combinedDetail || undefined,
-        defaultHandling: primaryDec?.defaultHandling,
+        defaultHandling: primaryDec?.defaultHandling || undefined,
         overrideHint: combinedOverride || undefined,
-        verifyWithAdvisor: verifyNote || undefined
+        verifyWithAdvisor: verifyNote || undefined,
+        origin: 'changelog',
+        iterationTag: item.iterationTag
+      })
+    }
+
+    for (const d of matchedDeltas) {
+      if (feedbackItems.some((f) => f.rationale === d.rationale)) continue
+      feedbackItems.push({
+        id: d.id,
+        author: d.author,
+        source: d.source,
+        status: d.status,
+        rationale: d.rationale,
+        needsDecision: false,
+        origin: 'changelog-delta',
+        iterationTag: d.iterationTag
       })
     }
 
@@ -584,17 +1104,28 @@ export function attachMetadataToHunks(
       }
     }
 
+    const appliedAiNotes = prev?.appliedAiNotes ? [...prev.appliedAiNotes] : undefined
+    if (appliedAiNotes && appliedAiNotes.length > 0) {
+      feedbackItems.push(...appliedAiNotesToFeedback(appliedAiNotes))
+    }
+
     const contentChangedFromPrev = Boolean(prev && prev.newText !== raw.newText)
     const shouldReopen = Boolean(
       contentChangedFromPrev && (prev?.status === 'accepted' || prev?.status === 'reverted')
     )
     const nextStatus = shouldReopen ? 'pending' : (prev?.status ?? 'pending')
     const reopenedAfterEdit = shouldReopen ? true : (!contentChangedFromPrev ? prev?.reopenedAfterEdit : undefined)
+    const hasChangelog = feedbackItems.some(
+      (f) => !f.origin || f.origin === 'changelog' || f.origin === 'changelog-delta'
+    )
+    const hasAiNote = feedbackItems.some((f) => f.origin === 'studio-ai')
     const sourceKind: HunkSourceKind = raw.isUntracked
       ? 'untracked'
-      : feedbackItems.length > 0
+      : hasChangelog
         ? 'changelog'
-        : 'free-edit'
+        : hasAiNote
+          ? 'studio-ai'
+          : 'free-edit'
 
     return {
       hunkId,
@@ -618,6 +1149,7 @@ export function attachMetadataToHunks(
       botChatBotId: prev?.botChatBotId,
       pdfPageHint: prev?.pdfPageHint,
       sourceKind,
+      ...(appliedAiNotes && appliedAiNotes.length > 0 ? { appliedAiNotes } : {}),
       ...(raw.isNewFile ? { isNewFile: true } : {}),
       ...(raw.isDeletedFile ? { isDeletedFile: true } : {}),
       contentHash,
@@ -645,11 +1177,141 @@ export function attachMetadataToHunks(
       decisionTag: dec.tag,
       decisionDetail: dec.detail,
       defaultHandling: dec.defaultHandling,
-      overrideHint: dec.overrideHint
+      overrideHint: dec.overrideHint,
+      origin: 'changelog'
     })
   }
 
   return { hunks, unmatchedDecisions }
+}
+
+export function attachMetadataToImageChanges(
+  images: ReviewImageChange[],
+  parsed: ParsedChangelog
+): ReviewImageChange[] {
+  const allItems = [...parsed.tableItems, ...(parsed.deltaItems ?? [])]
+  return images.map((img) => {
+    const matched = allItems.filter((item) => {
+      const hints = item.imageHints ?? []
+      if (hints.length === 0) return false
+      return hints.some(
+        (h) => fileMatchesHint(img.file, h) || (img.oldFile ? fileMatchesHint(img.oldFile, h) : false)
+      )
+    })
+
+    const feedbackItems: FeedbackMeta[] = []
+    for (const item of matched) {
+      if (feedbackItems.some((f) => f.rationale === item.rationale)) continue
+      const dec =
+        parsed.decisions.get(item.id) ||
+        parsed.decisions.get(item.id.replace(/[a-z]$/, ''))
+      feedbackItems.push({
+        id: item.id,
+        author: item.author,
+        source: item.source,
+        status: item.status,
+        rationale: item.rationale,
+        needsDecision: Boolean(dec),
+        decisionTag: dec?.tag,
+        decisionDetail: dec?.detail || undefined,
+        defaultHandling: dec?.defaultHandling || undefined,
+        overrideHint: dec?.overrideHint || undefined,
+        origin: item.origin ?? 'changelog',
+        iterationTag: item.iterationTag
+      })
+    }
+
+    return {
+      ...img,
+      ...(feedbackItems.length > 0 ? { feedbackItems } : {}),
+      ...(feedbackItems.some((f) => f.needsDecision) ? { needsDecision: true } : {})
+    }
+  })
+}
+
+function commitToFeedbackMeta(c: GitCommitMeta): FeedbackMeta {
+  const bodyClean = c.body.trim()
+  const rationale = bodyClean ? `${c.subject}\n${bodyClean}` : c.subject
+  return {
+    id: c.shortSha,
+    author: c.author,
+    source: `git commit ${c.shortSha}`,
+    status: 'committed',
+    rationale,
+    needsDecision: false,
+    origin: 'git-commit',
+    commitSha: c.shortSha,
+    commitDate: c.date
+  }
+}
+
+/**
+ * Layer-3 fusion: attach Git commit provenance as fallback when no changelog item covers a hunk/image,
+ * OR as a supplement when a commit occurred strictly after the latest changelog snapshot.
+ */
+export function mergeGitProvenance(
+  hunks: ReviewHunk[],
+  images: ReviewImageChange[],
+  provenance: DiffProvenanceMap
+): { hunks: ReviewHunk[]; images: ReviewImageChange[] } {
+  const cutoffTs = provenance.latestChangelogTimestamp ?? null
+
+  const nextHunks = hunks.map((h) => {
+    const key = `${h.file}::${h.newStart}::${h.newLines}`
+    const hasUncommitted = provenance.uncommittedHunkKeys.has(key)
+    const commits = provenance.commitsByHunkKey.get(key) ?? []
+    const hasChangelog = h.feedbackItems.some(
+      (f) => !f.origin || f.origin === 'changelog' || f.origin === 'changelog-delta'
+    )
+
+    const eligibleCommits = hasChangelog
+      ? cutoffTs
+        ? commits.filter((c) => c.timestamp > cutoffTs)
+        : []
+      : commits
+
+    const extraFeedback = eligibleCommits.slice(0, 3).map(commitToFeedbackMeta)
+    const combinedFeedback =
+      extraFeedback.length > 0 ? [...h.feedbackItems, ...extraFeedback] : h.feedbackItems
+
+    let nextSourceKind = h.sourceKind
+    if (nextSourceKind === 'free-edit' && extraFeedback.length > 0) {
+      nextSourceKind = 'git-commit'
+    }
+
+    return {
+      ...h,
+      feedbackItems: combinedFeedback,
+      sourceKind: nextSourceKind,
+      ...(hasUncommitted ? { hasUncommittedChanges: true } : {})
+    }
+  })
+
+  const nextImages = images.map((im) => {
+    const hasUncommitted = provenance.uncommittedImageFiles.has(im.file)
+    const commits = provenance.commitsByImageFile.get(im.file) ?? []
+    const existing = im.feedbackItems ?? []
+    const hasChangelog = existing.some(
+      (f) => !f.origin || f.origin === 'changelog' || f.origin === 'changelog-delta'
+    )
+    const eligibleCommits = hasChangelog
+      ? cutoffTs
+        ? commits.filter((c) => c.timestamp > cutoffTs)
+        : []
+      : commits
+
+    const extraFeedback = eligibleCommits.slice(0, 2).map(commitToFeedbackMeta)
+    const combinedFeedback =
+      extraFeedback.length > 0 ? [...existing, ...extraFeedback] : existing
+
+    return {
+      ...im,
+      ...(combinedFeedback.length > 0 ? { feedbackItems: combinedFeedback } : {}),
+      ...(hasUncommitted ? { hasUncommittedChanges: true } : {})
+    }
+  })
+
+  return { hunks: nextHunks, images: nextImages }
 }
 
 export type HunkPatch = {

@@ -78,6 +78,25 @@ orca plugin install Chocologism/latex-revise-studio --approve <fingerprint>
 
 ---
 
+## 三层渐进式修改理由与 `REVISION_CHANGELOG.md`
+
+每张文字 diff 卡片与图片变更卡片都支持可折叠展开的修改理由条，由三层数据自动融合提供：
+
+1. **可选 Markdown 修改日志（按分支绑定或仓库内自动识别）**：自动识别仓库内的 `REVISION_CHANGELOG.md`、`CHANGELOG_REVISION.md` 或 `.latex-revise/changelog.md`；也可在对比栏点击 **「修改日志」** 为当前分支绑定任意外部 `.md` 文件或包含多轮日志的文件夹（自动按时间线合并完整追踪表与增量变更表，同时挂载到文字改动与图片变更卡片，并智能消解已闭环的「待拍板」提醒）。
+2. **审阅台 AI 精修理由留存**：在审阅台内采纳的 AI 修改提案会自动把修改指令与理由留存在该卡片的展开历史中。
+3. **Git 提交记录自动兜底**：未被修改日志覆盖、或在最新日志快照之后产生的新提交，会自动提取对应 `base..HEAD` 的 Git commit 说明作为兜底，零配置开箱即用。
+
+最小可用的 `REVISION_CHANGELOG.md` 示例（兼容中英文 3~6 列 Markdown 表格及多轮增量表）：
+
+```markdown
+| ID | Location | Summary / Rationale |
+| :--- | :--- | :--- |
+| `C01` | `main.tex:L42-48` | 澄清径向标度因子以回应审稿人 1 |
+| `C02` | `figures/fig2.pdf` | 替换图 2 为带广角插图的新版 PDF |
+```
+
+---
+
 ## 插件设置
 
 在 **Orca Settings → Plugins → LaTeX Revise Studio** 中配置（大部分也可直接在侧边栏切换）：
@@ -101,7 +120,7 @@ orca plugin validate .
 # 检查侧边栏面板场景与宽屏编辑器资源加载
 orca plugin check .
 
-# 运行完整单元测试（10 个测试文件，33 项测试）
+# 运行完整单元测试（11 个测试文件，38 项测试）
 LATEX_REVISE_STUDIO_SKIP_CLI_OPEN=1 orca plugin test .
 
 # 以开发模式挂载到本机 Orca

@@ -78,6 +78,25 @@ Open **Settings → Plugins → Install from GitHub**, enter `Chocologism/latex-
 
 ---
 
+## Progressive-Disclosure Modification Rationales
+
+Every text diff card and figure change card supports a collapsible rationale bar backed by three automatic layers:
+
+1. **Optional Markdown Changelog (per branch or in-repo)** — Auto-detects `REVISION_CHANGELOG.md`, `CHANGELOG_REVISION.md`, or `.latex-revise/changelog.md` inside the repository, or click **Changelog** on the compare bar to bind any external `.md` file or multi-pass changelog folder for the current branch (merged chronologically across passes, including delta tables for `.tex` spans and replaced figures).
+2. **Applied Studio AI Rationales** — AI proposals applied inside the studio automatically persist their rationale and prompt history on the corresponding card.
+3. **Git Commit Fallback** — Changes not covered by a changelog (or committed after the latest changelog snapshot) automatically display their matching `base..HEAD` Git commit message.
+
+Minimal `REVISION_CHANGELOG.md` table format (3–6 columns, English or Chinese headers supported):
+
+```markdown
+| ID | Location | Summary / Rationale |
+| :--- | :--- | :--- |
+| `C01` | `main.tex:L42-48` | Clarify radial scaling factor in response to Reviewer 1 |
+| `C02` | `figures/fig2.pdf` | Replace Fig. 2 with wide-field inset panel |
+```
+
+---
+
 ## Settings
 
 Configured in **Orca Settings → Plugins → LaTeX Revise Studio** (most can also be switched directly from the sidebar):
@@ -114,7 +133,7 @@ orca plugin validate .
 # Run UI scenario and custom editor checks
 orca plugin check .
 
-# Run the full test suite (33 tests across 10 files)
+# Run the full test suite (38 tests across 11 files)
 LATEX_REVISE_STUDIO_SKIP_CLI_OPEN=1 orca plugin test .
 
 # Load locally in Orca dev mode

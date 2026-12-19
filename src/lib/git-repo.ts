@@ -8,10 +8,18 @@ import type {
   NonGitFolderHint,
   OtherFileChange,
   PaperBranchInfo,
+  ReviewHunk,
   ReviewImageChange,
   TexImageRef
 } from '../types'
-import { buildUntrackedFileHunk, hashText, parseUnifiedDiff, type RawDiffHunk } from './diff-engine'
+import {
+  buildUntrackedFileHunk,
+  hashText,
+  parseUnifiedDiff,
+  type DiffProvenanceMap,
+  type GitCommitMeta,
+  type RawDiffHunk
+} from './diff-engine'
 
 const execFileAsync = promisify(execFile)
 
@@ -1058,4 +1066,291 @@ export async function createWorktreeForBranch(
 
   await runGit(absRoot, ['worktree', 'add', candidate, branchName], 30_000)
   return { worktreePath: path.resolve(candidate), alreadyExisted: false }
+}
+
+const ZERO_SHA = '0000000000000000000000000000000000000000'
+
+function parseBlamePorcelainLineMap(stdout: string): Map<number, string> {
+  const lineToSha = new Map<number, string>()
+  let expectingHeader = true
+  for (const line of stdout.split('\n')) {
+    if (expectingHeader) {
+      const m = /^([0-9a-f]{40})\s+\d+\s+(\d+)(?:\s+\d+)?$/.exec(line)
+      if (m) {
+        lineToSha.set(Number(m[2]), m[1])
+        expectingHeader = false
+      }
+    } else if (line.startsWith('\t')) {
+      expectingHeader = true
+    }
+  }
+  return lineToSha
+}
+
+/**
+ * Collect per-hunk & per-image Git commit provenance and working-tree uncommitted status
+ * over `baseCommit..targetRef` (and working tree when writable).
+ */
+export async function collectProvenanceForDiff(opts: {
+  cwd: string
+  baseCommit: string
+  targetRef: string
+  isReadOnly: boolean
+  hunks: Pick<ReviewHunk, 'file' | 'newStart' | 'newLines' | 'isDeletedFile' | 'sourceKind'>[]
+  images: Pick<ReviewImageChange, 'file' | 'changeKind' | 'isUntracked'>[]
+  changelogDraftCommit?: string | null
+}): Promise<DiffProvenanceMap> {
+  const { cwd, baseCommit, targetRef, isReadOnly, hunks, images, changelogDraftCommit } = opts
+  const commitsByHunkKey = new Map<string, GitCommitMeta[]>()
+  const uncommittedHunkKeys = new Set<string>()
+  const commitsByImageFile = new Map<string, GitCommitMeta[]>()
+  const uncommittedImageFiles = new Set<string>()
+  let latestChangelogTimestamp: number | null = null
+
+  const headRef = isReadOnly ? targetRef : 'HEAD'
+  const commitMap = new Map<string, GitCommitMeta>()
+
+  // 1. Load commits in baseCommit..headRef in a single git log invocation
+  try {
+    const rawLog = await runGit(
+      cwd,
+      [
+        'log',
+        '--no-merges',
+        '-n',
+        '150',
+        '--date=short',
+        '--format=%H%x1f%h%x1f%an%x1f%ad%x1f%at%x1f%s%x1f%b%x1e',
+        `${baseCommit}..${headRef}`
+      ],
+      10_000
+    )
+    for (const rec of rawLog.split('\x1e')) {
+      const trimmed = rec.trim()
+      if (!trimmed) continue
+      const parts = trimmed.split('\x1f')
+      if (parts.length < 6) continue
+      const [sha, shortSha, author, date, tsRaw, subject, body = ''] = parts
+      const meta: GitCommitMeta = {
+        sha: sha.trim(),
+        shortSha: shortSha.trim(),
+        author: author.trim(),
+        date: date.trim(),
+        timestamp: Number(tsRaw) || 0,
+        subject: subject.trim(),
+        body: body.trim()
+      }
+      if (meta.sha) commitMap.set(meta.sha, meta)
+    }
+  } catch {
+    // ignore if baseCommit..headRef is empty or detached
+  }
+
+  // Resolve latest changelog draft commit timestamp for post-changelog supplement detection
+  if (changelogDraftCommit) {
+    const cleanDraft = changelogDraftCommit.trim()
+    for (const c of commitMap.values()) {
+      if (c.sha.startsWith(cleanDraft) || c.shortSha === cleanDraft) {
+        latestChangelogTimestamp = c.timestamp
+        break
+      }
+    }
+    if (latestChangelogTimestamp === null) {
+      try {
+        const tsStr = (await runGit(cwd, ['show', '-s', '--format=%at', cleanDraft], 5_000)).trim()
+        const ts = Number(tsStr)
+        if (!Number.isNaN(ts) && ts > 0) latestChangelogTimestamp = ts
+      } catch {
+        // ignore unknown commit
+      }
+    }
+  }
+
+  // 2. Detect uncommitted edits against HEAD (only in writable worktree mode)
+  const uncommittedRangesByFile = new Map<string, { start: number; end: number }[]>()
+  if (!isReadOnly) {
+    const trackedTextFiles = Array.from(
+      new Set(
+        hunks
+          .filter((h) => h.sourceKind !== 'untracked' && !h.isDeletedFile)
+          .map((h) => h.file)
+      )
+    )
+    if (trackedTextFiles.length > 0) {
+      try {
+        const wtDiff = await runGit(cwd, ['diff', '-U0', 'HEAD', '--', ...trackedTextFiles], 10_000)
+        const wtHunks = parseUnifiedDiff(wtDiff)
+        for (const wh of wtHunks) {
+          const list = uncommittedRangesByFile.get(wh.file) ?? []
+          const start = wh.newStart
+          const end = wh.newStart + Math.max(0, wh.newLines - 1)
+          list.push({ start, end })
+          uncommittedRangesByFile.set(wh.file, list)
+        }
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      const statusOut = await runGit(cwd, ['status', '--porcelain=v1', '-uall'], 8_000)
+      const dirtyTracked = new Set<string>()
+      for (const line of statusOut.split('\n')) {
+        if (!line || line.length < 4) continue
+        const xy = line.slice(0, 2)
+        if (xy === '??') continue
+        const filePart = line.slice(3).trim()
+        const rel = (filePart.includes(' -> ') ? filePart.split(' -> ').pop()!.trim() : filePart).replace(
+          /^"(.*)"$/,
+          '$1'
+        )
+        dirtyTracked.add(rel)
+      }
+      for (const im of images) {
+        if (!im.isUntracked && dirtyTracked.has(im.file)) {
+          uncommittedImageFiles.add(im.file)
+        }
+      }
+      for (const h of hunks) {
+        if (h.isDeletedFile && dirtyTracked.has(h.file)) {
+          uncommittedHunkKeys.add(`${h.file}::${h.newStart}::${h.newLines}`)
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 3. Map each hunk to its commits via per-file git blame
+  const hunksByFile = new Map<
+    string,
+    Pick<ReviewHunk, 'file' | 'newStart' | 'newLines' | 'isDeletedFile' | 'sourceKind'>[]
+  >()
+  for (const h of hunks) {
+    if (h.sourceKind === 'untracked') continue
+    const list = hunksByFile.get(h.file) ?? []
+    list.push(h)
+    hunksByFile.set(h.file, list)
+  }
+
+  for (const [file, fileHunks] of hunksByFile.entries()) {
+    const wtRanges = uncommittedRangesByFile.get(file) ?? []
+    let blameMap: Map<number, string> | null = null
+
+    if (commitMap.size > 0 && fileHunks.some((h) => !h.isDeletedFile && h.newLines > 0)) {
+      try {
+        const blameArgs = isReadOnly
+          ? ['blame', '--porcelain', targetRef, '--', file]
+          : ['blame', '--porcelain', '--', file]
+        const blameOut = await runGit(cwd, blameArgs, 12_000)
+        blameMap = parseBlamePorcelainLineMap(blameOut)
+      } catch {
+        blameMap = null
+      }
+    }
+
+    let fileFallbackCommits: GitCommitMeta[] | null = null
+    const getFileFallbackCommits = async (): Promise<GitCommitMeta[]> => {
+      if (fileFallbackCommits !== null) return fileFallbackCommits
+      if (commitMap.size === 0) {
+        fileFallbackCommits = []
+        return fileFallbackCommits
+      }
+      try {
+        const shas = (
+          await runGit(cwd, ['log', '--no-merges', '-n', '2', '--format=%H', `${baseCommit}..${headRef}`, '--', file], 6_000)
+        )
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean)
+        fileFallbackCommits = shas
+          .map((sha) => commitMap.get(sha))
+          .filter((c): c is GitCommitMeta => Boolean(c))
+      } catch {
+        fileFallbackCommits = []
+      }
+      return fileFallbackCommits
+    }
+
+    for (const h of fileHunks) {
+      const key = `${h.file}::${h.newStart}::${h.newLines}`
+      const hStart = h.newStart
+      const hEnd = h.newStart + Math.max(0, h.newLines - 1)
+
+      // Check uncommitted overlap via git diff HEAD
+      if (
+        wtRanges.some((r) =>
+          h.newLines === 0
+            ? r.start <= hStart + 1 && r.end >= Math.max(0, hStart - 1)
+            : r.start <= hEnd && r.end >= hStart
+        )
+      ) {
+        uncommittedHunkKeys.add(key)
+      }
+
+      const foundCommits: GitCommitMeta[] = []
+      const seenSha = new Set<string>()
+      if (blameMap && h.newLines > 0 && !h.isDeletedFile) {
+        for (let ln = hStart; ln <= hEnd; ln += 1) {
+          const sha = blameMap.get(ln)
+          if (!sha) continue
+          if (sha === ZERO_SHA) {
+            uncommittedHunkKeys.add(key)
+            continue
+          }
+          if (seenSha.has(sha)) continue
+          const meta = commitMap.get(sha)
+          if (meta) {
+            seenSha.add(sha)
+            foundCommits.push(meta)
+          }
+        }
+      }
+
+      // Pure deletions or deleted files aren't in blame output; fall back to file-level commits in range
+      if (foundCommits.length === 0 && (h.newLines === 0 || h.isDeletedFile)) {
+        const fallback = await getFileFallbackCommits()
+        foundCommits.push(...fallback)
+      }
+
+      if (foundCommits.length > 0) {
+        foundCommits.sort((a, b) => b.timestamp - a.timestamp)
+        commitsByHunkKey.set(key, foundCommits)
+      }
+    }
+  }
+
+  // 4. Map each tracked image change to its recent commits in baseCommit..headRef
+  if (commitMap.size > 0) {
+    for (const im of images) {
+      if (im.isUntracked) continue
+      try {
+        const shas = (
+          await runGit(
+            cwd,
+            ['log', '--no-merges', '-n', '2', '--format=%H', `${baseCommit}..${headRef}`, '--', im.file],
+            6_000
+          )
+        )
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const list = shas
+          .map((sha) => commitMap.get(sha))
+          .filter((c): c is GitCommitMeta => Boolean(c))
+        if (list.length > 0) {
+          commitsByImageFile.set(im.file, list)
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return {
+    commitsByHunkKey,
+    uncommittedHunkKeys,
+    commitsByImageFile,
+    uncommittedImageFiles,
+    latestChangelogTimestamp
+  }
 }

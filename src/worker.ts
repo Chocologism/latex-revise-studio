@@ -7,9 +7,14 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import {
   applyHunkPatchesToText,
   attachMetadataToHunks,
+  attachMetadataToImageChanges,
   computeWordDiff,
+  mergeGitProvenance,
+  mergeParsedChangelogs,
+  naturalCompareNames,
   parseChangelogMarkdown,
-  type HunkPatch
+  type HunkPatch,
+  type ParsedChangelog
 } from './lib/diff-engine'
 import {
   augmentedPathEnv,
@@ -19,6 +24,7 @@ import {
 } from './lib/env-doctor'
 import {
   collectAllChanges,
+  collectProvenanceForDiff,
   computeWorktreeFingerprint,
   createWorktreeForBranch,
   detectMainTexInDir,
@@ -79,17 +85,23 @@ import {
   getSessionFilePath,
   getSessionsDir,
   openPathInOs,
+  pickLocalFileDialog,
   pickLocalFolderDialog,
   pruneStaleCache,
+  repoHash,
   sanitizePathSegment,
   touchRepoCacheMeta
 } from './lib/storage-paths'
 import type {
+  AppliedAiNote,
   AvailableBot,
   BaseRefMode,
   BoundLocalFolder,
+  ChangelogBindingRecord,
+  ChangelogSourceSummary,
   CommentPdfMark,
   ConcreteRunnerMode,
+  FeedbackMeta,
   HunkStatus,
   JobKind,
   LanguageSetting,
@@ -108,6 +120,174 @@ import type {
 const execFileAsync = promisify(execFile)
 const JOBS_STORAGE_KEY = 'reviseStudio.jobs.v1'
 const BOUND_FOLDERS_STORAGE_KEY = 'reviseStudio.boundFolders.v1'
+const CHANGELOG_BINDINGS_STORAGE_KEY = 'reviseStudio.changelogBindings.v1'
+
+let activeStorageApi: OrcaWorkerApi['storage'] | null = null
+
+function changelogBindingKey(repoRoot: string, branch: string): string {
+  return `${repoHash(repoRoot)}::${branch.trim()}`
+}
+
+async function loadAllChangelogBindings(): Promise<Record<string, ChangelogBindingRecord>> {
+  if (!activeStorageApi) return {}
+  try {
+    const raw = await activeStorageApi.get(CHANGELOG_BINDINGS_STORAGE_KEY)
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      return raw as Record<string, ChangelogBindingRecord>
+    }
+  } catch {
+    // ignore
+  }
+  return {}
+}
+
+async function saveAllChangelogBindings(map: Record<string, ChangelogBindingRecord>): Promise<void> {
+  if (!activeStorageApi) return
+  try {
+    await activeStorageApi.set(CHANGELOG_BINDINGS_STORAGE_KEY, toCleanJson(map) as unknown as never)
+  } catch {
+    // ignore
+  }
+}
+
+function readChangelogSourcesFromPath(targetPath: string): {
+  sources: { name: string; path: string; content: string }[]
+  kind: 'file' | 'dir'
+  error?: string
+} {
+  if (!fs.existsSync(targetPath)) {
+    return { sources: [], kind: 'file', error: `Path not found: ${targetPath}` }
+  }
+  let stat: fs.Stats
+  try {
+    stat = fs.statSync(targetPath)
+  } catch (err) {
+    return { sources: [], kind: 'file', error: err instanceof Error ? err.message : String(err) }
+  }
+
+  if (stat.isFile()) {
+    try {
+      const content = fs.readFileSync(targetPath, 'utf8')
+      return {
+        kind: 'file',
+        sources: [{ name: path.basename(targetPath), path: targetPath, content }]
+      }
+    } catch (err) {
+      return { sources: [], kind: 'file', error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  if (stat.isDirectory()) {
+    try {
+      const allMd = fs
+        .readdirSync(targetPath, { withFileTypes: true })
+        .filter((e) => e.isFile() && /\.(?:md|markdown)$/i.test(e.name))
+        .map((e) => e.name)
+        .sort(naturalCompareNames)
+
+      const changelogNamed = allMd.filter((n) => /changelog/i.test(n))
+      const candidates =
+        changelogNamed.length > 0
+          ? changelogNamed
+          : allMd.filter((n) => !/^(?:readme|license|contributing|code_of_conduct)\.md$/i.test(n))
+
+      const sources: { name: string; path: string; content: string }[] = []
+      for (const name of candidates) {
+        const full = path.join(targetPath, name)
+        try {
+          const content = fs.readFileSync(full, 'utf8')
+          sources.push({ name, path: full, content })
+        } catch {
+          // ignore unreadable file
+        }
+      }
+      return { kind: 'dir', sources }
+    } catch (err) {
+      return { sources: [], kind: 'dir', error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  return { sources: [], kind: 'file', error: 'Selected path is neither a file nor a directory' }
+}
+
+async function resolveChangelogForBranch(
+  repoRoot: string,
+  branch: string,
+  gitCwd: string
+): Promise<{ parsed: ParsedChangelog; summary: ChangelogSourceSummary }> {
+  const bindings = await loadAllChangelogBindings()
+  const key = changelogBindingKey(repoRoot, branch)
+  const bound = bindings[key]
+
+  if (bound?.path) {
+    const abs = path.resolve(expandHome(bound.path))
+    const loaded = readChangelogSourcesFromPath(abs)
+    if (loaded.error) {
+      return {
+        parsed: parseChangelogMarkdown(''),
+        summary: {
+          mode: 'bound',
+          bindingPath: abs,
+          bindingKind: bound.kind,
+          loadedFiles: [],
+          error: loaded.error
+        }
+      }
+    }
+    const { parsed, loadedFiles } = mergeParsedChangelogs(loaded.sources)
+    return {
+      parsed,
+      summary: {
+        mode: 'bound',
+        bindingPath: abs,
+        bindingKind: loaded.kind,
+        loadedFiles,
+        latestDraftCommit: parsed.draftCommit
+      }
+    }
+  }
+
+  // Zero-config standard in-repo changelog locations (100% generic)
+  const standardCandidates: { rel: string; kind: 'file' | 'dir' }[] = [
+    { rel: 'REVISION_CHANGELOG.md', kind: 'file' },
+    { rel: 'CHANGELOG_REVISION.md', kind: 'file' },
+    { rel: path.join('.latex-revise', 'changelog.md'), kind: 'file' },
+    { rel: path.join('.latex-revise', 'changelogs'), kind: 'dir' }
+  ]
+  for (const cand of standardCandidates) {
+    const abs = path.join(gitCwd, cand.rel)
+    if (!fs.existsSync(abs)) continue
+    const loaded = readChangelogSourcesFromPath(abs)
+    if (!loaded.error && loaded.sources.length > 0) {
+      const { parsed, loadedFiles } = mergeParsedChangelogs(loaded.sources)
+      const hasAnyItems =
+        parsed.tableItems.length > 0 ||
+        (parsed.deltaItems?.length ?? 0) > 0 ||
+        parsed.decisions.size > 0
+      if (hasAnyItems) {
+        return {
+          parsed,
+          summary: {
+            mode: 'repo-standard',
+            bindingPath: abs,
+            bindingKind: loaded.kind,
+            loadedFiles,
+            latestDraftCommit: parsed.draftCommit
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    parsed: parseChangelogMarkdown(''),
+    summary: {
+      mode: 'none',
+      bindingPath: null,
+      loadedFiles: []
+    }
+  }
+}
 
 /** Strip any keys with `undefined` values so Orca's strict JSON IPC validator always accepts payloads. */
 function toCleanJson<T>(val: T): T {
@@ -197,7 +377,16 @@ function findCachedReviewFileForWorktree(
 }
 
 function hasSavedReviewProgress(doc: ReviewDocument): boolean {
-  if (doc.hunks.some((h) => h.status !== 'pending' || Boolean(h.latestProposal) || Boolean(h.botChatId) || Boolean(h.draftComment?.trim()))) {
+  if (
+    doc.hunks.some(
+      (h) =>
+        h.status !== 'pending' ||
+        Boolean(h.latestProposal) ||
+        Boolean(h.botChatId) ||
+        Boolean(h.draftComment?.trim()) ||
+        (h.appliedAiNotes?.length ?? 0) > 0
+    )
+  ) {
     return true
   }
   if ((doc.imageChanges ?? []).some((im) => im.status !== 'pending' || Boolean(im.draftComment?.trim()))) {
@@ -301,7 +490,11 @@ async function buildReviewDocument(
 
   const branchTag = sanitizeBranchFileTag(targetBranch)
   const mainTex = detectMainTexInDir(gitCwd)
-  const parsed = parseChangelogMarkdown('')
+  const { parsed, summary: changelogSource } = await resolveChangelogForBranch(
+    repoRoot,
+    targetBranch || defaultBranch,
+    gitCwd
+  )
 
   // Check cached compiled PDFs for this exact repo + branch
   const branchOutDir = getBranchOutputDir(repoRoot, targetBranch)
@@ -309,8 +502,8 @@ async function buildReviewDocument(
   const cachedDiffPdf = path.join(branchOutDir, `${branchTag}_diff.pdf`)
   const cachedOriginalPdf = path.join(branchOutDir, 'original.pdf')
 
-  const iterationTag = branchTag
-  const round = branchTag
+  const iterationTag = changelogSource.loadedFiles.length > 0 ? parsed.iterationTag : branchTag
+  const round = changelogSource.loadedFiles.length > 0 ? parsed.round : branchTag
 
   const defaultReviewPath = getReviewFilePath(repoRoot, targetBranch, { isReadOnly })
   const reviewFilePath = opts.reviewFilePathOverride || defaultReviewPath
@@ -382,10 +575,26 @@ async function buildReviewDocument(
     previousImages: prevImageMap
   })
 
-  const { hunks, unmatchedDecisions } = attachMetadataToHunks(
+  const { hunks: metaHunks, unmatchedDecisions } = attachMetadataToHunks(
     collected.rawHunks,
     parsed,
     sameComparisonTarget ? prevHunkMap : undefined
+  )
+  const metaImages = attachMetadataToImageChanges(collected.imageChanges, parsed)
+
+  const provenance = await collectProvenanceForDiff({
+    cwd: gitCwd,
+    baseCommit,
+    targetRef: isReadOnly ? targetBranch : 'HEAD',
+    isReadOnly,
+    hunks: metaHunks,
+    images: metaImages,
+    changelogDraftCommit: parsed.draftCommit
+  })
+  const { hunks, images: finalImageChanges } = mergeGitProvenance(
+    metaHunks,
+    metaImages,
+    provenance
   )
 
   const worktreeFingerprint = await computeWorktreeFingerprint({
@@ -460,10 +669,14 @@ async function buildReviewDocument(
     pdfBuiltForBase,
     pdfBuiltFingerprint,
     worktreeFingerprint,
-    changelogPath: null,
+    changelogPath:
+      changelogSource.loadedFiles.length > 0
+        ? changelogSource.loadedFiles[changelogSource.loadedFiles.length - 1].path
+        : null,
+    changelogSource,
     generatedAt: Date.now(),
     hunks,
-    imageChanges: collected.imageChanges,
+    imageChanges: finalImageChanges,
     otherFiles: collected.otherFiles,
     unmatchedDecisions,
     verifyWithAdvisor: parsed.verifyWithAdvisor,
@@ -488,6 +701,7 @@ const activeFsWatchers = new Set<fs.FSWatcher>()
 const activeDebounceTimers = new Set<ReturnType<typeof setTimeout>>()
 
 export default function activate(orca: OrcaWorkerApi): void {
+  activeStorageApi = orca.storage
   const pdfBridge = new PdfBridge()
   activePdfBridge = pdfBridge
   const relay = new PairedServerRelay()
@@ -2306,9 +2520,46 @@ export default function activate(orca: OrcaWorkerApi): void {
             item.hunk.newText = nextText
             item.hunk.newLines = nextLines
             item.hunk.wordDiff = computeWordDiff(item.hunk.oldText, item.hunk.newText)
-            item.hunk.latestProposal.appliedAt = Date.now()
+            const appliedAt = Date.now()
+            item.hunk.latestProposal.appliedAt = appliedAt
             item.hunk.status = 'pending'
             item.hunk.reopenedAfterEdit = undefined
+            item.hunk.hasUncommittedChanges = true
+            const aiNote: AppliedAiNote = {
+              jobId: item.hunk.latestProposal.jobId,
+              comment: item.hunk.latestProposal.comment,
+              rationale: item.hunk.latestProposal.rationale,
+              runner: item.hunk.latestProposal.runner,
+              appliedAt
+            }
+            const existingNotes = item.hunk.appliedAiNotes ?? []
+            if (!existingNotes.some((n) => n.jobId === aiNote.jobId)) {
+              item.hunk.appliedAiNotes = [...existingNotes, aiNote]
+            }
+            const aiFeedback: FeedbackMeta = {
+              id: `AI-${item.hunk.appliedAiNotes.length}`,
+              author: aiNote.runner === 'orca-bot' ? 'Bot' : aiNote.runner,
+              source: aiNote.comment || 'Studio AI Refinement',
+              status: 'applied',
+              rationale: aiNote.rationale || aiNote.comment,
+              needsDecision: false,
+              origin: 'studio-ai',
+              userInstruction: aiNote.comment
+            }
+            item.hunk.feedbackItems = [
+              ...item.hunk.feedbackItems.filter(
+                (f) =>
+                  !(
+                    f.origin === 'studio-ai' &&
+                    f.userInstruction === aiNote.comment &&
+                    f.rationale === aiFeedback.rationale
+                  )
+              ),
+              aiFeedback
+            ]
+            if (item.hunk.sourceKind === 'free-edit' || item.hunk.sourceKind === 'git-commit') {
+              item.hunk.sourceKind = 'studio-ai'
+            }
             if (lineDelta !== 0) {
               for (const other of existing.doc.hunks) {
                 if (
@@ -2874,6 +3125,96 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { opened: opened.ok, ...(opened.error ? { error: opened.error } : {}) }
   })
 
+  orca.panels.handle('studio.bindChangelog', async ({ worktreePath, targetBranch, path: rawPath, pickKind }) => {
+    const absInput = path.resolve(worktreePath)
+    let chosenPath = rawPath ? path.resolve(expandHome(rawPath.trim())) : ''
+
+    if (!chosenPath && pickKind) {
+      const picked =
+        pickKind === 'dir'
+          ? await pickLocalFolderDialog('Select a folder containing Markdown revision changelogs')
+          : await pickLocalFileDialog('Select a Markdown revision changelog (.md)')
+      if (picked.cancelled) return { ok: false, cancelled: true }
+      if (!picked.path) return { ok: false, error: picked.error || 'No path selected' }
+      chosenPath = path.resolve(picked.path)
+    }
+
+    if (!chosenPath || !fs.existsSync(chosenPath)) {
+      return { ok: false, error: chosenPath ? `Path not found: ${chosenPath}` : 'Please select a file or folder' }
+    }
+
+    let kind: 'file' | 'dir' = 'file'
+    try {
+      const st = fs.statSync(chosenPath)
+      if (st.isDirectory()) kind = 'dir'
+      else if (st.isFile()) kind = 'file'
+      else return { ok: false, error: 'Selected path must be a Markdown file or folder' }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+
+    const repoInfo = await inspectRepoBranches(absInput)
+    const curWt = repoInfo.worktrees.find((w) => w.path === absInput)
+    const resolvedBranch =
+      targetBranch?.trim() ||
+      curWt?.branch ||
+      (await gitCmd(absInput, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => '')).trim() ||
+      repoInfo.defaultBranch
+
+    const bindings = await loadAllChangelogBindings()
+    bindings[changelogBindingKey(repoInfo.repoRoot, resolvedBranch)] = {
+      path: chosenPath,
+      kind,
+      boundAt: Date.now()
+    }
+    await saveAllChangelogBindings(bindings)
+
+    const rebuilt = await buildReviewDocument(absInput, {
+      preserveExisting: true,
+      targetBranch: resolvedBranch
+    })
+    const cleanDoc = toCleanJson(rebuilt.document)
+    orca.panels.post('studio.sessionUpdated', {
+      worktreePath: cleanDoc.worktreePath,
+      document: cleanDoc
+    })
+    return toCleanJson({
+      ok: true,
+      document: cleanDoc,
+      changelogSource: cleanDoc.changelogSource ?? null
+    })
+  })
+
+  orca.panels.handle('studio.clearChangelogBinding', async ({ worktreePath, targetBranch }) => {
+    const absInput = path.resolve(worktreePath)
+    const repoInfo = await inspectRepoBranches(absInput)
+    const curWt = repoInfo.worktrees.find((w) => w.path === absInput)
+    const resolvedBranch =
+      targetBranch?.trim() ||
+      curWt?.branch ||
+      (await gitCmd(absInput, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => '')).trim() ||
+      repoInfo.defaultBranch
+
+    const bindings = await loadAllChangelogBindings()
+    delete bindings[changelogBindingKey(repoInfo.repoRoot, resolvedBranch)]
+    await saveAllChangelogBindings(bindings)
+
+    const rebuilt = await buildReviewDocument(absInput, {
+      preserveExisting: true,
+      targetBranch: resolvedBranch
+    })
+    const cleanDoc = toCleanJson(rebuilt.document)
+    orca.panels.post('studio.sessionUpdated', {
+      worktreePath: cleanDoc.worktreePath,
+      document: cleanDoc
+    })
+    return toCleanJson({
+      ok: true,
+      document: cleanDoc,
+      changelogSource: cleanDoc.changelogSource ?? null
+    })
+  })
+
   orca.commands.register('latex-revise-studio.openReview', async () => {
     const worktrees = await discoverWorktrees()
     if (worktrees.length === 0) {
@@ -2903,4 +3244,5 @@ export function deactivate(): void {
   activeScheduler = null
   activePdfBridge?.clear()
   activePdfBridge = null
+  activeStorageApi = null
 }

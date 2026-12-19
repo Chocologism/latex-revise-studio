@@ -47,7 +47,39 @@ export type CacheStats = {
 
 export type BaseRefMode = 'merge-base' | 'default-branch' | 'changelog' | 'custom'
 
-export type HunkSourceKind = 'changelog' | 'free-edit' | 'untracked'
+export type HunkSourceKind = 'changelog' | 'studio-ai' | 'git-commit' | 'free-edit' | 'untracked'
+
+export type FeedbackOrigin = 'changelog' | 'changelog-delta' | 'studio-ai' | 'git-commit'
+
+export type AppliedAiNote = {
+  jobId: string
+  comment: string
+  rationale: string
+  runner: ConcreteRunnerMode
+  appliedAt: number
+}
+
+export type ChangelogBindingRecord = {
+  path: string
+  kind: 'file' | 'dir'
+  boundAt: number
+}
+
+export type ChangelogLoadedFileInfo = {
+  name: string
+  path: string
+  iterationTag?: string
+  itemCount: number
+}
+
+export type ChangelogSourceSummary = {
+  mode: 'bound' | 'repo-standard' | 'none'
+  bindingPath: string | null
+  bindingKind?: 'file' | 'dir'
+  loadedFiles: ChangelogLoadedFileInfo[]
+  latestDraftCommit?: string | null
+  error?: string
+}
 
 export type JobKind = 'hunk' | 'image' | 'global' | 'batch'
 
@@ -78,6 +110,12 @@ export type FeedbackMeta = {
   defaultHandling?: string
   overrideHint?: string
   verifyWithAdvisor?: string
+  /** Layer provenance for 3-tier rationale fusion */
+  origin?: FeedbackOrigin
+  iterationTag?: string
+  commitSha?: string
+  commitDate?: string
+  userInstruction?: string
 }
 
 export type ProposalCandidate = {
@@ -147,6 +185,8 @@ export type ReviewHunk = {
   pdfPageHint?: number
   /** Provenance & zero-omission change tracking */
   sourceKind?: HunkSourceKind
+  hasUncommittedChanges?: boolean
+  appliedAiNotes?: AppliedAiNote[]
   isNewFile?: boolean
   isDeletedFile?: boolean
   contentHash?: string
@@ -171,6 +211,9 @@ export type ReviewImageChange = {
   newSizeBytes?: number
   texRefs: TexImageRef[]
   status: HunkStatus
+  feedbackItems?: FeedbackMeta[]
+  needsDecision?: boolean
+  hasUncommittedChanges?: boolean
   contentHash?: string
   reopenedAfterEdit?: boolean
   draftComment: string
@@ -358,6 +401,8 @@ export type ReviewDocument = {
   recentSnapshots?: WorktreeSnapshot[]
   /** Phase 4: Remote LaTeX platform binding summary (never contains cookies) */
   remoteBinding?: RemoteProjectBinding | null
+  /** Optional branch-bound or repo-standard changelog metadata summary */
+  changelogSource?: ChangelogSourceSummary | null
 }
 
 export type WorktreeSummary = {

@@ -354,3 +354,54 @@ export async function pickLocalFolderDialog(
     return { path: null, cancelled: false, error: msg }
   }
 }
+
+export async function pickLocalFileDialog(
+  promptText = 'Select a Markdown changelog file (.md)'
+): Promise<{ path: string | null; cancelled: boolean; error?: string }> {
+  try {
+    if (process.platform === 'darwin') {
+      const safePrompt = promptText.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+      const { stdout } = await execFileAsync(
+        'osascript',
+        ['-e', `POSIX path of (choose file of type {"md", "markdown", "txt", "public.plain-text"} with prompt "${safePrompt}")`],
+        { timeout: 120_000 }
+      )
+      const picked = stdout.trim()
+      return picked ? { path: picked, cancelled: false } : { path: null, cancelled: true }
+    }
+    if (process.platform === 'win32') {
+      const ps = [
+        'Add-Type -AssemblyName System.Windows.Forms;',
+        '$d = New-Object System.Windows.Forms.OpenFileDialog;',
+        `$d.Title = '${promptText.replace(/'/g, "''")}';`,
+        "$d.Filter = 'Markdown files (*.md;*.markdown)|*.md;*.markdown|All files (*.*)|*.*';",
+        'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }'
+      ].join(' ')
+      const { stdout } = await execFileAsync('powershell', ['-NoProfile', '-STA', '-Command', ps], {
+        timeout: 120_000
+      })
+      const picked = stdout.trim()
+      return picked ? { path: picked, cancelled: false } : { path: null, cancelled: true }
+    }
+    for (const [bin, args] of [
+      ['zenity', ['--file-selection', `--title=${promptText}`, '--file-filter=Markdown files | *.md *.markdown']],
+      ['kdialog', ['--getopenfilename', os.homedir(), '*.md *.markdown|Markdown files', '--title', promptText]]
+    ] as const) {
+      try {
+        const { stdout } = await execFileAsync(bin, [...args], { timeout: 120_000 })
+        const picked = stdout.trim()
+        return picked ? { path: picked, cancelled: false } : { path: null, cancelled: true }
+      } catch (err) {
+        const code = (err as { code?: number | string })?.code
+        if (code === 1) return { path: null, cancelled: true }
+      }
+    }
+    return { path: null, cancelled: false, error: 'Native file picker is unavailable; paste the file path instead.' }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (msg.includes('User canceled') || msg.includes('-128')) {
+      return { path: null, cancelled: true }
+    }
+    return { path: null, cancelled: false, error: msg }
+  }
+}

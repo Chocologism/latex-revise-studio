@@ -3,6 +3,7 @@ import type {
   BaseRefMode,
   BoundLocalFolder,
   CacheStats,
+  ChangelogSourceSummary,
   CommentPdfMark,
   ConcreteRunnerMode,
   EnvDoctorReport,
@@ -391,6 +392,33 @@ declare module 'orca' {
         mergeToMainAfter?: boolean
       }
       output: RemoteSyncPushResult & { document?: ReviewDocument }
+    }
+    'studio.bindChangelog': {
+      input: {
+        worktreePath: string
+        targetBranch?: string
+        path?: string
+        pickKind?: 'file' | 'dir'
+      }
+      output: {
+        ok: boolean
+        cancelled?: boolean
+        document?: ReviewDocument
+        changelogSource?: ChangelogSourceSummary | null
+        error?: string
+      }
+    }
+    'studio.clearChangelogBinding': {
+      input: {
+        worktreePath: string
+        targetBranch?: string
+      }
+      output: {
+        ok: boolean
+        document?: ReviewDocument
+        changelogSource?: ChangelogSourceSummary | null
+        error?: string
+      }
     }
   }
 
