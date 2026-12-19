@@ -116,6 +116,8 @@ export type FeedbackMeta = {
   commitSha?: string
   commitDate?: string
   userInstruction?: string
+  /** True when historical decision details are retained for reference after closure */
+  decisionResolved?: boolean
 }
 
 export type ProposalCandidate = {
@@ -192,6 +194,15 @@ export type ReviewHunk = {
   contentHash?: string
   /** Set true when a previously accepted hunk was edited externally and auto-reopened for review */
   reopenedAfterEdit?: boolean
+  /** Exact hunk text last accepted by the user, enabling post-accept incremental diff */
+  acceptedText?: string
+  acceptedAt?: number
+  acceptedCommit?: string
+  /** Fallback previous-commit text for legacy reopened hunks that predate acceptedText capture */
+  priorRevisionText?: string
+  priorRevisionLabel?: string
+  /** Precomputed word diff from acceptedText (or priorRevisionText) to current newText */
+  incrementalWordDiff?: WordDiffSegment[]
 }
 
 export type TexImageRef = {

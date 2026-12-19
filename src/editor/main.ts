@@ -49,6 +49,7 @@ const composerRunner = new Map<string, string>()
 const openRationaleIds = new Set<string>()
 const expandedAcceptedIds = new Set<string>()
 const expandedLongDiffIds = new Set<string>()
+const hunkDiffScopeMode = new Map<string, 'incremental' | 'full'>()
 const editingHunkIds = new Set<string>()
 const inlineEditDrafts = new Map<string, string>()
 const savingEditIds = new Set<string>()
@@ -1419,19 +1420,31 @@ function renderRationaleItemsHtml(
   decision: boolean
 ): string {
   if (items.length === 0) return ''
-  const primary = items[0]
+  const isCommitOnly = items.every((f) => f.origin === 'git-commit')
+  const primary = isCommitOnly ? items[items.length - 1] : items[0]
   const rawHeadline = primary.needsDecision
     ? primary.decisionTag || primary.rationale
     : primary.rationale
   const headline = (rawHeadline || '').split('\n')[0] || rawHeadline
-  const isCommitOnly = items.every((f) => f.origin === 'git-commit')
   const row = (k: string, v?: string) =>
     v ? `<span class="feedback-k">${k}</span><span class="feedback-v">${renderNoteWithMath(v)}</span>` : ''
+
+  const commitCount = items.filter((f) => f.origin === 'git-commit').length
+  let commitSeen = 0
 
   const blocks = items
     .map((f) => {
       if (f.origin === 'git-commit') {
+        commitSeen += 1
         const sha = escapeHtml(f.commitSha || f.id)
+        const stepLabel =
+          commitCount > 1
+            ? commitSeen === 1
+              ? L('早期提交', 'Earlier commit')
+              : commitSeen === commitCount
+                ? L('最新提交', 'Latest commit')
+                : L('后续提交', 'Later commit')
+            : L('提交记录', 'Commit')
         const metaParts = [
           `<code>${sha}</code>`,
           f.author ? escapeHtml(f.author) : '',
@@ -1441,7 +1454,7 @@ function renderRationaleItemsHtml(
           .join(' · ')
         return (
           `<div class="feedback-block">` +
-          `<span class="feedback-k">${L('提交记录', 'Commit')}</span><span class="feedback-v">${metaParts}</span>` +
+          `<span class="feedback-k">${stepLabel}</span><span class="feedback-v">${metaParts}</span>` +
           row(L('提交说明', 'Message'), f.rationale) +
           `</div>`
         )
@@ -1461,47 +1474,79 @@ function renderRationaleItemsHtml(
         )
       }
       if (f.origin === 'changelog-delta') {
-        const prefix = f.iterationTag ? `<code>${escapeHtml(f.iterationTag)}</code> ` : ''
+        const phase = f.iterationTag
+          ? `<span class="timeline-tag later">${escapeHtml(f.iterationTag)} ${L('后续更新', 'Update')}</span> `
+          : ''
         const idPart = f.id && f.id !== f.iterationTag ? `${escapeHtml(f.id)} · ` : ''
         const srcHtml = f.source ? renderNoteWithMath(f.source) : ''
         return (
           `<div class="feedback-block">` +
-          `<span class="feedback-k">${L('迭代更新', 'Iteration')}</span><span class="feedback-v">${prefix}${idPart}${srcHtml}</span>` +
+          `<span class="feedback-k">${L('后续迭代', 'Later pass')}</span><span class="feedback-v">${phase}${idPart}${srcHtml}</span>` +
           row(L('更新说明', 'Change'), f.rationale) +
           `</div>`
         )
       }
+      const phaseBadge = f.iterationTag
+        ? `<span class="timeline-tag initial">${escapeHtml(f.iterationTag)} ${L('初次修改', 'Initial')}</span> `
+        : ''
       const sourceText = [
+        phaseBadge,
         escapeHtml(f.id),
         f.author ? `，${escapeHtml(f.author)}` : '',
         f.source ? `：${renderNoteWithMath(f.source)}` : ''
       ].join('')
+      const conflictLabel = f.decisionResolved
+        ? L('历史背景', 'Context (closed)')
+        : L('分歧点', 'Conflict')
+      const handlingLabel = f.decisionResolved
+        ? L('已采用方案', 'Resolution')
+        : L('默认处理', 'Default')
       return (
         `<div class="feedback-block">` +
         `<span class="feedback-k">${L('来源', 'Source')}</span><span class="feedback-v">${sourceText}</span>` +
         row(L('修改说明', 'Rationale'), f.rationale) +
-        row(L('分歧点', 'Conflict'), f.decisionDetail) +
-        row(L('默认处理', 'Default'), f.defaultHandling) +
-        row(L('改判参考', 'Override'), f.overrideHint) +
+        row(conflictLabel, f.decisionDetail) +
+        row(handlingLabel, f.defaultHandling) +
+        (!f.decisionResolved ? row(L('改判参考', 'Override'), f.overrideHint) : '') +
         row(L('待复核', 'Follow-up'), f.verifyWithAdvisor) +
         `</div>`
       )
     })
     .join('')
 
-  const originPrefix =
-    !decision && primary.origin === 'git-commit'
-      ? `<span class="rationale-origin-chip">${icon('gitCommit', 11)} ${escapeHtml(primary.commitSha || primary.id)}</span>`
-      : !decision && primary.origin === 'studio-ai'
-        ? `<span class="rationale-origin-chip">${L('AI 精修', 'AI')}</span>`
-        : ''
+  // Compact span chip showing multi-pass evolution (e.g. `450d31a → b4b84ae` or `R1.1 → R1.4`)
+  let originPrefix = ''
+  if (!decision) {
+    if (isCommitOnly) {
+      const firstSha = items[0].commitSha || items[0].id
+      const lastSha = items[items.length - 1].commitSha || items[items.length - 1].id
+      const shaSpan = items.length > 1 && firstSha !== lastSha ? `${firstSha} → ${lastSha}` : lastSha
+      originPrefix = `<span class="rationale-origin-chip">${icon('gitCommit', 11)} ${escapeHtml(shaSpan)}</span>`
+    } else if (primary.origin === 'studio-ai') {
+      originPrefix = `<span class="rationale-origin-chip">${L('AI 精修', 'AI')}</span>`
+    } else {
+      const iterTags = Array.from(
+        new Set(items.map((f) => f.iterationTag).filter((x): x is string => Boolean(x)))
+      )
+      if (iterTags.length >= 2) {
+        originPrefix = `<span class="rationale-origin-chip">${escapeHtml(iterTags[0])} → ${escapeHtml(iterTags[iterTags.length - 1])}</span>`
+      } else if (iterTags.length === 1) {
+        originPrefix = `<span class="rationale-origin-chip">${escapeHtml(iterTags[0])}</span>`
+      }
+    }
+  }
+
+  const countSuffix =
+    items.length > 1
+      ? `<span class="tab-count">${items.length} ${isCommitOnly ? L('次提交', 'commits') : L('条', 'items')}</span>`
+      : ''
 
   return (
     `<details class="rationale${decision ? ' decision' : ''}${isCommitOnly ? ' from-commit' : ''}" data-rationale-hunk="${escapeHtml(key)}"${openRationaleIds.has(key) ? ' open' : ''}>` +
     `<summary>${decision ? `<span class="rationale-flag">${L('待拍板', 'Decision')}</span>` : ''}` +
     originPrefix +
     `<span class="rationale-text">${renderNoteWithMath(headline)}</span>` +
-    `${items.length > 1 ? `<span class="tab-count">${items.length} ${L('条', 'items')}</span>` : ''}` +
+    countSuffix +
     `${icon('chevronDown', 14, 'chev')}</summary>` +
     `<div class="rationale-details">${blocks}</div></details>`
   )
@@ -1511,14 +1556,51 @@ function renderRationaleHtml(h: ReviewHunk): string {
   return renderRationaleItemsHtml(h.hunkId, h.feedbackItems, h.needsDecision && h.status === 'pending')
 }
 
+function hasIncrementalView(h: ReviewHunk): boolean {
+  return Boolean(
+    h.reopenedAfterEdit &&
+      h.incrementalWordDiff &&
+      h.incrementalWordDiff.length > 0 &&
+      (h.acceptedText !== undefined || h.priorRevisionText !== undefined)
+  )
+}
+
 function renderDiffHtml(h: ReviewHunk): string {
   const modeCls = typoMode === 'prose' ? 'prose-mode' : 'code-mode'
+  const id = escapeHtml(h.hunkId)
+  const canIncremental = hasIncrementalView(h)
+  const scope: 'incremental' | 'full' = canIncremental
+    ? (hunkDiffScopeMode.get(h.hunkId) ?? 'incremental')
+    : 'full'
+  const activeDiff = scope === 'incremental' && h.incrementalWordDiff ? h.incrementalWordDiff : h.wordDiff
+  const activeLeftText =
+    scope === 'incremental' ? (h.acceptedText ?? h.priorRevisionText ?? h.oldText) : h.oldText
+
+  const scopeHint =
+    h.acceptedText !== undefined
+      ? L('对比你上次保留的版本（仅高亮审后新增）', 'Comparing against your last kept version')
+      : L(
+          `对比上一轮提交 (${h.priorRevisionLabel || 'prev'})，仅高亮最新新增改动`,
+          `Comparing against prior commit (${h.priorRevisionLabel || 'prev'})`
+        )
+
+  const scopeBar = canIncremental
+    ? `<div class="reopen-scope-bar">` +
+      `<span class="reopen-scope-note">${scope === 'incremental' ? escapeHtml(scopeHint) : L('当前显示相对原稿的全量改动（含之前已保留部分）', 'Showing full diff against baseline manuscript')}</span>` +
+      `<div class="seg text reopen-scope-seg" role="group" aria-label="${L('改动对比范围', 'Diff comparison scope')}">` +
+      `<button type="button" class="seg-btn${scope === 'incremental' ? ' active' : ''}" data-action="set-hunk-scope" data-hunk="${id}" data-scope="incremental">${L('仅看审后新增', 'New since kept')}</button>` +
+      `<button type="button" class="seg-btn${scope === 'full' ? ' active' : ''}" data-action="set-hunk-scope" data-hunk="${id}" data-scope="full">${L('对比原稿全量', 'Full vs base')}</button>` +
+      `</div></div>`
+    : ''
+
   if (diffMode === 'split') {
-    const id = escapeHtml(h.hunkId)
     const endLine = h.newStart + Math.max(1, h.newLines) - 1
-    const marks = commentsForHunk(h.hunkId)
-      .filter((c) => c.hunkOldStart !== undefined && c.hunkOldEnd !== undefined)
-      .map((c) => ({ id: c.id, start: c.hunkOldStart!, end: c.hunkOldEnd! }))
+    const marks =
+      scope === 'full'
+        ? commentsForHunk(h.hunkId)
+            .filter((c) => c.hunkOldStart !== undefined && c.hunkOldEnd !== undefined)
+            .map((c) => ({ id: c.id, start: c.hunkOldStart!, end: c.hunkOldEnd! }))
+        : []
     const editing = editingHunkIds.has(h.hunkId)
     const saving = savingEditIds.has(h.hunkId)
     const draft = inlineEditDrafts.get(h.hunkId) ?? h.newText
@@ -1534,10 +1616,17 @@ function renderDiffHtml(h: ReviewHunk): string {
         `<button class="btn quiet" data-action="cancel-inline-edit" data-hunk="${id}"${saving ? ' disabled' : ''}>取消</button>` +
         `<button class="btn primary" data-action="save-inline-edit" data-hunk="${id}"${saving ? ' disabled' : ''}>${saving ? `${icon('loader', 13, 'spin')}保存中` : `${icon('check', 13)}保存`}</button>` +
         `</div></div></div>`
-      : `<div class="diff-text ${modeCls} split-col-editable" data-split-editable="${id}" title="双击直接编辑修订稿">${renderDiffSideHtml(h.wordDiff, 'new', typoMode)}</div>`
+      : `<div class="diff-text ${modeCls} split-col-editable" data-split-editable="${id}" title="双击直接编辑修订稿">${renderDiffSideHtml(activeDiff, 'new', typoMode)}</div>`
+    const leftLabel =
+      scope === 'incremental'
+        ? h.acceptedText !== undefined
+          ? L('上次保留版', 'Last kept')
+          : `${L('上一轮', 'Prior')} (${escapeHtml(h.priorRevisionLabel || 'prev')})`
+        : `原稿 L${h.oldStart}`
     return (
+      scopeBar +
       `<div class="split-diff">` +
-      `<div class="split-col"><div class="split-col-head"><div class="split-col-label">原稿 L${h.oldStart}</div></div><div class="diff-text ${modeCls}">${renderDiffSideHtml(h.wordDiff, 'old', typoMode, { oldText: h.oldText, marks })}</div></div>` +
+      `<div class="split-col"><div class="split-col-head"><div class="split-col-label">${leftLabel}</div></div><div class="diff-text ${modeCls}">${renderDiffSideHtml(activeDiff, 'old', typoMode, { oldText: activeLeftText, marks })}</div></div>` +
       `<div class="split-col"><div class="split-col-head"><div class="split-col-label">修订 L${h.newStart}${endLine > h.newStart ? `–${endLine}` : ''}</div>${rightAction}</div>${rightBody}</div>` +
       `</div>`
     )
@@ -1547,7 +1636,8 @@ function renderDiffHtml(h: ReviewHunk): string {
   const before = showCtx && h.contextBefore.trim() ? `<div class="diff-context before">${escapeHtml(h.contextBefore.trim())}</div>` : ''
   const after = showCtx && h.contextAfter.trim() ? `<div class="diff-context after">${escapeHtml(h.contextAfter.trim())}</div>` : ''
   return (
-    `<div>${before}<div class="diff-text ${modeCls}">${renderDiffInlineHtml(h.wordDiff, {
+    scopeBar +
+    `<div>${before}<div class="diff-text ${modeCls}">${renderDiffInlineHtml(activeDiff, {
       hunkId: h.hunkId,
       mode: typoMode,
       allowFold: true,
@@ -3338,6 +3428,15 @@ async function handleAction(el: HTMLElement): Promise<void> {
       } finally {
         isGitClosing = false
         renderCompareBar()
+      }
+      return
+    }
+    case 'set-hunk-scope': {
+      const hid = el.dataset.hunk
+      const sc = el.dataset.scope as 'incremental' | 'full' | undefined
+      if (hid && (sc === 'incremental' || sc === 'full')) {
+        hunkDiffScopeMode.set(hid, sc)
+        render()
       }
       return
     }

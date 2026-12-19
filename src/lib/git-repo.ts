@@ -1087,6 +1087,32 @@ function parseBlamePorcelainLineMap(stdout: string): Map<number, string> {
   return lineToSha
 }
 
+function reconstructPriorHunkText(
+  h: { newStart: number; newLines: number; newText?: string },
+  deltaHunks: RawDiffHunk[]
+): string | null {
+  if (!h.newText || h.newLines <= 0 || deltaHunks.length === 0) return null
+  const hStart = h.newStart
+  const hEnd = h.newStart + h.newLines - 1
+  const overlapping = deltaHunks
+    .filter((dh) => {
+      const dStart = dh.newStart
+      const dEnd = dh.newStart + Math.max(0, dh.newLines - 1)
+      if (dh.newLines === 0) return dStart >= hStart - 1 && dStart <= hEnd
+      return dStart >= hStart && dEnd <= hEnd
+    })
+    .sort((a, b) => b.newStart - a.newStart)
+  if (overlapping.length === 0) return null
+  const lines = h.newText.split('\n')
+  for (const dh of overlapping) {
+    const relIdx = dh.newLines === 0 ? Math.max(0, dh.newStart - hStart + 1) : dh.newStart - hStart
+    if (relIdx < 0 || relIdx > lines.length) continue
+    const oldLinesArr = dh.oldLines > 0 ? dh.oldText.split('\n') : []
+    lines.splice(relIdx, dh.newLines, ...oldLinesArr)
+  }
+  return lines.join('\n')
+}
+
 /**
  * Collect per-hunk & per-image Git commit provenance and working-tree uncommitted status
  * over `baseCommit..targetRef` (and working tree when writable).
@@ -1096,7 +1122,17 @@ export async function collectProvenanceForDiff(opts: {
   baseCommit: string
   targetRef: string
   isReadOnly: boolean
-  hunks: Pick<ReviewHunk, 'file' | 'newStart' | 'newLines' | 'isDeletedFile' | 'sourceKind'>[]
+  hunks: Pick<
+    ReviewHunk,
+    | 'file'
+    | 'newStart'
+    | 'newLines'
+    | 'newText'
+    | 'isDeletedFile'
+    | 'sourceKind'
+    | 'reopenedAfterEdit'
+    | 'acceptedText'
+  >[]
   images: Pick<ReviewImageChange, 'file' | 'changeKind' | 'isUntracked'>[]
   changelogDraftCommit?: string | null
 }): Promise<DiffProvenanceMap> {
@@ -1105,6 +1141,7 @@ export async function collectProvenanceForDiff(opts: {
   const uncommittedHunkKeys = new Set<string>()
   const commitsByImageFile = new Map<string, GitCommitMeta[]>()
   const uncommittedImageFiles = new Set<string>()
+  const priorRevisionByHunkKey = new Map<string, { text: string; label: string }>()
   let latestChangelogTimestamp: number | null = null
 
   const headRef = isReadOnly ? targetRef : 'HEAD'
@@ -1168,6 +1205,7 @@ export async function collectProvenanceForDiff(opts: {
 
   // 2. Detect uncommitted edits against HEAD (only in writable worktree mode)
   const uncommittedRangesByFile = new Map<string, { start: number; end: number }[]>()
+  const wtDiffHunksByFile = new Map<string, RawDiffHunk[]>()
   if (!isReadOnly) {
     const trackedTextFiles = Array.from(
       new Set(
@@ -1186,6 +1224,9 @@ export async function collectProvenanceForDiff(opts: {
           const end = wh.newStart + Math.max(0, wh.newLines - 1)
           list.push({ start, end })
           uncommittedRangesByFile.set(wh.file, list)
+          const hList = wtDiffHunksByFile.get(wh.file) ?? []
+          hList.push(wh)
+          wtDiffHunksByFile.set(wh.file, hList)
         }
       } catch {
         // ignore
@@ -1220,10 +1261,20 @@ export async function collectProvenanceForDiff(opts: {
     }
   }
 
-  // 3. Map each hunk to its commits via per-file git blame
+  // 3. Map each hunk to its commits via per-file git blame + multi-commit git log -L history
   const hunksByFile = new Map<
     string,
-    Pick<ReviewHunk, 'file' | 'newStart' | 'newLines' | 'isDeletedFile' | 'sourceKind'>[]
+    Pick<
+      ReviewHunk,
+      | 'file'
+      | 'newStart'
+      | 'newLines'
+      | 'newText'
+      | 'isDeletedFile'
+      | 'sourceKind'
+      | 'reopenedAfterEdit'
+      | 'acceptedText'
+    >[]
   >()
   for (const h of hunks) {
     if (h.sourceKind === 'untracked') continue
@@ -1232,8 +1283,25 @@ export async function collectProvenanceForDiff(opts: {
     hunksByFile.set(h.file, list)
   }
 
+  const parentDiffCache = new Map<string, RawDiffHunk[]>()
+  const getParentDiffHunks = async (parentRef: string, file: string): Promise<RawDiffHunk[]> => {
+    const cacheKey = `${parentRef}::${file}`
+    const cached = parentDiffCache.get(cacheKey)
+    if (cached) return cached
+    try {
+      const diffOut = await runGit(cwd, ['diff', '-U0', parentRef, headRef, '--', file], 8_000)
+      const parsed = parseUnifiedDiff(diffOut)
+      parentDiffCache.set(cacheKey, parsed)
+      return parsed
+    } catch {
+      parentDiffCache.set(cacheKey, [])
+      return []
+    }
+  }
+
   for (const [file, fileHunks] of hunksByFile.entries()) {
     const wtRanges = uncommittedRangesByFile.get(file) ?? []
+    const wtFileHunks = wtDiffHunksByFile.get(file) ?? []
     let blameMap: Map<number, string> | null = null
 
     if (commitMap.size > 0 && fileHunks.some((h) => !h.isDeletedFile && h.newLines > 0)) {
@@ -1271,6 +1339,60 @@ export async function collectProvenanceForDiff(opts: {
       return fileFallbackCommits
     }
 
+    // Helper: shift working-tree line number back to HEAD line coordinates for git log -L
+    const toHeadLine = (wtLine: number): number => {
+      let delta = 0
+      for (const wh of wtFileHunks) {
+        const whEnd = wh.newStart + Math.max(0, wh.newLines - 1)
+        if (whEnd < wtLine) {
+          delta += wh.newLines - wh.oldLines
+        }
+      }
+      return Math.max(1, wtLine - delta)
+    }
+
+    // Batch git log -L lookups when multiple commits exist in base..head so multi-pass edits on
+    // the same paragraph show their full chronological timeline (not just the last blame commit).
+    const logLMap = new Map<string, string[]>()
+    if (commitMap.size > 1) {
+      const candidates = fileHunks
+        .filter((h) => !h.isDeletedFile && h.newLines > 0)
+        .slice(0, 60)
+      const BATCH = 6
+      for (let i = 0; i < candidates.length; i += BATCH) {
+        const chunk = candidates.slice(i, i + BATCH)
+        await Promise.all(
+          chunk.map(async (h) => {
+            const key = `${h.file}::${h.newStart}::${h.newLines}`
+            const start = toHeadLine(h.newStart)
+            const end = Math.max(start, toHeadLine(h.newStart + Math.max(0, h.newLines - 1)))
+            try {
+              const out = await runGit(
+                cwd,
+                [
+                  'log',
+                  '-s',
+                  '--no-merges',
+                  '--format=%H',
+                  '-L',
+                  `${start},${end}:${file}`,
+                  `${baseCommit}..${headRef}`
+                ],
+                5_000
+              )
+              const shas = out
+                .split('\n')
+                .map((s) => s.trim())
+                .filter((s) => /^[0-9a-f]{40}$/.test(s))
+              if (shas.length > 0) logLMap.set(key, shas)
+            } catch {
+              // ignore (e.g. brand-new uncommitted lines outside HEAD range)
+            }
+          })
+        )
+      }
+    }
+
     for (const h of fileHunks) {
       const key = `${h.file}::${h.newStart}::${h.newLines}`
       const hStart = h.newStart
@@ -1289,6 +1411,15 @@ export async function collectProvenanceForDiff(opts: {
 
       const foundCommits: GitCommitMeta[] = []
       const seenSha = new Set<string>()
+      const addSha = (sha: string) => {
+        if (seenSha.has(sha)) return
+        const meta = commitMap.get(sha)
+        if (meta) {
+          seenSha.add(sha)
+          foundCommits.push(meta)
+        }
+      }
+
       if (blameMap && h.newLines > 0 && !h.isDeletedFile) {
         for (let ln = hStart; ln <= hEnd; ln += 1) {
           const sha = blameMap.get(ln)
@@ -1297,24 +1428,50 @@ export async function collectProvenanceForDiff(opts: {
             uncommittedHunkKeys.add(key)
             continue
           }
-          if (seenSha.has(sha)) continue
-          const meta = commitMap.get(sha)
-          if (meta) {
-            seenSha.add(sha)
-            foundCommits.push(meta)
-          }
+          addSha(sha)
         }
+      }
+
+      for (const sha of logLMap.get(key) ?? []) {
+        addSha(sha)
       }
 
       // Pure deletions or deleted files aren't in blame output; fall back to file-level commits in range
       if (foundCommits.length === 0 && (h.newLines === 0 || h.isDeletedFile)) {
         const fallback = await getFileFallbackCommits()
-        foundCommits.push(...fallback)
+        for (const c of fallback) addSha(c.sha)
       }
 
       if (foundCommits.length > 0) {
-        foundCommits.sort((a, b) => b.timestamp - a.timestamp)
+        foundCommits.sort((a, b) => a.timestamp - b.timestamp)
         commitsByHunkKey.set(key, foundCommits)
+      }
+
+      // Legacy fallback for reopened hunks that predate acceptedText capture:
+      // reconstruct the exact text immediately prior to the latest edit/commit.
+      if (h.reopenedAfterEdit && !h.acceptedText && !h.isDeletedFile && h.newLines > 0) {
+        if (uncommittedHunkKeys.has(key) && wtFileHunks.length > 0) {
+          const prior = reconstructPriorHunkText(h, wtFileHunks)
+          if (prior && prior !== h.newText) {
+            priorRevisionByHunkKey.set(key, { text: prior, label: 'HEAD' })
+          }
+        } else if (foundCommits.length >= 2) {
+          const latest = foundCommits[foundCommits.length - 1]
+          try {
+            const parentShort = (
+              await runGit(cwd, ['rev-parse', '--short', `${latest.sha}^`], 4_000)
+            ).trim()
+            if (parentShort) {
+              const parentHunks = await getParentDiffHunks(parentShort, file)
+              const prior = reconstructPriorHunkText(h, parentHunks)
+              if (prior && prior !== h.newText) {
+                priorRevisionByHunkKey.set(key, { text: prior, label: parentShort })
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
       }
     }
   }
@@ -1327,7 +1484,7 @@ export async function collectProvenanceForDiff(opts: {
         const shas = (
           await runGit(
             cwd,
-            ['log', '--no-merges', '-n', '2', '--format=%H', `${baseCommit}..${headRef}`, '--', im.file],
+            ['log', '--no-merges', '-n', '3', '--format=%H', `${baseCommit}..${headRef}`, '--', im.file],
             6_000
           )
         )
@@ -1337,6 +1494,7 @@ export async function collectProvenanceForDiff(opts: {
         const list = shas
           .map((sha) => commitMap.get(sha))
           .filter((c): c is GitCommitMeta => Boolean(c))
+          .sort((a, b) => a.timestamp - b.timestamp)
         if (list.length > 0) {
           commitsByImageFile.set(im.file, list)
         }
@@ -1351,6 +1509,7 @@ export async function collectProvenanceForDiff(opts: {
     uncommittedHunkKeys,
     commitsByImageFile,
     uncommittedImageFiles,
-    latestChangelogTimestamp
+    latestChangelogTimestamp,
+    priorRevisionByHunkKey
   }
 }

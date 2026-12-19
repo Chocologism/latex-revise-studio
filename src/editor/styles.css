@@ -1117,6 +1117,53 @@ html:not(.light) .pdf-pages-stack.warm-tint .pdf-page-canvas {
   border-radius: 4px;
   flex: 0 0 auto;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.timeline-tag {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 0 6px;
+  border-radius: 4px;
+  margin-right: 4px;
+  vertical-align: baseline;
+}
+
+.timeline-tag.initial {
+  background: var(--muted);
+  color: var(--fg-2);
+}
+
+.timeline-tag.later {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.reopen-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 7px;
+  background: var(--warn-bg);
+  border: 1px solid rgba(217, 119, 6, 0.22);
+  font-size: 12px;
+}
+
+.reopen-scope-note {
+  color: var(--warn);
+  font-weight: 500;
+  min-width: 0;
+}
+
+.reopen-scope-seg {
+  flex: 0 0 auto;
 }
 
 .tag-pill.warn {

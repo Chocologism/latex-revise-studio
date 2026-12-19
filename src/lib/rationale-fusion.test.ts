@@ -154,6 +154,9 @@ test('merges multi-pass changelogs chronologically, overlays deltas on text & fi
   assert.equal(hunks[1].feedbackItems[1].origin, 'changelog-delta')
   assert.equal(hunks[1].feedbackItems[1].iterationTag, 'R1.4')
   assert.equal(hunks[1].needsDecision, false)
+  // Historical R1.1 conflict background stays viewable as closed context without triggering yellow flag
+  assert.equal(hunks[1].feedbackItems[0].decisionResolved, true)
+  assert.ok(hunks[1].feedbackItems[0].decisionDetail?.includes('斜率'))
   assert.equal(unmatchedDecisions.length, 1)
   assert.equal(unmatchedDecisions[0].id, 'R1-C15')
 
@@ -380,6 +383,109 @@ test('worker binds/clears per-branch changelog folders and auto-detects repo-sta
       assert.equal(cleared.ok, true)
       assert.equal(cleared.document?.changelogSource?.mode, 'repo-standard')
       assert.equal(cleared.document?.hunks[0].feedbackItems[0].id, 'STD-1')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('captures acceptedText on keep and isolates post-accept edits via incrementalWordDiff + multi-commit git log -L', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-inc-diff-'))
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+  try {
+    const repo = path.join(root, 'paper')
+    fs.mkdirSync(repo, { recursive: true })
+    fs.writeFileSync(
+      path.join(repo, 'main.tex'),
+      '\\documentclass{article}\n\\begin{document}\nOriginal baseline sentence about a faint sub-arc.\n\\end{document}\n',
+      'utf8'
+    )
+    gitSync(repo, ['init', '-b', 'main'])
+    gitSync(repo, ['add', '.'])
+    gitSync(repo, ['commit', '-m', 'base'], {
+      GIT_AUTHOR_DATE: '2026-12-01T10:00:00+00:00',
+      GIT_COMMITTER_DATE: '2026-12-01T10:00:00+00:00'
+    })
+
+    gitSync(repo, ['checkout', '-b', 'revise/R1'])
+    // Pass 1: big rewrite on line 3
+    fs.writeFileSync(
+      path.join(repo, 'main.tex'),
+      '\\documentclass{article}\n\\begin{document}\nCompletely rewritten paragraph describing the local sub-arc emission clearly.\n\\end{document}\n',
+      'utf8'
+    )
+    gitSync(repo, ['add', 'main.tex'])
+    gitSync(repo, ['commit', '-m', 'revise(R1.1): rewrite line 3 for clarity'], {
+      GIT_AUTHOR_DATE: '2026-12-10T10:00:00+00:00',
+      GIT_COMMITTER_DATE: '2026-12-10T10:00:00+00:00'
+    })
+
+    const host = mockHost({
+      capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
+      results: { 'workspace.list': { workspaces: [], truncated: false } },
+      settings: { language: 'en', runnerMode: 'auto', maxConcurrency: 3 }
+    })
+    const worker = await mountWorker(main, { host })
+    try {
+      // Open and accept Pass 1
+      const first = await worker.request('studio.openReview', { worktreePath: repo })
+      assert.equal(first.document.hunks.length, 1)
+      const acc = await worker.request('studio.setHunkStatus', {
+        worktreePath: repo,
+        hunkId: 'H01',
+        status: 'accepted'
+      })
+      assert.equal(acc.ok, true)
+      assert.equal(
+        acc.document?.hunks[0].acceptedText,
+        'Completely rewritten paragraph describing the local sub-arc emission clearly.'
+      )
+
+      // Pass 2: external commit only changes `sub-arc` -> `secondary arc` on the same line 3
+      fs.writeFileSync(
+        path.join(repo, 'main.tex'),
+        '\\documentclass{article}\n\\begin{document}\nCompletely rewritten paragraph describing the local secondary arc emission clearly.\n\\end{document}\n',
+        'utf8'
+      )
+      gitSync(repo, ['add', 'main.tex'])
+      gitSync(repo, ['commit', '-m', 'revise(R1.4): unify sub-arc to secondary arc'], {
+        GIT_AUTHOR_DATE: '2026-12-12T10:00:00+00:00',
+        GIT_COMMITTER_DATE: '2026-12-12T10:00:00+00:00'
+      })
+
+      const refreshed = await worker.request('studio.refreshSession', {
+        worktreePath: repo,
+        preserveDecisions: true
+      })
+      const h = refreshed.document.hunks[0]
+      assert.equal(h.status, 'pending')
+      assert.equal(h.reopenedAfterEdit, true)
+      assert.equal(
+        h.acceptedText,
+        'Completely rewritten paragraph describing the local sub-arc emission clearly.'
+      )
+      assert.ok(h.incrementalWordDiff && h.incrementalWordDiff.length > 0)
+      const incChanged = h.incrementalWordDiff
+        .filter((s) => s.kind !== 'equal')
+        .map((s) => `${s.kind}:${s.text.trim()}`)
+      assert.ok(incChanged.some((x) => x.includes('del:sub-arc')))
+      assert.ok(incChanged.some((x) => x.includes('add:secondary')))
+      // Earlier accepted words must stay equal in incremental diff!
+      assert.ok(!incChanged.some((x) => x.includes('Completely') || x.includes('Original')))
+
+      // Multi-commit chronological timeline from git log -L: both R1.1 and R1.4 appear oldest -> newest!
+      assert.equal(h.feedbackItems.length, 2)
+      assert.ok(h.feedbackItems[0].rationale.includes('revise(R1.1)'))
+      assert.ok(h.feedbackItems[1].rationale.includes('revise(R1.4)'))
     } finally {
       await worker.deactivate()
     }

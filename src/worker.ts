@@ -1910,6 +1910,16 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       hunk.status = status
       hunk.reopenedAfterEdit = undefined
+      if (status === 'accepted') {
+        hunk.acceptedText = hunk.newText
+        hunk.acceptedAt = Date.now()
+        hunk.acceptedCommit = existing.doc.headCommit || undefined
+        hunk.priorRevisionText = undefined
+        hunk.priorRevisionLabel = undefined
+        hunk.incrementalWordDiff = undefined
+      } else if (status === 'reverted') {
+        hunk.incrementalWordDiff = undefined
+      }
       existing.doc.worktreeFingerprint = await computeWorktreeFingerprint({
         cwd: existing.doc.worktreePath,
         baseCommit: existing.doc.baseCommit,

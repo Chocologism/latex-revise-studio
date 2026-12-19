@@ -370,6 +370,8 @@ export type ParsedChangelog = {
   draftCommit: string | null
   defaultTexFile: string | null
   decisions: Map<string, ParsedDecisionEntry>
+  /** All historical decision entries across passes (retained for reference even after closure) */
+  historicalDecisions?: Map<string, ParsedDecisionEntry>
   hasDecisionSection?: boolean
   decisionsAllClosed?: boolean
   openDecisionIds?: Set<string>
@@ -394,6 +396,8 @@ export type DiffProvenanceMap = {
   commitsByImageFile: Map<string, GitCommitMeta[]>
   uncommittedImageFiles: Set<string>
   latestChangelogTimestamp?: number | null
+  /** Fallback previous-commit text for legacy reopened hunks without stored acceptedText */
+  priorRevisionByHunkKey?: Map<string, { text: string; label: string }>
 }
 
 const IMAGE_PATH_RE = /([A-Za-z0-9_./-]+\.(?:pdf|png|jpe?g|svg|eps|webp|gif))/gi
@@ -846,7 +850,6 @@ export function mergeParsedChangelogs(
 
   const tableById = new Map<string, ParsedTableItem>()
   const historicalDecisions = new Map<string, ParsedDecisionEntry>()
-  let lastFullTablePassIdx = -1
 
   for (let i = 0; i < parsedList.length; i += 1) {
     const p = parsedList[i].parsed
@@ -859,7 +862,6 @@ export function mergeParsedChangelogs(
     }
 
     if (p.tableItems.length > 0) {
-      lastFullTablePassIdx = i
       for (const item of p.tableItems) {
         const prev = tableById.get(item.id)
         if (!prev) {
@@ -868,13 +870,23 @@ export function mergeParsedChangelogs(
           const mergedImageHints = Array.from(
             new Set([...(prev.imageHints ?? []), ...(item.imageHints ?? [])])
           )
+          // Preserve earlier richer rationale so a condensed later summary table never wipes detail
+          const keepPrevRationale = prev.rationale.length >= item.rationale.length * 0.9
+          const mergedRanges =
+            item.lineRanges.length > 0
+              ? item.lineRanges.length >= prev.lineRanges.length
+                ? item.lineRanges
+                : [...prev.lineRanges, ...item.lineRanges.filter((r) => !prev.lineRanges.some((pr) => pr.start === r.start && pr.end === r.end))]
+              : prev.lineRanges
           tableById.set(item.id, {
             ...prev,
             ...item,
             author: item.author || prev.author,
-            source: item.source || prev.source,
+            source: prev.source.length >= item.source.length ? prev.source : item.source,
             fileHint: item.fileHint || prev.fileHint,
-            lineRanges: item.lineRanges.length > 0 ? item.lineRanges : prev.lineRanges,
+            lineRanges: mergedRanges,
+            rationale: keepPrevRationale ? prev.rationale : item.rationale,
+            iterationTag: keepPrevRationale ? prev.iterationTag : item.iterationTag,
             ...(mergedImageHints.length > 0 ? { imageHints: mergedImageHints } : {})
           })
         }
@@ -882,24 +894,31 @@ export function mergeParsedChangelogs(
     }
 
     for (const [k, d] of p.decisions.entries()) {
-      historicalDecisions.set(k, d)
+      const prevDec = historicalDecisions.get(k)
+      if (!prevDec) {
+        historicalDecisions.set(k, d)
+      } else {
+        historicalDecisions.set(k, {
+          id: d.id,
+          tag: d.tag || prevDec.tag,
+          detail: d.detail.length >= prevDec.detail.length ? d.detail : prevDec.detail,
+          defaultHandling: d.defaultHandling || prevDec.defaultHandling,
+          overrideHint: d.overrideHint || prevDec.overrideHint
+        })
+      }
     }
   }
 
   merged.tableItems = [...tableById.values()]
+  merged.historicalDecisions = historicalDecisions
 
-  // Keep all delta items from passes strictly after the latest full traceability table,
-  // plus any image-targeting delta from earlier passes (which carry richer figure details).
+  // Keep chronological delta items from every pass so each subsequent iteration's edits
+  // appear cleanly after the initial traceability rationale.
   const seenDeltaKeys = new Set<string>()
   for (let i = 0; i < parsedList.length; i += 1) {
     const p = parsedList[i].parsed
     const deltas = p.deltaItems ?? []
     for (const d of deltas) {
-      const include =
-        lastFullTablePassIdx < 0 ||
-        i > lastFullTablePassIdx ||
-        (d.imageHints && d.imageHints.length > 0)
-      if (!include) continue
       const key = `${d.iterationTag ?? ''}::${d.spanRaw}::${d.rationale.slice(0, 48)}`
       if (seenDeltaKeys.has(key)) continue
       seenDeltaKeys.add(key)
@@ -1025,20 +1044,37 @@ export function attachMetadataToHunks(
 
     const feedbackItems: FeedbackMeta[] = []
     for (const item of matchedItems) {
-      // Collect both exact decision (e.g. R1-C06) and sub-decisions (e.g. R1-C13a, R1-C13b)
-      const matchingDecs: ParsedDecisionEntry[] = []
-      const seenDec = new Set<string>()
-      for (const [k, d] of parsed.decisions.entries()) {
-        if (k === item.id || d.id === item.id || d.id.replace(/[a-z]$/, '') === item.id) {
-          if (!seenDec.has(d.id)) {
-            seenDec.add(d.id)
-            matchingDecs.push(d)
-            matchedDecisionIds.add(d.id)
-            matchedDecisionIds.add(k)
+      // Collect active decisions first; if already resolved in a later pass, fall back to
+      // historicalDecisions so rich conflict/default background remains viewable without yellow alert.
+      const collectFromMap = (
+        map: Map<string, ParsedDecisionEntry> | undefined,
+        trackMatched: boolean
+      ): ParsedDecisionEntry[] => {
+        if (!map) return []
+        const out: ParsedDecisionEntry[] = []
+        const seenDec = new Set<string>()
+        for (const [k, d] of map.entries()) {
+          if (k === item.id || d.id === item.id || d.id.replace(/[a-z]$/, '') === item.id) {
+            if (!seenDec.has(d.id)) {
+              seenDec.add(d.id)
+              out.push(d)
+              if (trackMatched) {
+                matchedDecisionIds.add(d.id)
+                matchedDecisionIds.add(k)
+              }
+            }
           }
         }
+        if (trackMatched && out.length > 0) matchedDecisionIds.add(item.id)
+        return out
       }
-      if (matchingDecs.length > 0) matchedDecisionIds.add(item.id)
+
+      const activeDecs = collectFromMap(parsed.decisions, true)
+      const histDecs =
+        activeDecs.length === 0 ? collectFromMap(parsed.historicalDecisions, false) : []
+      const matchingDecs = activeDecs.length > 0 ? activeDecs : histDecs
+      const isActiveDecision = activeDecs.length > 0
+      const isResolvedHistorical = activeDecs.length === 0 && histDecs.length > 0
 
       const primaryDec = matchingDecs[0]
       const combinedDetail = matchingDecs
@@ -1058,7 +1094,8 @@ export function attachMetadataToHunks(
         source: item.source,
         status: item.status,
         rationale: item.rationale,
-        needsDecision: matchingDecs.length > 0,
+        needsDecision: isActiveDecision,
+        ...(isResolvedHistorical ? { decisionResolved: true } : {}),
         decisionTag: primaryDec?.tag,
         decisionDetail: combinedDetail || undefined,
         defaultHandling: primaryDec?.defaultHandling || undefined,
@@ -1115,6 +1152,31 @@ export function attachMetadataToHunks(
     )
     const nextStatus = shouldReopen ? 'pending' : (prev?.status ?? 'pending')
     const reopenedAfterEdit = shouldReopen ? true : (!contentChangedFromPrev ? prev?.reopenedAfterEdit : undefined)
+
+    // Preserve exact snapshot of the text last accepted by the user so post-accept edits
+    // can be diffed incrementally (`acceptedText -> newText`) instead of mixing old & new edits.
+    let acceptedText: string | undefined
+    let acceptedAt: number | undefined
+    let acceptedCommit: string | undefined
+    if (shouldReopen && prev?.status === 'accepted') {
+      acceptedText = prev.acceptedText ?? prev.newText
+      acceptedAt = prev.acceptedAt
+      acceptedCommit = prev.acceptedCommit
+    } else if (nextStatus === 'accepted') {
+      acceptedText = prev?.acceptedText ?? raw.newText
+      acceptedAt = prev?.acceptedAt
+      acceptedCommit = prev?.acceptedCommit
+    } else if (reopenedAfterEdit) {
+      acceptedText = prev?.acceptedText
+      acceptedAt = prev?.acceptedAt
+      acceptedCommit = prev?.acceptedCommit
+    }
+
+    const incrementalWordDiff =
+      reopenedAfterEdit && acceptedText && acceptedText !== raw.newText
+        ? computeWordDiff(acceptedText, raw.newText)
+        : undefined
+
     const hasChangelog = feedbackItems.some(
       (f) => !f.origin || f.origin === 'changelog' || f.origin === 'changelog-delta'
     )
@@ -1153,7 +1215,11 @@ export function attachMetadataToHunks(
       ...(raw.isNewFile ? { isNewFile: true } : {}),
       ...(raw.isDeletedFile ? { isDeletedFile: true } : {}),
       contentHash,
-      ...(reopenedAfterEdit ? { reopenedAfterEdit: true } : {})
+      ...(reopenedAfterEdit ? { reopenedAfterEdit: true } : {}),
+      ...(acceptedText !== undefined ? { acceptedText } : {}),
+      ...(acceptedAt !== undefined ? { acceptedAt } : {}),
+      ...(acceptedCommit ? { acceptedCommit } : {}),
+      ...(incrementalWordDiff ? { incrementalWordDiff } : {})
     }
   })
 
@@ -1270,7 +1336,11 @@ export function mergeGitProvenance(
         : []
       : commits
 
-    const extraFeedback = eligibleCommits.slice(0, 3).map(commitToFeedbackMeta)
+    // Present commits in chronological order (oldest -> newest) so earlier vs later edits are crystal clear
+    const chronological = [...eligibleCommits]
+      .sort((a, b) => a.timestamp - b.timestamp)
+      .slice(-4)
+    const extraFeedback = chronological.map(commitToFeedbackMeta)
     const combinedFeedback =
       extraFeedback.length > 0 ? [...h.feedbackItems, ...extraFeedback] : h.feedbackItems
 
@@ -1279,11 +1349,28 @@ export function mergeGitProvenance(
       nextSourceKind = 'git-commit'
     }
 
+    // Legacy fallback for reopened hunks that predate acceptedText capture:
+    // use the immediate prior commit text so users can still isolate the newest pass's diff.
+    let priorRevisionText = h.priorRevisionText
+    let priorRevisionLabel = h.priorRevisionLabel
+    let incrementalWordDiff = h.incrementalWordDiff
+    if (h.reopenedAfterEdit && !h.acceptedText && !incrementalWordDiff) {
+      const prior = provenance.priorRevisionByHunkKey?.get(key)
+      if (prior && prior.text !== h.newText) {
+        priorRevisionText = prior.text
+        priorRevisionLabel = prior.label
+        incrementalWordDiff = computeWordDiff(prior.text, h.newText)
+      }
+    }
+
     return {
       ...h,
       feedbackItems: combinedFeedback,
       sourceKind: nextSourceKind,
-      ...(hasUncommitted ? { hasUncommittedChanges: true } : {})
+      ...(hasUncommitted ? { hasUncommittedChanges: true } : {}),
+      ...(priorRevisionText !== undefined ? { priorRevisionText } : {}),
+      ...(priorRevisionLabel ? { priorRevisionLabel } : {}),
+      ...(incrementalWordDiff ? { incrementalWordDiff } : {})
     }
   })
 
