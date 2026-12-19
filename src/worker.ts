@@ -1319,7 +1319,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     const repos = [...reposByRoot.values()].sort((a, b) => a.paperSlug.localeCompare(b.paperSlug))
     summaries.sort((a, b) => {
       if (a.isMainWorktree !== b.isMainWorktree) return a.isMainWorktree ? 1 : -1
-      return a.paperSlug.localeCompare(b.paperSlug) || a.branch.localeCompare(b.branch)
+      const aHas = a.totalHunks + (a.imageCount ?? 0) > 0
+      const bHas = b.totalHunks + (b.imageCount ?? 0) > 0
+      if (aHas !== bHas) return bHas ? 1 : -1
+      return (
+        b.totalHunks + (b.imageCount ?? 0) - (a.totalHunks + (a.imageCount ?? 0)) ||
+        a.paperSlug.localeCompare(b.paperSlug) ||
+        a.branch.localeCompare(b.branch)
+      )
     })
     return {
       repos,
