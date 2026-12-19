@@ -340,12 +340,17 @@ test('watchSession immediately syncs stale pre-upgrade review JSON containing ol
   const worker = await mountWorker(main, { host })
   try {
     await worker.request('studio.watchSession', { worktreePath: wtFeature, active: true })
-    // Give the immediate startup sync check a moment to complete
-    await new Promise((r) => setTimeout(r, 450))
-    const updated = JSON.parse(fs.readFileSync(staleSessionPath, 'utf8')) as {
+    // Poll briefly until the immediate startup sync check writes the updated fingerprint
+    let updated: {
       worktreeFingerprint?: string
       hunks: { newText: string }[]
       imageChanges?: { file: string; changeKind: string }[]
+    } = { hunks: [] }
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline) {
+      updated = JSON.parse(fs.readFileSync(staleSessionPath, 'utf8'))
+      if (updated.worktreeFingerprint) break
+      await new Promise((r) => setTimeout(r, 50))
     }
     assert.ok(updated.worktreeFingerprint, 'stale review JSON should be immediately synced with fingerprint')
     assert.ok(updated.hunks.some((h) => h.newText.includes('Committed R1.4 revision sentence.')))

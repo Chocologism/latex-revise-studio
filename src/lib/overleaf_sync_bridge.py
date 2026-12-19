@@ -9,13 +9,16 @@ Commands (via stdin JSON `cmd`):
   - `pull_check`: Read-only pull of remote ZIP + threads into local main repo
     (writing threads to the plugin's OS cache path when provided) to detect
     concurrent collaborator edits or new review comments before pushing.
-  - `push`: Incremental upload (and optional delete) of explicitly confirmed
-    changed text and binary/image files using Overleaf/ShareLaTeX HTTP + CSRF APIs.
+  - `push`: Lossless Overleaf / ShareLaTeX Socket.IO OT (`applyOtUpdate`) for
+    existing text documents (preserving online inline comment anchors, fail-closed
+    without destructive overwrite) + incremental HTTP `/upload` for images/binaries
+    and newly added files.
 """
 
 from __future__ import annotations
 
 import base64
+import difflib
 import hashlib
 import io
 import json
@@ -464,7 +467,10 @@ def _index_entities(entities_json: dict | None) -> tuple[dict[str, str], dict[st
 class _SimpleWebSocket:
     """Minimal zero-dependency RFC 6455 WebSocket client over Python stdlib."""
 
-    def __init__(self, base_url: str, ws_path: str, headers: dict[str, str] | None = None, timeout: int = 15):
+    _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    _MAX_MSG_BYTES = 32 * 1024 * 1024
+
+    def __init__(self, base_url: str, ws_path: str, headers: dict[str, str] | None = None, timeout: int = 20):
         parsed = urllib.parse.urlparse(base_url)
         use_tls = parsed.scheme == "https"
         host = parsed.hostname or ""
@@ -499,10 +505,26 @@ class _SimpleWebSocket:
             if not chunk:
                 raise RuntimeError("WebSocket handshake closed prematurely")
             buf += chunk
+            if len(buf) > 65536:
+                raise RuntimeError("WebSocket handshake response headers too large")
         head, self._leftover = buf.split(b"\r\n\r\n", 1)
-        status_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+        head_lines = head.decode("latin1", errors="replace").split("\r\n")
+        status_line = head_lines[0] if head_lines else ""
+        if " 401 " in status_line or " 403 " in status_line:
+            raise AuthError(f"WebSocket 鉴权失败（{status_line}），请刷新平台 Cookie")
         if " 101 " not in status_line:
             raise RuntimeError(f"WebSocket upgrade rejected: {status_line}")
+
+        resp_headers: dict[str, str] = {}
+        for hline in head_lines[1:]:
+            if ":" in hline:
+                hk, hv = hline.split(":", 1)
+                resp_headers[hk.strip().lower()] = hv.strip()
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + self._WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        if resp_headers.get("sec-websocket-accept") != expected_accept:
+            raise RuntimeError("WebSocket Sec-WebSocket-Accept mismatch")
 
     def _read_exact(self, n: int) -> bytes:
         out = bytearray()
@@ -535,8 +557,11 @@ class _SimpleWebSocket:
         self.sock.sendall(bytes(header) + masked)
 
     def recv_text(self) -> str:
+        fragments: list[bytes] = []
+        total_len = 0
         while True:
             b1, b2 = self._read_exact(2)
+            fin = bool(b1 & 0x80)
             opcode = b1 & 0x0F
             masked = bool(b2 & 0x80)
             length = b2 & 0x7F
@@ -544,17 +569,26 @@ class _SimpleWebSocket:
                 length = struct.unpack("!H", self._read_exact(2))[0]
             elif length == 127:
                 length = struct.unpack("!Q", self._read_exact(8))[0]
+            if length > self._MAX_MSG_BYTES:
+                raise RuntimeError(f"WebSocket frame too large ({length} B)")
             mask = self._read_exact(4) if masked else b""
             data = self._read_exact(length) if length else b""
             if masked:
                 data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
             if opcode == 0x8:  # close
                 raise EOFError("WebSocket closed by peer")
-            if opcode == 0x9:  # ping -> pong
+            if opcode == 0x9:  # ping -> pong (may arrive mid-fragmented message)
                 self._send_pong(data)
                 continue
+            if opcode == 0xA:  # pong
+                continue
             if opcode in (0x1, 0x2, 0x0):
-                return data.decode("utf-8", errors="replace")
+                fragments.append(data)
+                total_len += len(data)
+                if total_len > self._MAX_MSG_BYTES:
+                    raise RuntimeError(f"WebSocket message too large ({total_len} B)")
+                if fin:
+                    return b"".join(fragments).decode("utf-8", errors="replace")
 
     def _send_pong(self, payload: bytes) -> None:
         mask = os.urandom(4)
@@ -569,50 +603,375 @@ class _SimpleWebSocket:
             pass
 
 
-def _fetch_root_folder_via_socketio(client: OverleafHttpClient, project_id: str) -> dict | None:
-    """Fallback to fetch rootFolder IDs via Overleaf Socket.IO when /entities lacks folder IDs."""
-    try:
+_OT_TOKEN_RE = re.compile(r"\\[A-Za-z@]+\*?|[^\W_]+|\s+|.", re.DOTALL)
+
+
+def _utf16_len(text: str) -> int:
+    if text.isascii():
+        return len(text)
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _build_utf16_offsets(text: str) -> list[int]:
+    if text.isascii():
+        return list(range(len(text) + 1))
+    offsets = [0] * (len(text) + 1)
+    pos = 0
+    for i, ch in enumerate(text):
+        pos += 2 if ord(ch) > 0xFFFF else 1
+        offsets[i + 1] = pos
+    return offsets
+
+
+def apply_ot_ops_locally(text: str, ops: list[dict]) -> str:
+    """Apply ShareJS text OT operations in exact JS UTF-16 code-unit space."""
+    buf = bytearray(text.encode("utf-16-le"))
+    for comp in ops:
+        p = int(comp["p"])
+        byte_p = p * 2
+        if "d" in comp:
+            del_bytes = str(comp["d"]).encode("utf-16-le")
+            end = byte_p + len(del_bytes)
+            actual = bytes(buf[byte_p:end])
+            if actual != del_bytes:
+                raise ValueError(
+                    f"OT delete mismatch at UTF-16 offset {p}: expected {comp['d']!r}, got {actual.decode('utf-16-le', errors='replace')!r}"
+                )
+            del buf[byte_p:end]
+        if "i" in comp:
+            ins_bytes = str(comp["i"]).encode("utf-16-le")
+            buf[byte_p:byte_p] = ins_bytes
+    return buf.decode("utf-16-le")
+
+
+def _refine_block_edits(
+    old_blk: str, new_blk: str, base_offset: int
+) -> list[tuple[int, int, str]]:
+    """Refine a replaced line block into minimal token-level surgical edits."""
+    old_toks = _OT_TOKEN_RE.findall(old_blk)
+    new_toks = _OT_TOKEN_RE.findall(new_blk)
+
+    # Guard performance on huge rewrites by falling back to sentence/chunk tokens first
+    if len(old_toks) + len(new_toks) > 12000:
+        sent_re = re.compile(r"[^.\n!?]+[.\n!?]*", re.DOTALL)
+        old_toks = sent_re.findall(old_blk)
+        new_toks = sent_re.findall(new_blk)
+
+    tok_offsets = [0] * (len(old_toks) + 1)
+    cur = 0
+    for idx, tok in enumerate(old_toks):
+        cur += len(tok)
+        tok_offsets[idx + 1] = cur
+
+    edits: list[tuple[int, int, str]] = []
+    sm = difflib.SequenceMatcher(None, old_toks, new_toks, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        s = base_offset + tok_offsets[i1]
+        e = base_offset + tok_offsets[i2]
+        ins = "".join(new_toks[j1:j2])
+        if s == e and not ins:
+            continue
+        edits.append((s, e, ins))
+    return edits
+
+
+def compute_surgical_ot_ops(old_text: str, new_text: str) -> list[dict]:
+    """Compute minimal right-to-left ShareJS OT ops that preserve untouched comment anchors."""
+    old_norm = old_text
+    new_norm = new_text.replace("\r\n", "\n").replace("\r", "\n") if "\r" not in old_text else new_text
+    if old_norm == new_norm:
+        return []
+
+    old_lines = old_norm.splitlines(keepends=True)
+    new_lines = new_norm.splitlines(keepends=True)
+    line_offsets = [0] * (len(old_lines) + 1)
+    cur = 0
+    for idx, ln in enumerate(old_lines):
+        cur += len(ln)
+        line_offsets[idx + 1] = cur
+
+    raw_edits: list[tuple[int, int, str]] = []
+    sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        s = line_offsets[i1]
+        e = line_offsets[i2]
+        if tag == "delete":
+            raw_edits.append((s, e, ""))
+        elif tag == "insert":
+            raw_edits.append((s, s, "".join(new_lines[j1:j2])))
+        elif tag == "replace":
+            old_blk = "".join(old_lines[i1:i2])
+            new_blk = "".join(new_lines[j1:j2])
+            raw_edits.extend(_refine_block_edits(old_blk, new_blk, s))
+
+    if not raw_edits:
+        return []
+
+    # Sort strictly right-to-left (highest offset first) so earlier ops never shift later offsets
+    raw_edits.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for k in range(len(raw_edits) - 1):
+        higher_s = raw_edits[k][0]
+        lower_e = raw_edits[k + 1][1]
+        if higher_s < lower_e:
+            raise RuntimeError("Overlapping OT edit ranges detected; aborted safely")
+
+    utf16_offsets = _build_utf16_offsets(old_norm)
+    ops: list[dict] = []
+    for s, e, ins in raw_edits:
+        p = utf16_offsets[s]
+        if e > s:
+            ops.append({"p": p, "d": old_norm[s:e]})
+        if ins:
+            ops.append({"p": p, "i": ins})
+
+    # Mandatory end-to-end local simulation check before any remote write
+    simulated = apply_ot_ops_locally(old_norm, ops)
+    if simulated != new_norm:
+        raise RuntimeError("OT diff local verification failed; aborted with zero remote writes")
+    return ops
+
+
+def chunk_ot_ops(ops: list[dict], max_ops: int = 120, max_bytes: int = 28000) -> list[list[dict]]:
+    """Split right-to-left OT ops into bounded packets while keeping same-offset d/i pairs atomic."""
+    if not ops:
+        return []
+    groups: list[list[dict]] = []
+    i = 0
+    while i < len(ops):
+        if i + 1 < len(ops) and ops[i].get("p") == ops[i + 1].get("p") and "d" in ops[i] and "i" in ops[i + 1]:
+            groups.append([ops[i], ops[i + 1]])
+            i += 2
+        else:
+            groups.append([ops[i]])
+            i += 1
+
+    chunks: list[list[dict]] = []
+    cur_chunk: list[dict] = []
+    cur_bytes = 2  # []
+    for grp in groups:
+        grp_bytes = len(json.dumps(grp, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if cur_chunk and (len(cur_chunk) + len(grp) > max_ops or cur_bytes + grp_bytes > max_bytes):
+            chunks.append(cur_chunk)
+            cur_chunk = []
+            cur_bytes = 2
+        cur_chunk.extend(grp)
+        cur_bytes += grp_bytes
+    if cur_chunk:
+        chunks.append(cur_chunk)
+    return chunks
+
+
+class OverleafRealtimeSession:
+    """Dual-dialect Overleaf / Overleaf CE Socket.IO 0.9 real-time OT session."""
+
+    def __init__(self, client: OverleafHttpClient, project_id: str, timeout: int = 25):
+        self.client = client
+        self.project_id = project_id
+        self.timeout = timeout
+        self.ws: _SimpleWebSocket | None = None
+        self.project: dict | None = None
+        self._ack_id = 1
+
+    def connect(self) -> dict:
         ts_ms = int(time.time() * 1000)
-        st, _, raw = client.request("GET", f"/socket.io/1/?projectId={project_id}&t={ts_ms}", timeout=15)
+        st, _, raw = self.client.request(
+            "GET", f"/socket.io/1/?projectId={self.project_id}&t={ts_ms}", timeout=self.timeout
+        )
         if st != 200:
-            return None
+            raise RuntimeError(f"Socket.IO handshake failed (HTTP {st})")
         sid = raw.decode("utf-8", errors="replace").split(":", 1)[0].strip()
         if not sid:
-            return None
-        ws = _SimpleWebSocket(
-            client.base_url,
-            f"/socket.io/1/websocket/{sid}?projectId={project_id}",
+            raise RuntimeError("Socket.IO handshake returned empty session ID")
+
+        self.ws = _SimpleWebSocket(
+            self.client.base_url,
+            f"/socket.io/1/websocket/{sid}?projectId={self.project_id}",
             headers={
-                "Cookie": client.cookie_header,
-                "Origin": client.base_url,
-                "Referer": f"{client.base_url}/project/{project_id}",
+                "Cookie": self.client.cookie_header,
+                "Origin": self.client.base_url,
+                "Referer": f"{self.client.base_url}/project/{self.project_id}",
                 "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
             },
-            timeout=15,
+            timeout=self.timeout,
         )
-        try:
-            for _ in range(25):
-                msg = ws.recv_text()
-                if msg.startswith("2::"):
-                    ws.send_text("2::")
-                    continue
-                if msg.startswith("5:::"):
-                    ev = json.loads(msg[4:])
-                    if ev.get("name") == "connectionAccepted":
-                        ws.send_text(
-                            "5:1+::"
-                            + json.dumps({"name": "joinProject", "args": [{"project_id": project_id}]})
+
+        join_ack_prefix: str | None = None
+        for _ in range(40):
+            msg = self._recv_non_heartbeat()
+            if msg.startswith("0::"):
+                raise RuntimeError("Socket.IO session disconnected by server during connect")
+            if msg.startswith("7::"):
+                raise RuntimeError(f"Socket.IO server error: {msg[:200]}")
+            if join_ack_prefix and msg.startswith(join_ack_prefix):
+                args = json.loads(msg[len(join_ack_prefix) :])
+                if isinstance(args, list) and len(args) >= 2:
+                    if args[0]:
+                        raise RuntimeError(f"joinProject rejected: {args[0]}")
+                    if isinstance(args[1], dict):
+                        self.project = args[1]
+                        return self.project
+            if msg.startswith("5:::"):
+                ev = json.loads(msg[4:])
+                ev_name = ev.get("name")
+                ev_args = ev.get("args") or []
+                # Dialect A: classic ShareLaTeX / self-hosted Overleaf CE pushes joinProjectResponse immediately
+                if ev_name == "joinProjectResponse" and ev_args and isinstance(ev_args[0], dict):
+                    proj = (
+                        ev_args[0].get("project")
+                        if isinstance(ev_args[0].get("project"), dict)
+                        else (ev_args[0] if "rootFolder" in ev_args[0] else None)
+                    )
+                    if isinstance(proj, dict):
+                        self.project = proj
+                        return self.project
+                # Dialect B: modern Overleaf / CE emits connectionAccepted and awaits joinProject
+                if ev_name == "connectionAccepted" and not join_ack_prefix:
+                    aid = self._next_ack()
+                    join_ack_prefix = f"6:::{aid}+"
+                    self.ws.send_text(
+                        f"5:{aid}+::"
+                        + json.dumps(
+                            {"name": "joinProject", "args": [{"project_id": self.project_id}]},
+                            separators=(",", ":"),
                         )
-                elif msg.startswith("6:::1+"):
-                    args = json.loads(msg[6:])
-                    if isinstance(args, list) and len(args) >= 2 and isinstance(args[1], dict):
-                        return args[1]
+                    )
+        raise RuntimeError("Timed out waiting for Overleaf project join response")
+
+    def _next_ack(self) -> int:
+        aid = self._ack_id
+        self._ack_id += 1
+        return aid
+
+    def _recv_non_heartbeat(self) -> str:
+        assert self.ws is not None
+        for _ in range(40):
+            msg = self.ws.recv_text()
+            if msg.startswith("2::"):
+                self.ws.send_text("2::")
+                continue
+            return msg
+        raise RuntimeError("Too many Socket.IO heartbeats without response")
+
+    def join_doc(self, doc_id: str) -> tuple[list[str], int, dict]:
+        assert self.ws is not None
+        aid = self._next_ack()
+        ack_prefix = f"6:::{aid}+"
+        self.ws.send_text(
+            f"5:{aid}+::"
+            + json.dumps(
+                {"name": "joinDoc", "args": [doc_id, {"encodeRanges": True}]},
+                separators=(",", ":"),
+            )
+        )
+        for _ in range(40):
+            msg = self._recv_non_heartbeat()
+            if msg.startswith("0::"):
+                raise RuntimeError("Socket.IO session disconnected by server during joinDoc")
+            if msg.startswith("7::"):
+                raise RuntimeError(f"Socket.IO error during joinDoc: {msg[:200]}")
+            if msg.startswith(ack_prefix):
+                dack = json.loads(msg[len(ack_prefix) :])
+                if not isinstance(dack, list) or len(dack) < 3:
+                    raise RuntimeError(f"Unexpected joinDoc reply: {dack!r}")
+                if dack[0]:
+                    raise RuntimeError(f"joinDoc rejected: {dack[0]}")
+                lines = dack[1] if isinstance(dack[1], list) else []
+                version = int(dack[2])
+                ranges = dack[4] if len(dack) >= 5 and isinstance(dack[4], dict) else {}
+                return lines, version, ranges
+        raise RuntimeError(f"Timed out waiting for joinDoc({doc_id})")
+
+    def apply_ot_chunks(self, doc_id: str, start_version: int, chunks: list[list[dict]]) -> int:
+        assert self.ws is not None
+        cur_v = start_version
+        for idx, chunk in enumerate(chunks):
+            aid = self._next_ack()
+            ack_prefix = f"6:::{aid}+"
+            payload = {"doc": doc_id, "op": chunk, "v": cur_v}
+            self.ws.send_text(
+                f"5:{aid}+::"
+                + json.dumps(
+                    {"name": "applyOtUpdate", "args": [doc_id, payload]},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+
+            ack_ok = False
+            applied_v: int | None = None
+            for _ in range(80):
+                msg = self._recv_non_heartbeat()
+                if msg.startswith("0::"):
+                    raise RuntimeError("Socket.IO session disconnected by server during applyOtUpdate")
+                if msg.startswith("7::"):
+                    raise RuntimeError(f"Socket.IO error during applyOtUpdate: {msg[:200]}")
+                if msg.startswith(ack_prefix):
+                    raw_ack = msg[len(ack_prefix) :]
+                    ack_args = json.loads(raw_ack) if raw_ack else []
+                    if isinstance(ack_args, list) and ack_args and ack_args[0]:
+                        raise RuntimeError(f"applyOtUpdate rejected (chunk {idx + 1}/{len(chunks)}): {ack_args[0]}")
+                    ack_ok = True
+                elif msg.startswith("5:::"):
+                    ev = json.loads(msg[4:])
+                    ev_name = ev.get("name")
+                    ev_args = ev.get("args") or []
+                    if ev_name == "otUpdateError":
+                        raise RuntimeError(f"Server otUpdateError (chunk {idx + 1}/{len(chunks)}): {ev_args}")
+                    if ev_name == "otUpdateApplied" and ev_args and isinstance(ev_args[0], dict):
+                        applied = ev_args[0]
+                        ev_doc = applied.get("doc")
+                        if ev_doc and ev_doc != doc_id:
+                            continue
+                        # An op-ful broadcast means a collaborator edited this doc concurrently!
+                        if applied.get("op"):
+                            raise RuntimeError(
+                                "检测到合作者正在同时在线编辑该文档，已安全中止 OT 推送以防冲突，请先重新拉取检查。"
+                            )
+                        applied_v = int(applied.get("v", cur_v))
+                if ack_ok and applied_v is not None:
                     break
-        finally:
-            ws.close()
+
+            if not ack_ok or applied_v is None:
+                raise RuntimeError(
+                    f"Timed out waiting for otUpdateApplied confirmation (chunk {idx + 1}/{len(chunks)})"
+                )
+            cur_v = applied_v + 1
+        return cur_v
+
+    def leave_doc(self, doc_id: str) -> None:
+        if not self.ws:
+            return
+        try:
+            self.ws.send_text(
+                "5:::" + json.dumps({"name": "leaveDoc", "args": [doc_id]}, separators=(",", ":"))
+            )
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if not self.ws:
+            return
+        try:
+            self.ws.send_text("0::")
+        except Exception:
+            pass
+        self.ws.close()
+        self.ws = None
+
+
+def _fetch_root_folder_via_socketio(client: OverleafHttpClient, project_id: str) -> dict | None:
+    """Fallback to fetch rootFolder IDs via Overleaf Socket.IO when /entities lacks folder IDs."""
+    sess = OverleafRealtimeSession(client, project_id, timeout=15)
+    try:
+        return sess.connect()
     except Exception:
         return None
-    return None
+    finally:
+        sess.close()
 
 
 def cmd_push(req: dict) -> dict:
@@ -627,102 +986,200 @@ def cmd_push(req: dict) -> dict:
     csrf, entities = client.fetch_csrf_and_entities(project_id)
     folders, files_map, root_folder_id = _index_entities(entities)
 
-    if not root_folder_id:
-        proj_meta = _fetch_root_folder_via_socketio(client, project_id)
-        if proj_meta:
-            folders, files_map, root_folder_id = _index_entities(proj_meta)
+    has_text_updates = any(
+        str(a.get("action") or "update") == "update" and str(a.get("kind") or "") == "text"
+        for a in actions
+    )
 
-    if not root_folder_id:
-        # Try extracting root_folder_id directly from project HTML bootstrap JSON
-        st, _, raw = client.request(
-            "GET",
-            f"/project/{project_id}",
-            headers={"Accept": "text/html,*/*"},
-            timeout=25,
-        )
-        if st == 200:
-            html = raw.decode("utf-8", errors="replace")
-            m = re.search(r'"rootFolder"\s*:\s*\[\s*\{\s*"_id"\s*:\s*"([a-f0-9]{24})"', html)
-            if m:
-                root_folder_id = m.group(1)
-                folders[""] = root_folder_id
-
-    if not root_folder_id:
-        return {
-            "ok": False,
-            "pushedCount": 0,
-            "deletedCount": 0,
-            "failedFiles": [],
-            "summary": "无法获取线上项目根目录 ID",
-            "error": "未能从目标 LaTeX 平台获取项目 rootFolder ID（请确认 Cookie 有效且对该项目具有编辑权限）。",
-        }
-
-    def ensure_folder_id(rel_dir: str) -> str:
-        clean = rel_dir.strip("/")
-        if not clean or clean == ".":
-            return root_folder_id
-        if clean in folders:
-            return folders[clean]
-        parts = clean.split("/")
-        parent_path = ""
-        parent_id = root_folder_id
-        for p in parts:
-            cur_path = f"{parent_path}/{p}" if parent_path else p
-            if cur_path in folders:
-                parent_id = folders[cur_path]
-            else:
-                parent_id = client.create_folder(project_id, csrf, parent_id, p)
-                folders[cur_path] = parent_id
-            parent_path = cur_path
-        return parent_id
-
-    pushed_count = 0
-    deleted_count = 0
-    failed: list[dict[str, str]] = []
-
-    for act in actions:
-        local_rel = str(act.get("file") or "")
-        remote_rel = str(act.get("remotePath") or local_rel).lstrip("/")
-        op = str(act.get("action") or "update")
-        if not local_rel or not remote_rel:
-            continue
-
+    # Open one live Socket.IO session up front whenever updating text docs (or needing rootFolder IDs)
+    # so existing .tex/.bib documents use surgical comment-preserving OT instead of destructive /upload.
+    rt_session: OverleafRealtimeSession | None = None
+    rt_connect_error: str | None = None
+    if has_text_updates or not root_folder_id:
+        candidate = OverleafRealtimeSession(client, project_id, timeout=25)
         try:
-            if op == "delete":
-                if not allow_delete:
-                    continue
-                target_ent = files_map.get(remote_rel)
-                if not target_ent:
-                    continue
-                client.delete_entity(project_id, csrf, target_ent[0], target_ent[1])
-                deleted_count += 1
-            else:
-                abs_local = worktree_path / local_rel
-                if not abs_local.is_file():
-                    failed.append({"file": local_rel, "error": "本地文件不存在"})
-                    continue
-                parent_dir = str(Path(remote_rel).parent).replace("\\", "/")
-                if parent_dir == ".":
-                    parent_dir = ""
-                fname = Path(remote_rel).name
-                folder_id = ensure_folder_id(parent_dir)
-                client.upload_file(project_id, csrf, folder_id, fname, abs_local.read_bytes())
-                pushed_count += 1
+            proj_meta = candidate.connect()
+            rt_session = candidate
+            if proj_meta:
+                sf, sfiles, sroot = _index_entities(proj_meta)
+                if sroot:
+                    folders, files_map, root_folder_id = sf, sfiles, sroot
+        except AuthError:
+            candidate.close()
+            raise
         except Exception as exc:
-            failed.append({"file": local_rel, "error": str(exc)})
+            candidate.close()
+            rt_connect_error = str(exc)
 
-    ok = len(failed) == 0
-    summary = f"已同步 {pushed_count} 个文件" + (f"，删除 {deleted_count} 个" if deleted_count else "")
-    if failed:
-        summary += f"，{len(failed)} 个失败"
-    return {
-        "ok": ok,
-        "pushedCount": pushed_count,
-        "deletedCount": deleted_count,
-        "failedFiles": failed,
-        "summary": summary,
-        **({"error": failed[0]["error"]} if failed else {}),
-    }
+    try:
+        if not root_folder_id:
+            # Try extracting root_folder_id directly from project HTML bootstrap JSON
+            st, _, raw = client.request(
+                "GET",
+                f"/project/{project_id}",
+                headers={"Accept": "text/html,*/*"},
+                timeout=25,
+            )
+            if st == 200:
+                html = raw.decode("utf-8", errors="replace")
+                m = re.search(r'"rootFolder"\s*:\s*\[\s*\{\s*"_id"\s*:\s*"([a-f0-9]{24})"', html)
+                if m:
+                    root_folder_id = m.group(1)
+                    folders[""] = root_folder_id
+
+        if not root_folder_id:
+            return {
+                "ok": False,
+                "pushedCount": 0,
+                "deletedCount": 0,
+                "otDocsCount": 0,
+                "otOpsCount": 0,
+                "preservedCommentsCount": 0,
+                "uploadedCount": 0,
+                "failedFiles": [],
+                "summary": "无法获取线上项目根目录 ID",
+                "error": "未能从目标 LaTeX 平台获取项目 rootFolder ID（请确认 Cookie 有效且对该项目具有编辑权限）。",
+            }
+
+        def ensure_folder_id(rel_dir: str) -> str:
+            clean = rel_dir.strip("/")
+            if not clean or clean == ".":
+                return root_folder_id
+            if clean in folders:
+                return folders[clean]
+            parts = clean.split("/")
+            parent_path = ""
+            parent_id = root_folder_id
+            for p in parts:
+                cur_path = f"{parent_path}/{p}" if parent_path else p
+                if cur_path in folders:
+                    parent_id = folders[cur_path]
+                else:
+                    parent_id = client.create_folder(project_id, csrf, parent_id, p)
+                    folders[cur_path] = parent_id
+                parent_path = cur_path
+            return parent_id
+
+        pushed_count = 0
+        deleted_count = 0
+        ot_docs_count = 0
+        ot_ops_total = 0
+        preserved_comments_total = 0
+        uploaded_count = 0
+        failed: list[dict[str, str]] = []
+
+        for act in actions:
+            local_rel = str(act.get("file") or "")
+            remote_rel = str(act.get("remotePath") or local_rel).lstrip("/")
+            op = str(act.get("action") or "update")
+            kind = str(act.get("kind") or "binary")
+            if not local_rel or not remote_rel:
+                continue
+
+            try:
+                if op == "delete":
+                    if not allow_delete:
+                        continue
+                    target_ent = files_map.get(remote_rel)
+                    if not target_ent:
+                        continue
+                    client.delete_entity(project_id, csrf, target_ent[0], target_ent[1])
+                    deleted_count += 1
+                else:
+                    abs_local = worktree_path / local_rel
+                    if not abs_local.is_file():
+                        failed.append({"file": local_rel, "error": "本地文件不存在"})
+                        continue
+
+                    target_ent = files_map.get(remote_rel)
+                    is_text_update = op == "update" and kind == "text" and not (
+                        target_ent is not None and target_ent[0] == "file"
+                    )
+
+                    if is_text_update:
+                        # Fail closed for existing text docs: NEVER silently overwrite via /upload
+                        # because whole-file replacement destroys inline comment anchors.
+                        if rt_session is None:
+                            reason = rt_connect_error or "无法建立 Socket.IO 实时通道"
+                            failed.append(
+                                {
+                                    "file": local_rel,
+                                    "error": f"为保护线上批注锚点已拒绝整文件覆盖上传（实时 OT 连接失败：{reason}）",
+                                }
+                            )
+                            continue
+                        if target_ent is None or target_ent[0] != "doc":
+                            failed.append(
+                                {
+                                    "file": local_rel,
+                                    "error": f"未在线上项目目录树中找到文本文档 {remote_rel}（已安全中止以防覆盖异常）",
+                                }
+                            )
+                            continue
+                        doc_id = target_ent[1]
+                        doc_lines, version, ranges = rt_session.join_doc(doc_id)
+                        try:
+                            remote_text = "\n".join(doc_lines)
+                            local_text = abs_local.read_text(encoding="utf-8")
+                            ops = compute_surgical_ot_ops(remote_text, local_text)
+                            if ops:
+                                chunks = chunk_ot_ops(ops)
+                                # Verify chunk-by-chunk replay locally before sending any packet
+                                sim_chunked = remote_text
+                                for ch in chunks:
+                                    sim_chunked = apply_ot_ops_locally(sim_chunked, ch)
+                                expected_local = local_text.replace("\r\n", "\n").replace("\r", "\n") if "\r" not in remote_text else local_text
+                                if sim_chunked != expected_local:
+                                    raise RuntimeError("OT chunked replay verification failed; aborted with zero remote writes")
+                                rt_session.apply_ot_chunks(doc_id, version, chunks)
+                                ot_ops_total += len(ops)
+                            ot_docs_count += 1
+                            preserved_comments_total += len((ranges or {}).get("comments") or [])
+                            pushed_count += 1
+                        finally:
+                            rt_session.leave_doc(doc_id)
+                    else:
+                        parent_dir = str(Path(remote_rel).parent).replace("\\", "/")
+                        if parent_dir == ".":
+                            parent_dir = ""
+                        fname = Path(remote_rel).name
+                        folder_id = ensure_folder_id(parent_dir)
+                        client.upload_file(project_id, csrf, folder_id, fname, abs_local.read_bytes())
+                        uploaded_count += 1
+                        pushed_count += 1
+            except Exception as exc:
+                failed.append({"file": local_rel, "error": str(exc)})
+
+        ok = len(failed) == 0
+        summary_parts: list[str] = []
+        if ot_docs_count > 0:
+            ot_desc = f"{ot_docs_count} 个文本已无损 OT 同步（{ot_ops_total} 处差分"
+            if preserved_comments_total > 0:
+                ot_desc += f" · 保留 {preserved_comments_total} 条线上批注"
+            ot_desc += "）"
+            summary_parts.append(ot_desc)
+        if uploaded_count > 0:
+            summary_parts.append(f"{uploaded_count} 个图片/新文件已上传")
+        if deleted_count > 0:
+            summary_parts.append(f"删除 {deleted_count} 个")
+        summary = "；".join(summary_parts) if summary_parts else f"已同步 {pushed_count} 个文件"
+        if failed:
+            summary += f"（{len(failed)} 个失败）"
+        return {
+            "ok": ok,
+            "pushedCount": pushed_count,
+            "deletedCount": deleted_count,
+            "otDocsCount": ot_docs_count,
+            "otOpsCount": ot_ops_total,
+            "preservedCommentsCount": preserved_comments_total,
+            "uploadedCount": uploaded_count,
+            "failedFiles": failed,
+            "summary": summary,
+            **({"error": failed[0]["error"]} if failed else {}),
+        }
+    finally:
+        if rt_session is not None:
+            rt_session.close()
 
 
 def main() -> int:

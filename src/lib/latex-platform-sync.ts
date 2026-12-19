@@ -678,6 +678,12 @@ export async function executeRemoteSyncPush(opts: {
     ok: Boolean(res.ok),
     pushedCount: Number(res.pushedCount ?? 0),
     deletedCount: Number(res.deletedCount ?? 0),
+    ...(res.otDocsCount !== undefined ? { otDocsCount: Number(res.otDocsCount) } : {}),
+    ...(res.otOpsCount !== undefined ? { otOpsCount: Number(res.otOpsCount) } : {}),
+    ...(res.preservedCommentsCount !== undefined
+      ? { preservedCommentsCount: Number(res.preservedCommentsCount) }
+      : {}),
+    ...(res.uploadedCount !== undefined ? { uploadedCount: Number(res.uploadedCount) } : {}),
     failedFiles: Array.isArray(res.failedFiles)
       ? (res.failedFiles as { file: string; error: string }[])
       : [],

@@ -2560,11 +2560,15 @@ function renderSyncModal(): void {
                 const checked = syncSelectedFiles.has(a.file)
                 const badgeCls = a.action === 'delete' ? 'danger' : a.action === 'add' ? 'info' : 'neutral'
                 const badgeTxt = a.action === 'delete' ? L('删除', 'Delete') : a.action === 'add' ? L('新增', 'Add') : L('更新', 'Update')
+                const methodBadge =
+                  a.action === 'update' && a.kind === 'text'
+                    ? `<span class="tag-pill info" title="${L('通过 Overleaf 实时 OT 字符级微创差分同步，完整保留线上批注位置', 'Synced via surgical Overleaf OT diff to preserve online comment anchors')}">${L('无损 OT 差分', 'Lossless OT')}</span>`
+                    : `<span class="tag-pill neutral">${a.kind === 'binary' ? L('图片/二进制', 'Binary') : L('新文本', 'New text')}</span>`
                 return (
                   `<li><label class="sync-file-row">` +
                   `<input type="checkbox" data-sync-file="${escapeHtml(a.file)}"${checked ? ' checked' : ''} />` +
                   `<span class="tag-pill ${badgeCls}">${badgeTxt}</span>` +
-                  `<span class="tag-pill neutral">${a.kind === 'binary' ? L('图片/二进制', 'Binary') : L('文本', 'Text')}</span>` +
+                  methodBadge +
                   `<code>${escapeHtml(a.remotePath)}</code>` +
                   `<span class="other-file-size">${formatBytes(a.sizeBytes)}</span>` +
                   `</label></li>`

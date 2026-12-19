@@ -1,12 +1,357 @@
 import { execFileSync } from 'node:child_process'
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as http from 'node:http'
+import type { Duplex } from 'node:stream'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { parseLatexProjectUrl } from './latex-platform-sync'
 import { resolvePythonBin } from './pdf-bridge'
 import * as main from '../worker'
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url))
+const BRIDGE_SCRIPT_DIR = THIS_DIR
+
+interface MockOtOp {
+  p: number
+  d?: string
+  i?: string
+}
+
+interface MockCommentRange {
+  id: string
+  p: number
+  text: string
+}
+
+interface MockOverleafServerOpts {
+  projectId: string
+  cookieToken: string
+  dialect: 'classic-joinProjectResponse' | 'modern-connectionAccepted'
+  entitiesFormat?: 'rootFolder' | 'flat-no-ids'
+  disableSocketIo?: boolean
+  injectCollaboratorOpOnUpdate?: boolean
+  initialDocText: string
+  initialDocVersion?: number
+  initialComments?: MockCommentRange[]
+}
+
+function encodeWsFrame(text: string, opcode = 0x1, fin = true): Buffer {
+  const payload = Buffer.from(text, 'utf8')
+  const b1 = (fin ? 0x80 : 0x00) | (opcode & 0x0f)
+  let header: Buffer
+  if (payload.length < 126) {
+    header = Buffer.from([b1, payload.length])
+  } else if (payload.length < 65536) {
+    header = Buffer.alloc(4)
+    header[0] = b1
+    header[1] = 126
+    header.writeUInt16BE(payload.length, 2)
+  } else {
+    header = Buffer.alloc(10)
+    header[0] = b1
+    header[1] = 127
+    header.writeBigUInt64BE(BigInt(payload.length), 2)
+  }
+  return Buffer.concat([header, payload])
+}
+
+/** Apply ShareJS OT ops in JS UTF-16 code-unit space + update RangesTracker comments identically to Overleaf. */
+function applyMockShareJsUpdate(
+  docText: string,
+  comments: MockCommentRange[],
+  ops: MockOtOp[]
+): { nextText: string; nextComments: MockCommentRange[] } {
+  let text = docText
+  const nextComments = comments.map((c) => ({ ...c }))
+  for (const op of ops) {
+    const p = op.p
+    if (typeof op.d === 'string') {
+      const slice = text.slice(p, p + op.d.length)
+      if (slice !== op.d) {
+        throw new Error(`Delete component does not match at ${p}: expected ${JSON.stringify(op.d)}, got ${JSON.stringify(slice)}`)
+      }
+      text = text.slice(0, p) + text.slice(p + op.d.length)
+      const dlen = op.d.length
+      for (const c of nextComments) {
+        const s = c.p
+        const e = c.p + c.text.length
+        const ns = s <= p ? s : s >= p + dlen ? s - dlen : p
+        const ne = e <= p ? e : e >= p + dlen ? e - dlen : p
+        c.p = ns
+        c.text = text.slice(ns, ne)
+      }
+    }
+    if (typeof op.i === 'string') {
+      text = text.slice(0, p) + op.i + text.slice(p)
+      const ilen = op.i.length
+      for (const c of nextComments) {
+        const s = c.p
+        const e = c.p + c.text.length
+        const ns = s >= p ? s + ilen : s
+        const ne = e >= p ? e + ilen : e
+        c.p = ns
+        c.text = text.slice(ns, ne)
+      }
+    }
+  }
+  return { nextText: text, nextComments }
+}
+
+function createMockOverleafServer(opts: MockOverleafServerOpts) {
+  let remoteDocText = opts.initialDocText
+  let remoteDocVersion = opts.initialDocVersion ?? 10
+  let commentRanges: MockCommentRange[] = (opts.initialComments ?? []).map((c) => ({ ...c }))
+  let remoteZip = createZipBuffer({ 'main.tex': remoteDocText })
+
+  const createdFolders: string[] = []
+  const uploadedFiles: { folderId: string; filename: string; csrf: string; cookie: string; bytes: number }[] = []
+  const appliedOtChunks: { v: number; opCount: number }[] = []
+  const sockets = new Set<Duplex>()
+
+  const rootFolderObj = {
+    _id: 'root00000000000000000001',
+    docs: [{ _id: 'doc1', name: 'main.tex' }],
+    fileRefs: [],
+    folders: []
+  }
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const cookie = String(req.headers.cookie || '')
+    if (!cookie.includes(`overleaf.sid=${opts.cookieToken}`)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' })
+      res.end('Forbidden')
+      return
+    }
+
+    if (req.method === 'GET' && url.pathname === `/project/${opts.projectId}`) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(
+        `<html><head><meta name="ol-csrfToken" content="csrf-secret-xyz"></head><body><script>window.project = {"rootFolder":[{"_id":"root00000000000000000001"}]};</script></body></html>`
+      )
+      return
+    }
+    if (req.method === 'GET' && url.pathname === `/project/${opts.projectId}/entities`) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      if (opts.entitiesFormat === 'flat-no-ids') {
+        res.end(JSON.stringify({ project_id: opts.projectId, entities: [{ path: '/main.tex', type: 'doc' }] }))
+      } else {
+        res.end(JSON.stringify({ project_id: opts.projectId, rootFolder: [rootFolderObj] }))
+      }
+      return
+    }
+    if (req.method === 'GET' && url.pathname === `/project/${opts.projectId}/download/zip`) {
+      res.writeHead(200, { 'Content-Type': 'application/zip' })
+      res.end(remoteZip)
+      return
+    }
+    if (req.method === 'GET' && url.pathname === `/project/${opts.projectId}/threads`) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end('{}')
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/socket.io/1/') {
+      if (opts.disableSocketIo) {
+        res.writeHead(503, { 'Content-Type': 'text/plain' })
+        res.end('Socket.IO disabled')
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end('mock-sid-999:60:60:websocket')
+      return
+    }
+    if (req.method === 'POST' && url.pathname === `/project/${opts.projectId}/folder`) {
+      const chunks: Buffer[] = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { name: string }
+        createdFolders.push(body.name)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ _id: `fld_${body.name}` }))
+      })
+      return
+    }
+    if (req.method === 'POST' && url.pathname === `/project/${opts.projectId}/upload`) {
+      const chunks: Buffer[] = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const buf = Buffer.concat(chunks)
+        uploadedFiles.push({
+          folderId: url.searchParams.get('folder_id') || '',
+          filename: url.searchParams.get('qqfilename') || '',
+          csrf: String(req.headers['x-csrf-token'] || ''),
+          cookie,
+          bytes: buf.length
+        })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ success: true }))
+      })
+      return
+    }
+    res.writeHead(404)
+    res.end('Not found')
+  })
+
+  server.on('upgrade', (req, socket) => {
+    const cookie = String(req.headers.cookie || '')
+    const wsKey = String(req.headers['sec-websocket-key'] || '')
+    if (opts.disableSocketIo || !cookie.includes(`overleaf.sid=${opts.cookieToken}`) || !wsKey) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+      socket.destroy()
+      return
+    }
+    const accept = crypto
+      .createHash('sha1')
+      .update(`${wsKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64')
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    )
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+
+    const sendSio = (msg: string, fragment = false) => {
+      if (fragment && msg.length > 16) {
+        const mid = Math.floor(msg.length / 2)
+        socket.write(encodeWsFrame(msg.slice(0, mid), 0x1, false))
+        socket.write(encodeWsFrame(msg.slice(mid), 0x0, true))
+      } else {
+        socket.write(encodeWsFrame(msg))
+      }
+    }
+
+    // Send Socket.IO connect + heartbeat + dialect-specific handshake
+    sendSio('1::')
+    sendSio('2::')
+    if (opts.dialect === 'classic-joinProjectResponse') {
+      sendSio(
+        `5:::${JSON.stringify({
+          name: 'joinProjectResponse',
+          args: [{ publicId: opts.projectId, project: { _id: opts.projectId, rootFolder: [rootFolderObj] } }]
+        })}`,
+        true
+      )
+    } else {
+      sendSio(`5:::${JSON.stringify({ name: 'connectionAccepted', args: [null, 'client-1'] })}`)
+    }
+
+    let recvBuf = Buffer.alloc(0)
+    socket.on('data', (chunk: Buffer) => {
+      recvBuf = Buffer.concat([recvBuf, chunk])
+      while (recvBuf.length >= 2) {
+        const b1 = recvBuf[0]
+        const b2 = recvBuf[1]
+        const opcode = b1 & 0x0f
+        const masked = Boolean(b2 & 0x80)
+        let len = b2 & 0x7f
+        let offset = 2
+        if (len === 126) {
+          if (recvBuf.length < 4) return
+          len = recvBuf.readUInt16BE(2)
+          offset = 4
+        } else if (len === 127) {
+          if (recvBuf.length < 10) return
+          len = Number(recvBuf.readBigUInt64BE(2))
+          offset = 10
+        }
+        const need = offset + (masked ? 4 : 0) + len
+        if (recvBuf.length < need) return
+        let payload = recvBuf.subarray(offset + (masked ? 4 : 0), need)
+        if (masked) {
+          const mask = recvBuf.subarray(offset, offset + 4)
+          const unmasked = Buffer.alloc(len)
+          for (let i = 0; i < len; i++) unmasked[i] = payload[i] ^ mask[i & 3]
+          payload = unmasked
+        }
+        recvBuf = recvBuf.subarray(need)
+
+        if (opcode === 0x8) {
+          socket.end()
+          return
+        }
+        if (opcode !== 0x1) continue
+        const msg = payload.toString('utf8')
+        if (msg === '0::') {
+          socket.end()
+          return
+        }
+        if (msg === '2::') continue
+
+        const m = /^5:(\d+)\+::(.*)$/s.exec(msg)
+        if (!m) continue
+        const ackId = m[1]
+        const ev = JSON.parse(m[2]) as { name: string; args?: unknown[] }
+        if (ev.name === 'joinProject') {
+          sendSio(`6:::${ackId}+${JSON.stringify([null, { _id: opts.projectId, rootFolder: [rootFolderObj] }, 'owner', 2])}`)
+        } else if (ev.name === 'joinDoc') {
+          const lines = remoteDocText.split('\n')
+          const ranges = {
+            comments: commentRanges.map((c) => ({ id: c.id, op: { p: c.p, c: c.text, t: c.id } })),
+            changes: []
+          }
+          sendSio(`6:::${ackId}+${JSON.stringify([null, lines, remoteDocVersion, [], ranges])}`, true)
+        } else if (ev.name === 'applyOtUpdate') {
+          const docId = String(ev.args?.[0] ?? '')
+          const upd = ev.args?.[1] as { doc: string; v: number; op: MockOtOp[] }
+          if (opts.injectCollaboratorOpOnUpdate) {
+            sendSio(`6:::${ackId}+[null]`)
+            sendSio(
+              `5:::${JSON.stringify({
+                name: 'otUpdateApplied',
+                args: [{ doc: docId, v: remoteDocVersion, op: [{ p: 0, i: '% collaborator edit\n' }] }]
+              })}`
+            )
+            continue
+          }
+          if (upd.v !== remoteDocVersion) {
+            sendSio(`6:::${ackId}+${JSON.stringify(['version mismatch'])}`)
+            sendSio(`5:::${JSON.stringify({ name: 'otUpdateError', args: ['version mismatch'] })}`)
+            continue
+          }
+          try {
+            const res = applyMockShareJsUpdate(remoteDocText, commentRanges, upd.op)
+            const appliedBaseV = remoteDocVersion
+            remoteDocText = res.nextText
+            commentRanges = res.nextComments
+            remoteDocVersion += 1
+            remoteZip = createZipBuffer({ 'main.tex': remoteDocText })
+            appliedOtChunks.push({ v: appliedBaseV, opCount: upd.op.length })
+            sendSio(`6:::${ackId}+[null]`)
+            sendSio(`5:::${JSON.stringify({ name: 'otUpdateApplied', args: [{ v: appliedBaseV, doc: docId }] })}`)
+          } catch (err) {
+            sendSio(`6:::${ackId}+${JSON.stringify([String(err)])}`)
+            sendSio(`5:::${JSON.stringify({ name: 'otUpdateError', args: [String(err)] })}`)
+          }
+        }
+      }
+    })
+  })
+
+  return {
+    server,
+    setRemoteZip: (z: Buffer) => {
+      remoteZip = z
+    },
+    getState: () => ({
+      remoteDocText,
+      remoteDocVersion,
+      commentRanges,
+      createdFolders,
+      uploadedFiles,
+      appliedOtChunks
+    }),
+    closeAll: () => {
+      for (const s of sockets) s.destroy()
+      server.close()
+    }
+  }
+}
 
 function createZipBuffer(files: Record<string, Buffer | string>): Buffer {
   const py = resolvePythonBin()
@@ -105,12 +450,108 @@ test('local Git closeout commits cleanly (excluding review json) and merges safe
   }
 })
 
-test('multi-platform sync preflight blocks on upstream collaborator edits and incrementally uploads text + image when clean', async () => {
+test('surgical OT engine handles UTF-16 surrogate pairs, CJK, multi-chunk splits, and preserves comment anchors', () => {
+  const py = resolvePythonBin()
+  const out = execFileSync(
+    py,
+    [
+      '-c',
+      `import json, sys
+sys.path.insert(0, sys.argv[1])
+import overleaf_sync_bridge as b
+
+# Include ASCII, CJK, and supplementary-plane UTF-16 surrogate pairs (emoji + math bold)
+old_lines = [
+    r"\\documentclass{article}",
+    r"% 🔭 批注基准行（UTF-16 surrogate 𝕏）",
+    r"\\begin{document}",
+    r"Intro paragraph with untouched anchor alpha-span here.",
+]
+new_lines = list(old_lines)
+# Add 80 lines with localized edits to force multi-chunk splitting
+for i in range(80):
+    old_lines.append(f"Line {i}: original parameter value_old_{i} in \\\\mathbb{{R}} with 🔭.")
+    new_lines.append(f"Line {i}: updated parameter value_new_{i} in \\\\mathbb{{R}} with 🔭." if i % 2 == 0 else old_lines[-1])
+old_lines.append("Closing untouched sentence with anchor omega-span and 中文.")
+new_lines.append("Closing untouched sentence with anchor omega-span and 中文.")
+old_lines.append(r"\\end{document}")
+new_lines.append(r"\\end{document}")
+
+old_text = "\\n".join(old_lines) + "\\n"
+new_text_crlf = "\\r\\n".join(new_lines) + "\\r\\n"
+new_text = "\\n".join(new_lines) + "\\n"
+
+ops = b.compute_surgical_ot_ops(old_text, new_text_crlf)
+chunks = b.chunk_ot_ops(ops, max_ops=15, max_bytes=1200)
+assert len(chunks) >= 3, f"expected >=3 chunks, got {len(chunks)}"
+
+# Verify chunk-by-chunk sequential replay
+cur = old_text
+for ch in chunks:
+    cur = b.apply_ot_ops_locally(cur, ch)
+assert cur == new_text, "chunked replay mismatch"
+
+# Track two comment anchors (before and after all edits) across UTF-16 code units
+u16_old = old_text.encode("utf-16-le")
+u16_new = new_text.encode("utf-16-le")
+def u16_index(haystack, needle):
+    idx = haystack.index(needle)
+    return b._utf16_len(haystack[:idx])
+
+def xform(pos, comp):
+    p = comp["p"]
+    if "d" in comp:
+        dlen = b._utf16_len(comp["d"])
+        return pos if pos <= p else (pos - dlen if pos >= p + dlen else p)
+    if "i" in comp:
+        ilen = b._utf16_len(comp["i"])
+        return pos + ilen if pos >= p else pos
+    return pos
+
+anchors = [("alpha-span", "alpha-span"), ("omega-span", "omega-span")]
+results = {}
+for name, needle in anchors:
+    s = u16_index(old_text, needle)
+    e = s + b._utf16_len(needle)
+    for ch in chunks:
+        for comp in ch:
+            s = xform(s, comp)
+            e = xform(e, comp)
+    sliced = u16_new[s*2:e*2].decode("utf-16-le")
+    assert sliced == needle, f"anchor {name} drifted: got {sliced!r}"
+    results[name] = [s, e]
+
+print(json.dumps({"ops": len(ops), "chunks": len(chunks), "anchors": results}))`,
+      BRIDGE_SCRIPT_DIR
+    ],
+    { encoding: 'utf8' }
+  )
+  const parsed = JSON.parse(out.trim()) as { ops: number; chunks: number; anchors: Record<string, [number, number]> }
+  assert.ok(parsed.ops > 40)
+  assert.ok(parsed.chunks >= 3)
+  assert.ok(parsed.anchors['alpha-span'][0] > 0)
+  assert.ok(parsed.anchors['omega-span'][0] > parsed.anchors['alpha-span'][1])
+})
+
+test('multi-platform sync preflight blocks on upstream edits and uses lossless Socket.IO OT for text + HTTP upload for new images', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-sync-e2e-'))
   const repo = path.join(root, 'sync_paper')
   const wt = path.join(root, 'sync_paper-wt-R1')
   fs.mkdirSync(path.join(repo, 'source'), { recursive: true })
-  const baseTex = '\\documentclass{article}\n\\begin{document}\nBase text.\n\\end{document}\n'
+  const baseTex =
+    '\\documentclass{article}\n' +
+    '\\begin{document}\n' +
+    '% 🔭 Leading comment anchor untouched.\n' +
+    'Base sentence to revise carefully.\n' +
+    'Trailing paragraph with 中文 anchor intact.\n' +
+    '\\end{document}\n'
+  const revisedTex =
+    '\\documentclass{article}\n' +
+    '\\begin{document}\n' +
+    '% 🔭 Leading comment anchor untouched.\n' +
+    'Local revised sentence with extra precision and clarity.\n' +
+    'Trailing paragraph with 中文 anchor intact.\n' +
+    '\\end{document}\n'
   fs.writeFileSync(path.join(repo, 'source', 'main.tex'), baseTex, 'utf8')
 
   execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
@@ -121,7 +562,7 @@ test('multi-platform sync preflight blocks on upstream collaborator edits and in
   execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
 
   // Local worktree modifies main.tex and adds an untracked new figure under source/figs/new.png
-  fs.writeFileSync(path.join(wt, 'source', 'main.tex'), '\\documentclass{article}\n\\begin{document}\nLocal revised text.\n\\end{document}\n', 'utf8')
+  fs.writeFileSync(path.join(wt, 'source', 'main.tex'), revisedTex, 'utf8')
   fs.mkdirSync(path.join(wt, 'source', 'figs'), { recursive: true })
   const figBytes = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -135,78 +576,22 @@ test('multi-platform sync preflight blocks on upstream collaborator edits and in
   fs.chmodSync(cookiePath, 0o600)
 
   const projectId = '65f1234567890abcdef00001'
-  let remoteZip = createZipBuffer({ 'main.tex': baseTex })
-  const createdFolders: string[] = []
-  const uploadedFiles: { folderId: string; filename: string; csrf: string; cookie: string; bytes: number }[] = []
-
-  const server = http.createServer((req, res) => {
-    const url = new URL(req.url || '/', 'http://127.0.0.1')
-    const cookie = String(req.headers.cookie || '')
-    if (!cookie.includes('overleaf.sid=test-session-token-123')) {
-      res.writeHead(403, { 'Content-Type': 'text/plain' })
-      res.end('Forbidden')
-      return
-    }
-
-    if (req.method === 'GET' && url.pathname === `/project/${projectId}`) {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-      res.end(`<html><head><meta name="ol-csrfToken" content="csrf-secret-xyz"></head><body></body></html>`)
-      return
-    }
-    if (req.method === 'GET' && url.pathname === `/project/${projectId}/entities`) {
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(
-        JSON.stringify({
-          project_id: projectId,
-          rootFolder: [{ _id: 'root00000000000000000001', docs: [{ _id: 'doc1', name: 'main.tex' }], fileRefs: [], folders: [] }]
-        })
-      )
-      return
-    }
-    if (req.method === 'GET' && url.pathname === `/project/${projectId}/download/zip`) {
-      res.writeHead(200, { 'Content-Type': 'application/zip' })
-      res.end(remoteZip)
-      return
-    }
-    if (req.method === 'GET' && url.pathname === `/project/${projectId}/threads`) {
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end('{}')
-      return
-    }
-    if (req.method === 'POST' && url.pathname === `/project/${projectId}/folder`) {
-      const chunks: Buffer[] = []
-      req.on('data', (c) => chunks.push(c))
-      req.on('end', () => {
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { name: string }
-        createdFolders.push(body.name)
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ _id: `fld_${body.name}` }))
-      })
-      return
-    }
-    if (req.method === 'POST' && url.pathname === `/project/${projectId}/upload`) {
-      const chunks: Buffer[] = []
-      req.on('data', (c) => chunks.push(c))
-      req.on('end', () => {
-        const buf = Buffer.concat(chunks)
-        uploadedFiles.push({
-          folderId: url.searchParams.get('folder_id') || '',
-          filename: url.searchParams.get('qqfilename') || '',
-          csrf: String(req.headers['x-csrf-token'] || ''),
-          cookie,
-          bytes: buf.length
-        })
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ success: true }))
-      })
-      return
-    }
-    res.writeHead(404)
-    res.end('Not found')
+  const anchor1Text = 'Leading comment anchor'
+  const anchor2Text = '中文 anchor intact'
+  const mockSrv = createMockOverleafServer({
+    projectId,
+    cookieToken: 'test-session-token-123',
+    dialect: 'classic-joinProjectResponse',
+    initialDocText: baseTex,
+    initialDocVersion: 42,
+    initialComments: [
+      { id: 'c1', p: baseTex.indexOf(anchor1Text), text: anchor1Text },
+      { id: 'c2', p: baseTex.indexOf(anchor2Text), text: anchor2Text }
+    ]
   })
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
-  const addr = server.address() as { port: number }
+  await new Promise<void>((resolve) => mockSrv.server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = mockSrv.server.address() as { port: number }
   const baseUrl = `http://127.0.0.1:${addr.port}`
 
   const host = mockHost({
@@ -253,7 +638,7 @@ test('multi-platform sync preflight blocks on upstream collaborator edits and in
       ['add:figs/new.png', 'update:main.tex']
     )
 
-    // Push selected files -> verifies folder creation, CSRF token, and incremental upload
+    // Push selected files -> existing main.tex MUST use lossless OT (NOT /upload), while new.png uses /upload
     const pushRes = await worker.request('studio.remoteSyncPush', {
       worktreePath: wt,
       selectedFiles: ['source/main.tex', 'source/figs/new.png'],
@@ -261,15 +646,37 @@ test('multi-platform sync preflight blocks on upstream collaborator edits and in
     })
     assert.equal(pushRes.ok, true)
     assert.equal(pushRes.pushedCount, 2)
-    assert.deepEqual(createdFolders, ['figs'])
-    assert.equal(uploadedFiles.length, 2)
-    assert.ok(uploadedFiles.every((u) => u.csrf === 'csrf-secret-xyz'))
-    assert.ok(uploadedFiles.some((u) => u.filename === 'new.png' && u.folderId === 'fld_figs'))
+    assert.equal(pushRes.otDocsCount, 1)
+    assert.ok((pushRes.otOpsCount ?? 0) > 0)
+    assert.equal(pushRes.preservedCommentsCount, 2)
+    assert.equal(pushRes.uploadedCount, 1)
+
+    const st = mockSrv.getState()
+    assert.equal(st.remoteDocText, revisedTex)
+    assert.equal(st.remoteDocVersion, 43)
+    assert.equal(st.appliedOtChunks.length, 1)
+    assert.deepEqual(st.createdFolders, ['figs'])
+    // Only figs/new.png was uploaded via HTTP /upload; main.tex NEVER touched /upload!
+    assert.equal(st.uploadedFiles.length, 1)
+    assert.equal(st.uploadedFiles[0].filename, 'new.png')
+    assert.equal(st.uploadedFiles[0].folderId, 'fld_figs')
+    assert.equal(st.uploadedFiles[0].csrf, 'csrf-secret-xyz')
+
+    // Both online comment anchors survived at their exact shifted UTF-16 offsets!
+    const c1 = st.commentRanges.find((c) => c.id === 'c1')!
+    const c2 = st.commentRanges.find((c) => c.id === 'c2')!
+    assert.equal(c1.text, anchor1Text)
+    assert.equal(st.remoteDocText.slice(c1.p, c1.p + c1.text.length), anchor1Text)
+    assert.equal(c2.text, anchor2Text)
+    assert.equal(st.remoteDocText.slice(c2.p, c2.p + c2.text.length), anchor2Text)
+    assert.equal(c2.p, revisedTex.indexOf(anchor2Text))
 
     // Case 2: Collaborator edits online -> preflight MUST block to prevent silent overwrite!
-    remoteZip = createZipBuffer({
-      'main.tex': '\\documentclass{article}\n\\begin{document}\nAdvisor edited online!\n\\end{document}\n'
-    })
+    mockSrv.setRemoteZip(
+      createZipBuffer({
+        'main.tex': '\\documentclass{article}\n\\begin{document}\nAdvisor edited online!\n\\end{document}\n'
+      })
+    )
     const preBlocked = await worker.request('studio.remoteSyncPreflight', { worktreePath: wt })
     assert.equal(preBlocked.ok, true)
     assert.equal(preBlocked.blocked, true)
@@ -282,7 +689,188 @@ test('multi-platform sync preflight blocks on upstream collaborator edits and in
     }
   } finally {
     await worker.deactivate()
-    server.close()
+    mockSrv.closeAll()
     fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('modern Overleaf Dialect B (connectionAccepted -> joinProject) handles multi-chunk OT when /entities omits folder IDs', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-sync-dialectb-'))
+  const repo = path.join(root, 'modern_paper')
+  const wt = path.join(root, 'modern_paper-wt-R1')
+  fs.mkdirSync(path.join(repo, 'source'), { recursive: true })
+
+  const baseLines = ['\\documentclass{article}', '\\begin{document}']
+  const revLines = ['\\documentclass{article}', '\\begin{document}']
+  for (let i = 0; i < 160; i++) {
+    baseLines.push(`Paragraph ${i}: oldval_${i} stays distinct.`)
+    revLines.push(i % 2 === 0 ? `Paragraph ${i}: newval_${i} stays distinct.` : `Paragraph ${i}: oldval_${i} stays distinct.`)
+  }
+  baseLines.push('Final anchor sentence.')
+  revLines.push('Final anchor sentence.')
+  baseLines.push('\\end{document}')
+  revLines.push('\\end{document}')
+  const baseTex = baseLines.join('\n') + '\n'
+  const revTex = revLines.join('\n') + '\n'
+
+  fs.writeFileSync(path.join(repo, 'source', 'main.tex'), baseTex, 'utf8')
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
+  fs.writeFileSync(path.join(wt, 'source', 'main.tex'), revTex, 'utf8')
+
+  const cookiePath = path.join(root, 'mock.cookie')
+  fs.writeFileSync(cookiePath, 'overleaf.sid=dialect-b-token\n', { mode: 0o600 })
+  fs.chmodSync(cookiePath, 0o600)
+
+  const projectId = '65f1234567890abcdef00002'
+  const mockSrv = createMockOverleafServer({
+    projectId,
+    cookieToken: 'dialect-b-token',
+    dialect: 'modern-connectionAccepted',
+    entitiesFormat: 'flat-no-ids',
+    initialDocText: baseTex,
+    initialDocVersion: 100,
+    initialComments: [{ id: 'tail-c', p: baseTex.indexOf('Final anchor sentence.'), text: 'Final anchor sentence.' }]
+  })
+
+  await new Promise<void>((resolve) => mockSrv.server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = mockSrv.server.address() as { port: number }
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    },
+    settings: { botNameOrId: 'Revision Bot', runnerMode: 'orca-bot', maxConcurrency: 3 }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('studio.openReview', { worktreePath: wt })
+    await worker.request('studio.saveSyncConfig', {
+      worktreePath: wt,
+      projectUrl: `${baseUrl}/project/${projectId}`,
+      platformUpdate: {
+        id: 'mock-ol-b',
+        kind: 'custom',
+        label: 'Mock Modern Overleaf',
+        baseUrl,
+        cookieMode: 'file',
+        cookieFilePath: cookiePath
+      }
+    })
+    const pushRes = await worker.request('studio.remoteSyncPush', {
+      worktreePath: wt,
+      selectedFiles: ['source/main.tex'],
+      mergeToMainAfter: false
+    })
+    assert.equal(pushRes.ok, true)
+    assert.equal(pushRes.otDocsCount, 1)
+    assert.equal(pushRes.uploadedCount, 0)
+    assert.equal(pushRes.preservedCommentsCount, 1)
+
+    const st = mockSrv.getState()
+    assert.equal(st.remoteDocText, revTex)
+    assert.ok(st.appliedOtChunks.length >= 2, `expected multi-chunk OT, got ${st.appliedOtChunks.length}`)
+    assert.equal(st.remoteDocVersion, 100 + st.appliedOtChunks.length)
+    assert.equal(st.uploadedFiles.length, 0)
+    assert.equal(st.commentRanges[0].text, 'Final anchor sentence.')
+    assert.equal(st.commentRanges[0].p, revTex.indexOf('Final anchor sentence.'))
+  } finally {
+    await worker.deactivate()
+    mockSrv.closeAll()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('lossless OT push fails closed without destructive /upload fallback on Socket.IO failure or concurrent collaborator edit', async () => {
+  for (const mode of ['ws-disabled', 'concurrent-collab'] as const) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `lrs-sync-failclosed-${mode}-`))
+    const repo = path.join(root, 'safe_paper')
+    const wt = path.join(root, 'safe_paper-wt-R1')
+    fs.mkdirSync(path.join(repo, 'source'), { recursive: true })
+    const baseTex = '\\documentclass{article}\n\\begin{document}\nOriginal text.\n\\end{document}\n'
+    const revTex = '\\documentclass{article}\n\\begin{document}\nEdited text.\n\\end{document}\n'
+    fs.writeFileSync(path.join(repo, 'source', 'main.tex'), baseTex, 'utf8')
+
+    execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
+    execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
+    fs.writeFileSync(path.join(wt, 'source', 'main.tex'), revTex, 'utf8')
+
+    const cookiePath = path.join(root, 'mock.cookie')
+    fs.writeFileSync(cookiePath, 'overleaf.sid=fail-closed-token\n', { mode: 0o600 })
+    fs.chmodSync(cookiePath, 0o600)
+
+    const projectId = '65f1234567890abcdef00003'
+    const mockSrv = createMockOverleafServer({
+      projectId,
+      cookieToken: 'fail-closed-token',
+      dialect: 'classic-joinProjectResponse',
+      disableSocketIo: mode === 'ws-disabled',
+      injectCollaboratorOpOnUpdate: mode === 'concurrent-collab',
+      initialDocText: baseTex,
+      initialDocVersion: 7
+    })
+
+    await new Promise<void>((resolve) => mockSrv.server.listen(0, '127.0.0.1', () => resolve()))
+    const addr = mockSrv.server.address() as { port: number }
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    const host = mockHost({
+      capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own', 'notifications:show'],
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'workspace.open': { opened: true },
+        'editor.open': { opened: true }
+      },
+      settings: { botNameOrId: 'Revision Bot', runnerMode: 'orca-bot', maxConcurrency: 3 }
+    })
+
+    const worker = await mountWorker(main, { host })
+    try {
+      await worker.request('studio.openReview', { worktreePath: wt })
+      await worker.request('studio.saveSyncConfig', {
+        worktreePath: wt,
+        projectUrl: `${baseUrl}/project/${projectId}`,
+        platformUpdate: {
+          id: `mock-ol-${mode}`,
+          kind: 'custom',
+          label: 'Mock Fail-Closed',
+          baseUrl,
+          cookieMode: 'file',
+          cookieFilePath: cookiePath
+        }
+      })
+
+      const pushRes = await worker.request('studio.remoteSyncPush', {
+        worktreePath: wt,
+        selectedFiles: ['source/main.tex'],
+        mergeToMainAfter: false
+      })
+      assert.equal(pushRes.ok, false)
+      assert.equal(pushRes.pushedCount, 0)
+      assert.equal(mockSrv.getState().uploadedFiles.length, 0)
+      assert.equal(mockSrv.getState().remoteDocText, baseTex)
+      if (mode === 'ws-disabled') {
+        assert.ok((pushRes.error || '').includes('拒绝整文件覆盖上传'))
+      } else {
+        assert.ok((pushRes.error || '').includes('合作者'))
+      }
+    } finally {
+      await worker.deactivate()
+      mockSrv.closeAll()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
   }
 })

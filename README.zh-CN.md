@@ -16,7 +16,7 @@
 - **一等公民图片与矢量 PDF 对比（无需 PyMuPDF）**：对 PNG / JPG / SVG / WebP / GIF 与矢量 PDF 插图提供**并排 / 卷帘 / 像素差异热力图**三种视图，缺 `pymupdf` 时自动由内置 PDF.js + 浏览器 Canvas 完整渲染并计算像素变化占比，同时检出 `.tex` 中 `\includegraphics` 引用位置并支持无损撤回/恢复。
 - **内置离线 PDF 预览与编译引擎自适应**：内置离线 PDF.js 连续滚屏预览（原稿 / 红蓝 Diff / 新稿）、护眼纸色、点击改动块联动定位、**导出 PDF**，以及自动识别 `pdflatex` / `xelatex`（检测到 `ctex`/`xeCJK`/`fontspec` 自动切换）/ `lualatex` 编译引擎。
 - **可选 AI 精修（严格职责分离）**：自动探测 **Orca Bot**、**Claude Code CLI** 或 **Codex CLI**，也可在界面直接切换；本机未配置任何 AI 时自动优雅退化为纯 Diff/PDF 审阅台。后台模板仅传递任务上下文、安全边界与回执契约，绝不干预 Bot 自身技能配置；全局/打包/图片改写前自动保存隐藏 Git 快照（`refs/revise-studio/snapshots/*`），随时一键无损回退。
-- **100% 自包含 Overleaf 与任意自建 Overleaf CE 同步**：以 Overleaf 官方为默认预设，粘贴任意高校/科研云/实验室自建 Overleaf CE 项目链接（`https://<域名>/project/<id>`）即可自动建档；凭据默认走 Orca 系统钥匙串加密保存（本地文件仅作高级选项）；内置纯 Python 标准库同步桥接与推送前只读拉取强检，防止覆盖合作者线上修改。
+- **100% 自包含无损 Overleaf 与自建 Overleaf CE 同步**：以 Overleaf 官方为默认预设，粘贴任意高校/科研云/实验室自建 Overleaf CE 项目链接（`https://<域名>/project/<id>`）即可自动建档；凭据默认走 Orca 系统钥匙串加密保存（本地文件仅作高级选项）；推送前执行线上只读拉取强检防止覆盖合作者修改。已有 `.tex`/`.bib` 文本文档通过 **Overleaf 实时 Socket.IO 字符级微创 OT 差分（`applyOtUpdate`）** 同步——完整保留线上批注锚点不塌缩，并在实时通道不可用或遇并发编辑时严格 fail-closed 拒绝整文件覆盖；图片/二进制与新增文件继续走 CSRF 增量 `/upload`。
 - **中英双语自适应 + 新手 3 步引导 + 环境体检**：默认跟随 Orca 语言自动切换简体中文 / English 并支持手动覆盖；首次无项目时展示 3 步快速引导卡片，侧边栏底部内置可折叠「运行环境体检」抽屉。
 
 ---
@@ -120,7 +120,7 @@ orca plugin validate .
 # 检查侧边栏面板场景与宽屏编辑器资源加载
 orca plugin check .
 
-# 运行完整单元测试（11 个测试文件，39 项测试）
+# 运行完整单元测试（11 个测试文件，42 项测试）
 LATEX_REVISE_STUDIO_SKIP_CLI_OPEN=1 orca plugin test .
 
 # 以开发模式挂载到本机 Orca

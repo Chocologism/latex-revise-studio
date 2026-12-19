@@ -357,6 +357,10 @@ export type RemoteSyncPushResult = {
   ok: boolean
   pushedCount: number
   deletedCount: number
+  otDocsCount?: number
+  otOpsCount?: number
+  preservedCommentsCount?: number
+  uploadedCount?: number
   failedFiles: { file: string; error: string }[]
   summary: string
   error?: string

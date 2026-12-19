@@ -16,7 +16,7 @@ Review every text edit, untracked file, and image/PDF figure change between any 
 - **First-Class Figure & Vector PDF Diffs (No PyMuPDF Required)**: Inspect PNG, JPG, SVG, WebP, GIF, and vector PDF figure changes in **Side-by-Side**, **Swipe**, and **Pixel Diff** modes rendered directly via bundled PDF.js and browser Canvas, with `\includegraphics` reference lookup and lossless revert/restore.
 - **Synced Continuous PDF Preview & Auto-Detected TeX Engine**: Built-in offline PDF.js viewer (Original / Diff / Clean) with chunked loading, warm-tint toggle, hunk-to-PDF navigation, **Export PDF**, and automatic `pdflatex` / `xelatex` / `lualatex` engine selection (auto-detects CJK/fontspec and `% !TEX program`).
 - **Optional AI Refinement with Strict Separation of Concerns**: Auto-detects **Orca Bots**, **Claude Code CLI**, or **Codex CLI**, and degrades gracefully to a pure Diff/PDF studio when no AI is configured. Parallel per-hunk proposals stay strictly read-only until applied; manuscript-wide, batch, and figure dispatches auto-capture hidden Git snapshots under `refs/revise-studio/snapshots/*` for one-click lossless rollback.
-- **Self-Contained Overleaf & Self-Hosted Overleaf CE Sync**: Overleaf-first with automatic host registration for any self-hosted Overleaf CE / ShareLaTeX URL (`https://<your-host>/project/<id>`). Credentials default to Orca's OS Keyring encrypted secrets; mandatory pull-before-push guard blocks overwrites if collaborators edited online.
+- **Self-Contained Lossless Overleaf & Overleaf CE Sync**: Overleaf-first with automatic host registration for any self-hosted Overleaf CE / ShareLaTeX URL (`https://<your-host>/project/<id>`). Credentials default to Orca's OS Keyring encrypted secrets; mandatory pull-before-push guard blocks overwrites if collaborators edited online. Existing `.tex`/`.bib` text files sync via **surgical ShareJS / Socket.IO Operational Transformation (`applyOtUpdate`)** — preserving online inline review comment anchors in place and failing closed without destructive whole-file `/upload` overwrite — while new files and binary figures upload incrementally via CSRF-protected `/upload`.
 - **Bilingual UI + First-Run Onboarding + Environment Check**: Follows Orca's locale automatically (English / 简体中文) with manual override, includes a 3-step welcome card for first-time users, and provides a collapsible Environment Check drawer for `git`, `latexmk`, `latexdiff`, AI engines, Python 3, and optional `pymupdf`.
 
 ---
@@ -133,7 +133,7 @@ orca plugin validate .
 # Run UI scenario and custom editor checks
 orca plugin check .
 
-# Run the full test suite (39 tests across 11 files)
+# Run the full test suite (42 tests across 11 files)
 LATEX_REVISE_STUDIO_SKIP_CLI_OPEN=1 orca plugin test .
 
 # Load locally in Orca dev mode
