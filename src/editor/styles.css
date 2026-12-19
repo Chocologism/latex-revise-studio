@@ -2812,6 +2812,52 @@ html.light {
   display: none;
 }
 
+.global-bar-host.collapsed-pill {
+  border: none;
+  background: transparent;
+  backdrop-filter: none;
+  box-shadow: none;
+  overflow: visible;
+  pointer-events: none;
+  margin-top: 12px;
+  padding-bottom: 4px;
+}
+
+.global-pill-dock {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.global-pill-btn {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--popover) 92%, var(--bg));
+  backdrop-filter: blur(8px);
+  color: var(--fg-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  transition: border-color 150ms, color 150ms, transform 150ms;
+}
+
+.global-pill-btn:hover {
+  border-color: var(--ring);
+  color: var(--fg);
+  transform: translateY(-1px);
+}
+
+.global-pill-btn.quiet {
+  color: var(--fg-3);
+}
+
 .global-input-row {
   display: flex;
   align-items: flex-end;

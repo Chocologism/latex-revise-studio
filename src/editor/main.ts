@@ -100,6 +100,7 @@ let showOtherFiles = false
 let openCompareMenu: 'base' | 'target' | null = null
 let customBaseInputDraft = ''
 let showSnapshotsDrawer = false
+let globalBarExpanded = false
 let globalInstructionDraft = ''
 let isDispatchingGlobal = false
 let isRestoringSnapshot = false
@@ -1857,6 +1858,7 @@ function renderGlobalBar(): void {
   if (!globalBarHostEl) return
   if (!currentDoc || !currentDoc.worktreePath || currentDoc.isReadOnly) {
     globalBarHostEl.hidden = true
+    globalBarHostEl.classList.remove('collapsed-pill')
     globalBarHostEl.innerHTML = ''
     return
   }
@@ -1864,17 +1866,38 @@ function renderGlobalBar(): void {
   const doc = currentDoc
   const snaps = doc.recentSnapshots ?? []
   if (resolvedAiEngine === 'none' && snaps.length === 0) {
-    globalBarHostEl.hidden = false
-    globalBarHostEl.innerHTML =
-      `<div class="global-input-row" style="justify-content:space-between;opacity:0.82;">` +
-      `<span class="inline-edit-hint">${t(loc, 'ed.aiDisabledHint')}</span>` +
-      `</div>`
+    globalBarHostEl.hidden = true
+    globalBarHostEl.classList.remove('collapsed-pill')
+    globalBarHostEl.innerHTML = ''
     return
   }
   const activeGlobalJobs = jobs.filter(
     (j) => j.worktreePath === doc.worktreePath && j.kind && j.kind !== 'hunk' && (j.status === 'running' || j.status === 'queued')
   )
   const selCount = selectedHunkIds.size + selectedImageIds.size
+  const shouldExpand =
+    globalBarExpanded ||
+    selCount > 0 ||
+    activeGlobalJobs.length > 0 ||
+    showSnapshotsDrawer ||
+    globalInstructionDraft.trim().length > 0
+
+  if (!shouldExpand) {
+    globalBarHostEl.hidden = false
+    globalBarHostEl.classList.add('collapsed-pill')
+    globalBarHostEl.innerHTML =
+      `<div class="global-pill-dock">` +
+      (snaps.length > 0
+        ? `<button type="button" class="global-pill-btn quiet" data-action="open-snapshots-from-pill" title="${escapeHtml(t(loc, 'ed.snapshotsTitle'))}">${icon('history', 13)}<span>${t(loc, 'ed.snapshots')} ${snaps.length}</span></button>`
+        : '') +
+      (resolvedAiEngine !== 'none'
+        ? `<button type="button" class="global-pill-btn" data-action="expand-global-bar" title="${escapeHtml(t(loc, 'ed.globalPlaceholder'))}">${icon('sparkles', 13)}<span>${L('AI 整篇指令', 'AI Command')}</span></button>`
+        : '') +
+      `</div>`
+    return
+  }
+
+  globalBarHostEl.classList.remove('collapsed-pill')
   const selChips =
     selCount > 0
       ? `<div class="global-sel-bar">` +
@@ -1913,6 +1936,7 @@ function renderGlobalBar(): void {
       : ''
 
   const mentionChips = renderMentionChipsHtml(globalInstructionDraft)
+  const canCollapse = selCount === 0 && activeGlobalJobs.length === 0
 
   globalBarHostEl.hidden = false
   globalBarHostEl.innerHTML =
@@ -1929,6 +1953,9 @@ function renderGlobalBar(): void {
       : '') +
     `<button class="btn primary sm" data-action="dispatch-global"${isDispatchingGlobal || resolvedAiEngine === 'none' ? ' disabled' : ''}>` +
     `${isDispatchingGlobal ? `${icon('loader', 12, 'spin')}${t(loc, 'app.loading')}` : `${icon('send', 12)}${selCount > 0 ? t(loc, 'ed.batchDispatchBtn', { count: selCount }) : t(loc, 'ed.dispatchBtn')}`}</button>` +
+    (canCollapse
+      ? iconBtn('x', L('收起指令栏', 'Collapse command bar'), 'data-action="collapse-global-bar"')
+      : '') +
     `</div>` +
     (mentionChips ? `<div class="composer-mentions global-mentions">${mentionChips}</div>` : '')
 }
@@ -3431,6 +3458,22 @@ async function handleAction(el: HTMLElement): Promise<void> {
       }
       return
     }
+    case 'expand-global-bar':
+      globalBarExpanded = true
+      renderGlobalBar()
+      ;(document.querySelector('textarea[data-global-input]') as HTMLTextAreaElement | null)?.focus()
+      return
+    case 'collapse-global-bar':
+      globalBarExpanded = false
+      showSnapshotsDrawer = false
+      globalInstructionDraft = ''
+      renderGlobalBar()
+      return
+    case 'open-snapshots-from-pill':
+      globalBarExpanded = true
+      showSnapshotsDrawer = true
+      renderGlobalBar()
+      return
     case 'set-hunk-scope': {
       const hid = el.dataset.hunk
       const sc = el.dataset.scope as 'incremental' | 'full' | undefined
@@ -4106,6 +4149,12 @@ async function boot(): Promise<void> {
         ev.preventDefault()
         const btn = root.querySelector('button[data-action="dispatch-global"]') as HTMLElement | null
         if (btn) void handleAction(btn)
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault()
+        globalBarExpanded = false
+        showSnapshotsDrawer = false
+        globalInstructionDraft = ''
+        renderGlobalBar()
       }
       return
     }
