@@ -4311,6 +4311,9 @@ async function boot(): Promise<void> {
         const prevFp = currentDoc.worktreeFingerprint
         const prevHunks = currentDoc.hunks.length
         const prevImgs = currentDoc.imageChanges?.length ?? 0
+        const prevCleanPdf = currentDoc.cleanPdfPath
+        const prevDiffPdf = currentDoc.diffPdfPath
+        const prevOrigPdf = currentDoc.originalPdfPath
         applyCommentDrafts(res.document)
         currentDoc = res.document
         applyIncomingJobs(res.jobs)
@@ -4320,6 +4323,15 @@ async function boot(): Promise<void> {
         }
         imageAssetsCache.clear()
         render()
+        const pdfPathChanged =
+          prevCleanPdf !== currentDoc.cleanPdfPath ||
+          prevDiffPdf !== currentDoc.diffPdfPath ||
+          prevOrigPdf !== currentDoc.originalPdfPath
+        if (pdfPathChanged || pdfPageCount === 0) {
+          const target = currentDoc.hunks.find((h) => h.hunkId === focusedHunkId)
+          if (target) void syncHunkToPdf(target, { forceJump: true })
+          else void ensurePdfLoaded(true)
+        }
         if (
           prevFp !== currentDoc.worktreeFingerprint ||
           prevHunks !== currentDoc.hunks.length ||
@@ -4333,7 +4345,14 @@ async function boot(): Promise<void> {
           )
         }
       })
-      .catch(() => {
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg) {
+          showToast(
+            L(`未能同步最新审阅状态：${msg.slice(0, 140)}`, `Failed to sync latest session: ${msg.slice(0, 140)}`),
+            'error'
+          )
+        }
         // Fallback: load jobs directly if refresh failed transiently
         void orca.plugin
           .request('studio.getJobs', { worktreePath: currentDoc!.worktreePath })

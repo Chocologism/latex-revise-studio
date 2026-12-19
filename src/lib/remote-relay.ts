@@ -4,15 +4,27 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import type { PdfChunkResult, PdfInfoResult } from '../types'
-import { resolvePluginKey } from './plugin-identity'
 import { resolveOrcaBin } from './refinement-runner'
 import { getRemotePdfCacheDir } from './storage-paths'
 
 const execFileAsync = promisify(execFile)
+const MANIFEST_ID = 'latex-revise-studio'
 
 export type PairedEnvironment = {
   id: string
   name: string
+}
+
+export type RelayCommandRunner = (
+  cmd: string,
+  args: string[],
+  opts: { timeout: number; maxBuffer: number }
+) => Promise<{ stdout: string; stderr?: string }>
+
+export type RemotePluginResolution = {
+  pluginKey: string | null
+  nonDevKey?: string
+  unavailableReason?: string
 }
 
 /**
@@ -22,7 +34,16 @@ export type PairedEnvironment = {
  */
 export class PairedServerRelay {
   private envsCache: { at: number; envs: PairedEnvironment[] } | null = null
+  private readonly remotePluginCache = new Map<string, { at: number; res: RemotePluginResolution }>()
   private readonly pathToEnv = new Map<string, string>()
+  private readonly runCmd: RelayCommandRunner
+  private readonly getOrcaBin: () => string
+
+  constructor(opts?: { runCmd?: RelayCommandRunner; getOrcaBin?: () => string }) {
+    this.runCmd = opts?.runCmd ?? ((cmd, args, o) => execFileAsync(cmd, args, o))
+    this.getOrcaBin = opts?.getOrcaBin ?? resolveOrcaBin
+  }
+
   private get pdfCacheDir(): string {
     return getRemotePdfCacheDir()
   }
@@ -32,6 +53,74 @@ export class PairedServerRelay {
     if (worktreePath) this.pathToEnv.set(worktreePath, envName)
     for (const p of extraPaths) {
       if (p) this.pathToEnv.set(p, envName)
+    }
+  }
+
+  /**
+   * Discover which pluginKey is registered on a specific paired remote server.
+   * Crucially, this inspects the REMOTE host via `orca plugin list --json --environment <env>`,
+   * never reusing the local client's pluginKey (e.g. a GitHub-installed client
+   * `chocologism.latex-revise-studio` talking to a server running `local.latex-revise-studio`).
+   */
+  async resolveRemotePluginKey(envName: string, forceRefresh = false): Promise<RemotePluginResolution> {
+    const now = Date.now()
+    const cached = this.remotePluginCache.get(envName)
+    if (!forceRefresh && cached && now - cached.at < 30_000) {
+      return cached.res
+    }
+
+    try {
+      const orcaBin = this.getOrcaBin()
+      const { stdout } = await this.runCmd(
+        orcaBin,
+        ['plugin', 'list', '--json', '--environment', envName],
+        {
+          timeout: 8_000,
+          maxBuffer: 2 * 1024 * 1024
+        }
+      )
+      const parsed = JSON.parse(stdout) as {
+        ok?: boolean
+        result?: {
+          plugins?: {
+            pluginKey?: string
+            status?: string
+            isDev?: boolean
+          }[]
+        }
+      }
+      const matches = (parsed.result?.plugins ?? []).filter((p) => {
+        const k = p.pluginKey ?? ''
+        return k === MANIFEST_ID || k.endsWith(`.${MANIFEST_ID}`)
+      })
+      const devMatches = matches.filter((p) => p.isDev)
+      const devPreferred =
+        devMatches.find((p) => p.status === 'running') ??
+        devMatches.find((p) => p.status === 'idle') ??
+        devMatches[0]
+
+      let res: RemotePluginResolution
+      if (devPreferred?.pluginKey) {
+        res = { pluginKey: devPreferred.pluginKey }
+      } else {
+        const nonDevPreferred =
+          matches.find((p) => p.status === 'running') ??
+          matches.find((p) => p.status === 'idle') ??
+          matches[0]
+        res = nonDevPreferred?.pluginKey
+          ? { pluginKey: null, nonDevKey: nonDevPreferred.pluginKey }
+          : { pluginKey: null }
+      }
+      this.remotePluginCache.set(envName, { at: now, res })
+      return res
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      const res: RemotePluginResolution = {
+        pluginKey: null,
+        unavailableReason: msg.trim().split(/\r?\n/).pop() || msg
+      }
+      this.remotePluginCache.set(envName, { at: now, res })
+      return res
     }
   }
 
@@ -53,10 +142,18 @@ export class PairedServerRelay {
     }
 
     const envs = await this.listPairedEnvironments()
-    if (envs.length === 1) {
-      return envs[0].name
+    if (envs.length === 0) return null
+    if (envs.length === 1) return envs[0].name
+
+    // Multi-host setup: prefer an environment that actually exposes a callable dev plugin
+    // instead of blindly routing to a headless compute node with no Orca plugin service.
+    let fallbackWithPlugin: string | null = null
+    for (const env of envs) {
+      const resolved = await this.resolveRemotePluginKey(env.name)
+      if (resolved.pluginKey) return env.name
+      if (!fallbackWithPlugin && resolved.nonDevKey) fallbackWithPlugin = env.name
     }
-    return envs[0]?.name ?? null
+    return fallbackWithPlugin ?? envs[0].name
   }
 
   async listPairedEnvironments(forceRefresh = false): Promise<PairedEnvironment[]> {
@@ -65,8 +162,8 @@ export class PairedServerRelay {
       return this.envsCache.envs
     }
     try {
-      const orcaBin = resolveOrcaBin()
-      const { stdout } = await execFileAsync(orcaBin, ['host', 'list', '--json'], {
+      const orcaBin = this.getOrcaBin()
+      const { stdout } = await this.runCmd(orcaBin, ['host', 'list', '--json'], {
         timeout: 8_000,
         maxBuffer: 2 * 1024 * 1024
       })
@@ -89,30 +186,52 @@ export class PairedServerRelay {
   }
 
   async request<T>(envName: string, method: string, input: unknown, timeoutMs = 45_000): Promise<T> {
-    const orcaBin = resolveOrcaBin()
-    const pluginKey = await resolvePluginKey()
-    const cliTimeout = Math.min(120_000, Math.max(10_000, timeoutMs))
-    const { stdout } = await execFileAsync(
-      orcaBin,
-      [
-        'plugin',
-        'dev',
-        'request',
-        pluginKey,
-        method,
-        '--environment',
-        envName,
-        '--timeout-ms',
-        String(cliTimeout),
-        '--data',
-        JSON.stringify(input ?? {})
-      ],
-      {
-        timeout: cliTimeout + 8_000,
-        maxBuffer: 16 * 1024 * 1024
+    const orcaBin = this.getOrcaBin()
+    const resolved = await this.resolveRemotePluginKey(envName)
+    if (!resolved.pluginKey) {
+      if (resolved.nonDevKey) {
+        throw new Error(
+          `远程主机 ${envName} 上仅检测到发行版插件（${resolved.nonDevKey}），但 Orca 当前跨机 RPC（orca plugin dev request）要求远程端以开发模式挂载。请在 ${envName} 执行 \`orca plugin dev load <插件目录>\` 后刷新重试，或直接在该主机打开审阅台。`
+        )
       }
-    )
-    return JSON.parse(stdout) as T
+      if (resolved.unavailableReason) {
+        throw new Error(`无法连接远程主机 ${envName} 的插件服务：${resolved.unavailableReason}`)
+      }
+      throw new Error(
+        `远程主机 ${envName} 上未检测到 ${MANIFEST_ID} 插件，请先在 ${envName} 加载该插件（\`orca plugin dev load <插件目录>\`）。`
+      )
+    }
+
+    const cliTimeout = Math.min(120_000, Math.max(10_000, timeoutMs))
+    try {
+      const { stdout } = await this.runCmd(
+        orcaBin,
+        [
+          'plugin',
+          'dev',
+          'request',
+          resolved.pluginKey,
+          method,
+          '--environment',
+          envName,
+          '--timeout-ms',
+          String(cliTimeout),
+          '--data',
+          JSON.stringify(input ?? {})
+        ],
+        {
+          timeout: cliTimeout + 8_000,
+          maxBuffer: 16 * 1024 * 1024
+        }
+      )
+      return JSON.parse(stdout) as T
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/not a loaded development plugin|unknown_method|unavailable/i.test(msg)) {
+        this.remotePluginCache.delete(envName)
+      }
+      throw err
+    }
   }
 
   /**

@@ -1775,13 +1775,23 @@ export default function activate(orca: OrcaWorkerApi): void {
         { worktreePath, preserveDecisions, targetBranch, baseMode, customBaseRef },
         30_000
       )
+      const doc = res.document
+      const mirrorPath = getReviewFilePath(doc.repoRoot || doc.worktreePath, doc.branch, {
+        isReadOnly: doc.isReadOnly
+      })
+      try {
+        writeReviewFileAtomic(mirrorPath, doc)
+      } catch {
+        // Non-fatal mirror cache write
+      }
       relay.rememberWorktree(worktreePath, remoteEnv, [
-        res.document.cleanPdfPath,
-        res.document.diffPdfPath,
-        res.document.originalPdfPath
+        doc.cleanPdfPath,
+        doc.diffPdfPath,
+        doc.originalPdfPath,
+        mirrorPath
       ])
       for (const j of res.jobs ?? []) remoteJobToEnv.set(j.jobId, remoteEnv)
-      const cleanDoc = toCleanJson(res.document)
+      const cleanDoc = toCleanJson(doc)
       orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
       return toCleanJson({ document: cleanDoc, jobs: res.jobs ?? [] })
     }
@@ -3136,6 +3146,47 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('studio.bindChangelog', async ({ worktreePath, targetBranch, path: rawPath, pickKind }) => {
+    const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+    if (remoteEnv) {
+      if (!rawPath && pickKind) {
+        return {
+          ok: false,
+          error: `远程主机 ${remoteEnv} 不支持从本机弹窗选目录，请直接粘贴远程主机上的日志文件路径或目录路径。`
+        }
+      }
+      const res = await relay.request<{
+        ok: boolean
+        cancelled?: boolean
+        document?: ReviewDocument
+        changelogSource?: ReviewDocument['changelogSource']
+        error?: string
+      }>(
+        remoteEnv,
+        'studio.bindChangelog',
+        {
+          worktreePath,
+          ...(targetBranch ? { targetBranch } : {}),
+          ...(rawPath ? { path: rawPath } : {})
+        },
+        30_000
+      )
+      if (res.document) {
+        try {
+          const mirrorPath = getReviewFilePath(res.document.repoRoot || res.document.worktreePath, res.document.branch, {
+            isReadOnly: res.document.isReadOnly
+          })
+          writeReviewFileAtomic(mirrorPath, res.document)
+        } catch {
+          // Non-fatal mirror cache write
+        }
+        orca.panels.post(
+          'studio.sessionUpdated',
+          toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
+        )
+      }
+      return toCleanJson(res)
+    }
+
     const absInput = path.resolve(worktreePath)
     let chosenPath = rawPath ? path.resolve(expandHome(rawPath.trim())) : ''
 
@@ -3196,6 +3247,39 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('studio.clearChangelogBinding', async ({ worktreePath, targetBranch }) => {
+    const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+    if (remoteEnv) {
+      const res = await relay.request<{
+        ok: boolean
+        document?: ReviewDocument
+        changelogSource?: ReviewDocument['changelogSource']
+        error?: string
+      }>(
+        remoteEnv,
+        'studio.clearChangelogBinding',
+        {
+          worktreePath,
+          ...(targetBranch ? { targetBranch } : {})
+        },
+        30_000
+      )
+      if (res.document) {
+        try {
+          const mirrorPath = getReviewFilePath(res.document.repoRoot || res.document.worktreePath, res.document.branch, {
+            isReadOnly: res.document.isReadOnly
+          })
+          writeReviewFileAtomic(mirrorPath, res.document)
+        } catch {
+          // Non-fatal mirror cache write
+        }
+        orca.panels.post(
+          'studio.sessionUpdated',
+          toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
+        )
+      }
+      return toCleanJson(res)
+    }
+
     const absInput = path.resolve(worktreePath)
     const repoInfo = await inspectRepoBranches(absInput)
     const curWt = repoInfo.worktrees.find((w) => w.path === absInput)
