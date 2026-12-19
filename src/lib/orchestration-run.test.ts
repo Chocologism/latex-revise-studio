@@ -1,5 +1,14 @@
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import { assert, test } from 'orca/testing'
-import { createAnchoredOrchestrationRun, type OrcaRunCmd } from './refinement-runner'
+import {
+  createAnchoredOrchestrationRun,
+  DEFAULT_BOT_WAIT_TIMEOUT_MINUTES,
+  ParallelRefinementScheduler,
+  resolveBotWaitTimeoutMs,
+  type OrcaRunCmd
+} from './refinement-runner'
 
 test('createAnchoredOrchestrationRun uses ephemeral terminal anchor on no_active_sender_terminal and always closes it', async () => {
   const calls: string[][] = []
@@ -82,4 +91,59 @@ test('createAnchoredOrchestrationRun falls back to registered local Orca worktre
   const res = await createAnchoredOrchestrationRun(runCmd, 'orca', 'Test Fallback', ['/tmp/unregistered'])
   assert.equal(res.runId, 'run_via_fallback_wt')
   assert.equal(closed, true)
+})
+
+test('resolveBotWaitTimeoutMs supports unlimited (0), custom minutes, and safe default fallback', () => {
+  assert.equal(resolveBotWaitTimeoutMs(0), Number.POSITIVE_INFINITY)
+  assert.equal(resolveBotWaitTimeoutMs(undefined), DEFAULT_BOT_WAIT_TIMEOUT_MINUTES * 60_000)
+  assert.equal(resolveBotWaitTimeoutMs(-5), DEFAULT_BOT_WAIT_TIMEOUT_MINUTES * 60_000)
+  assert.equal(resolveBotWaitTimeoutMs(120), 120 * 60_000)
+})
+
+test('RefinementScheduler resumes old running job without timeout when set to 0 (unlimited) and recovers late proposals after timeout', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-timeout-test-'))
+  const pPath = path.join(tmpDir, 'proposal_IMG01_job_old.json')
+  try {
+    const logs: string[] = []
+    const scheduler = new ParallelRefinementScheduler(
+      () => {},
+      (m) => logs.push(m)
+    )
+    const threeHoursAgo = Date.now() - 3 * 60 * 60_000
+    scheduler.seedJobs(
+      [
+        {
+          jobId: 'job_old',
+          worktreePath: tmpDir,
+          hunkId: 'IMG01',
+          file: 'source/fig4.pdf',
+          comment: 'redraw figure',
+          runner: 'orca-bot',
+          structuralMode: true,
+          kind: 'image',
+          status: 'running',
+          createdAt: threeHoursAgo,
+          startedAt: threeHoursAgo,
+          proposalPath: pPath
+        }
+      ],
+      0
+    )
+    assert.equal(scheduler.getJob('job_old')?.status, 'running')
+    assert.ok(logs.some((l) => l.includes('unlimited')))
+
+    // Writing the proposal file onto disk resolves the unlimited watch cleanly
+    fs.writeFileSync(
+      pPath,
+      JSON.stringify({ hunkId: 'IMG01', proposedText: '', rationale: 'Redrawn figure applied', structuralApplied: true }),
+      'utf8'
+    )
+    const recovered = scheduler.reconcileDiskProposals(tmpDir)
+    assert.equal(recovered, true)
+    assert.equal(scheduler.getJob('job_old')?.status, 'ready')
+    assert.equal(scheduler.getJob('job_old')?.proposal?.rationale, 'Redrawn figure applied')
+    scheduler.dispose()
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 })

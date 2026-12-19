@@ -50,6 +50,7 @@ declare module 'orca' {
           runnerMode: RunnerMode
           resolvedAiEngine?: ConcreteRunnerMode | 'none'
           maxConcurrency: number
+          botWaitTimeoutMinutes?: number
           latexEngine?: LatexEngineSetting
         }
       }
@@ -94,6 +95,7 @@ declare module 'orca' {
         runnerMode?: RunnerMode
         botNameOrId?: string
         latexEngine?: LatexEngineSetting
+        botWaitTimeoutMinutes?: number
       }
       output: {
         ok: boolean
@@ -103,6 +105,7 @@ declare module 'orca' {
           runnerMode: RunnerMode
           resolvedAiEngine: ConcreteRunnerMode | 'none'
           maxConcurrency: number
+          botWaitTimeoutMinutes: number
           latexEngine: LatexEngineSetting
         }
       }

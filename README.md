@@ -107,6 +107,7 @@ Configured in **Orca Settings → Plugins → LaTeX Revise Studio** (most can al
 | `runnerMode` | `auto` | `auto` (Orca Bot → Claude CLI → Codex CLI → pure Diff), `orca-bot`, `claude`, `codex`, or `none` |
 | `botNameOrId` | `""` | Optional preferred Orca Bot name or UUID (blank auto-selects or lets you pick in the panel) |
 | `maxConcurrency` | `3` | Max concurrent background AI refinement jobs (`1–6`) |
+| `botWaitTimeoutMinutes` | `60` | Max minutes to wait for an Orca Bot job (`0` = no limit, wait until finished or cancelled) |
 | `latexEngine` | `auto` | `auto` (detects `xelatex` for CJK/fontspec, `lualatex` for LuaTeX, else `pdflatex`), or force an engine |
 
 ---
@@ -133,7 +134,7 @@ orca plugin validate .
 # Run UI scenario and custom editor checks
 orca plugin check .
 
-# Run the full test suite (47 tests across 13 files)
+# Run the full test suite (49 tests across 13 files)
 LATEX_REVISE_STUDIO_SKIP_CLI_OPEN=1 orca plugin test .
 
 # Load locally in Orca dev mode

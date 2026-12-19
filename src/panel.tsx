@@ -62,12 +62,14 @@ const runnerInfo = atom<{
   runnerMode: RunnerMode
   resolvedAiEngine: ConcreteRunnerMode | 'none'
   maxConcurrency: number
+  botWaitTimeoutMinutes: number
 }>({
   language: 'auto',
   botNameOrId: '',
   runnerMode: 'auto',
   resolvedAiEngine: 'none',
-  maxConcurrency: 3
+  maxConcurrency: 3,
+  botWaitTimeoutMinutes: 60
 })
 
 type TargetItem = {
@@ -194,7 +196,8 @@ async function refreshDiscovery(): Promise<void> {
       botServerOn: res.settings.botServerOn,
       runnerMode: res.settings.runnerMode ?? 'auto',
       resolvedAiEngine: res.settings.resolvedAiEngine ?? (res.settings.runnerMode === 'none' ? 'none' : 'orca-bot'),
-      maxConcurrency: res.settings.maxConcurrency ?? 3
+      maxConcurrency: res.settings.maxConcurrency ?? 3,
+      botWaitTimeoutMinutes: res.settings.botWaitTimeoutMinutes ?? 60
     })
     const targets = buildTargetItems(res.repos ?? [], res.worktrees)
     const cur = read(selectedKey)
@@ -266,6 +269,7 @@ async function updatePreference(patch: {
   language?: LanguageSetting
   runnerMode?: RunnerMode
   botNameOrId?: string
+  botWaitTimeoutMinutes?: number
 }): Promise<void> {
   try {
     const res = await plugin.request('studio.setPreferences', patch)
@@ -276,7 +280,8 @@ async function updatePreference(patch: {
         runnerMode: res.settings.runnerMode,
         botNameOrId: res.settings.botNameOrId,
         resolvedAiEngine: res.settings.resolvedAiEngine,
-        maxConcurrency: res.settings.maxConcurrency
+        maxConcurrency: res.settings.maxConcurrency,
+        botWaitTimeoutMinutes: res.settings.botWaitTimeoutMinutes
       })
       void refreshDiagnostics()
     }
@@ -918,6 +923,27 @@ export default function Panel() {
                   }))
                 ]}
                 onChange={(v) => updatePreference({ botNameOrId: v === '__auto__' ? '' : v })}
+              />
+            ) : null}
+            {cfg.runnerMode !== 'none' ? (
+              <Select
+                label={t(locale, 'panel.botTimeoutLabel')}
+                value={String(cfg.botWaitTimeoutMinutes)}
+                options={[
+                  ...([0, 20, 60, 180].includes(cfg.botWaitTimeoutMinutes)
+                    ? []
+                    : [
+                        {
+                          value: String(cfg.botWaitTimeoutMinutes),
+                          label: t(locale, 'panel.botTimeoutMinutes', { mins: cfg.botWaitTimeoutMinutes })
+                        }
+                      ]),
+                  { value: '0', label: t(locale, 'panel.botTimeoutUnlimited') },
+                  { value: '20', label: t(locale, 'panel.botTimeoutMinutes', { mins: 20 }) },
+                  { value: '60', label: t(locale, 'panel.botTimeoutMinutes', { mins: 60 }) },
+                  { value: '180', label: t(locale, 'panel.botTimeoutMinutes', { mins: 180 }) }
+                ]}
+                onChange={(v) => updatePreference({ botWaitTimeoutMinutes: Number(v) })}
               />
             ) : null}
           </Stack>

@@ -17,12 +17,21 @@ import type {
 import { getBranchProposalsDir } from './storage-paths'
 
 const execFileAsync = promisify(execFile)
-const BOT_WAIT_TIMEOUT_MS = 20 * 60_000
+export const DEFAULT_BOT_WAIT_TIMEOUT_MINUTES = 60
+
+export function resolveBotWaitTimeoutMs(minutes?: number): number {
+  if (minutes === 0) return Number.POSITIVE_INFINITY
+  if (minutes === undefined || !Number.isFinite(minutes) || minutes < 0) {
+    return DEFAULT_BOT_WAIT_TIMEOUT_MINUTES * 60_000
+  }
+  return Math.max(1, Math.round(minutes)) * 60_000
+}
 
 export type RunnerConfig = {
   botNameOrId: string
   runnerMode: ConcreteRunnerMode
   maxConcurrency: number
+  botWaitTimeoutMinutes?: number
 }
 
 export type JobUpdateCallback = (job: RefinementJob) => void
@@ -575,7 +584,8 @@ export class ParallelRefinementScheduler {
     return this.jobs.get(jobId)
   }
 
-  seedJobs(saved: RefinementJob[]): void {
+  seedJobs(saved: RefinementJob[], botWaitTimeoutMinutes?: number): void {
+    const waitTimeoutMs = resolveBotWaitTimeoutMs(botWaitTimeoutMinutes)
     const ordered = [...saved].sort((a, b) => a.createdAt - b.createdAt)
     for (const raw of ordered) {
       if (raw.botChatId && raw.botChatBotId) {
@@ -591,7 +601,7 @@ export class ParallelRefinementScheduler {
       const recoverable =
         job.status === 'running' ||
         job.status === 'queued' ||
-        (job.status === 'failed' && !job.proposal && /重启|超时/.test(job.error || ''))
+        (job.status === 'failed' && !job.proposal && /重启|超时|timed out|timeout/i.test(job.error || ''))
       if (!recoverable) continue
 
       const pPath = job.proposalPath || this.resolveProposalPath?.(job) || null
@@ -609,9 +619,13 @@ export class ParallelRefinementScheduler {
 
       if (job.status === 'running' && job.runner === 'orca-bot') {
         const elapsed = Date.now() - (job.startedAt ?? job.createdAt)
-        const remaining = BOT_WAIT_TIMEOUT_MS - elapsed
-        if (remaining > 5_000 && (pPath || job.replyRunId)) {
-          this.log(`[refine:${job.jobId}] resuming watch for in-flight Orca Bot job (${Math.round(remaining / 1000)}s left)`)
+        const remaining = Number.isFinite(waitTimeoutMs) ? waitTimeoutMs - elapsed : Number.POSITIVE_INFINITY
+        if ((!Number.isFinite(remaining) || remaining > 5_000) && (pPath || job.replyRunId)) {
+          this.log(
+            `[refine:${job.jobId}] resuming watch for in-flight Orca Bot job (${
+              Number.isFinite(remaining) ? `${Math.round(remaining / 1000)}s left` : 'unlimited'
+            })`
+          )
           void this.resumeWatchingOrcaBotJob(job, pPath, remaining)
           continue
         }
@@ -633,7 +647,7 @@ export class ParallelRefinementScheduler {
       const recoverable =
         job.status === 'running' ||
         job.status === 'queued' ||
-        (job.status === 'failed' && !job.proposal && /重启|超时/.test(job.error || ''))
+        (job.status === 'failed' && !job.proposal && /重启|超时|timed out|timeout/i.test(job.error || ''))
       if (!recoverable) continue
       const pPath = job.proposalPath || this.resolveProposalPath?.(job) || null
       const proposal = this.tryReadProposalFromDisk(job, pPath)
@@ -885,6 +899,7 @@ export class ParallelRefinementScheduler {
             config.botNameOrId,
             promptPath,
             proposalPath,
+            resolveBotWaitTimeoutMs(config.botWaitTimeoutMinutes),
             ctrl.signal
           )
         } else {
@@ -939,6 +954,7 @@ export class ParallelRefinementScheduler {
             config.botNameOrId,
             promptPath,
             proposalPath,
+            resolveBotWaitTimeoutMs(config.botWaitTimeoutMinutes),
             ctrl.signal
           )
         } else if (job.runner === 'claude') {
@@ -977,6 +993,7 @@ export class ParallelRefinementScheduler {
     botNameOrId: string,
     promptPath: string,
     proposalPath: string,
+    waitTimeoutMs: number,
     signal: AbortSignal
   ): Promise<ProposalCandidate> {
     const orcaBin = resolveOrcaBin()
@@ -1062,7 +1079,7 @@ export class ParallelRefinementScheduler {
       orcaBin,
       runId,
       proposalPath,
-      BOT_WAIT_TIMEOUT_MS,
+      waitTimeoutMs,
       signal
     )
     const proposal = this.parseProposalPayload(job, rawJson)
@@ -1118,6 +1135,7 @@ export class ParallelRefinementScheduler {
     botNameOrId: string,
     promptPath: string,
     proposalPath: string,
+    waitTimeoutMs: number,
     signal: AbortSignal
   ): Promise<ProposalCandidate> {
     const orcaBin = resolveOrcaBin()
@@ -1286,7 +1304,7 @@ export class ParallelRefinementScheduler {
       orcaBin,
       runId,
       isRemote ? null : proposalPath,
-      BOT_WAIT_TIMEOUT_MS,
+      waitTimeoutMs,
       signal
     )
     const proposal = this.parseProposalPayload(job, rawJson)
@@ -1339,7 +1357,7 @@ export class ParallelRefinementScheduler {
   ): Promise<string> {
     const start = Date.now()
     let tick = 0
-    while (Date.now() - start < timeoutMs) {
+    while (!Number.isFinite(timeoutMs) || Date.now() - start < timeoutMs) {
       if (signal.aborted) throw new Error('任务已取消')
       if (proposalPath && fs.existsSync(proposalPath)) {
         const text = fs.readFileSync(proposalPath, 'utf8').trim()
@@ -1355,7 +1373,10 @@ export class ParallelRefinementScheduler {
       tick += 1
       await new Promise((r) => setTimeout(r, 1200))
     }
-    throw new Error('等待 Bot 产出精修提案超时（20 分钟），请检查 Orca 中该 Bot 会话状态')
+    const mins = Math.max(1, Math.round(timeoutMs / 60_000))
+    throw new Error(
+      `等待 Bot 产出精修提案超时（${mins} 分钟），可在插件设置中调大等待上限或设为 0（不设限制）`
+    )
   }
 
   private async runViaClaude(

@@ -107,6 +107,7 @@ orca plugin install Chocologism/latex-revise-studio --approve <fingerprint>
 | `runnerMode` | `auto` | `auto`（自动探测 Orca Bot → Claude → Codex → 纯审阅）、`orca-bot`、`claude`、`codex` 或 `none` |
 | `botNameOrId` | `""` | 可选默认 Orca Bot 名称或 UUID（留空自动选择或在侧边栏直接下拉选） |
 | `maxConcurrency` | `3` | 后台并行精修任务上限（`1–6`） |
+| `botWaitTimeoutMinutes` | `60` | 等待 Orca Bot 产出结果的超时上限（分钟）；设为 `0` 表示**不设限制**，一直等到完成或手动取消 |
 | `latexEngine` | `auto` | `auto`（中文字体自动用 `xelatex`，LuaTeX 用 `lualatex`，其余用 `pdflatex`）或手动指定 |
 
 ---
@@ -120,7 +121,7 @@ orca plugin validate .
 # 检查侧边栏面板场景与宽屏编辑器资源加载
 orca plugin check .
 
-# 运行完整单元测试（13 个测试文件，47 项测试）
+# 运行完整单元测试（13 个测试文件，49 项测试）
 LATEX_REVISE_STUDIO_SKIP_CLI_OPEN=1 orca plugin test .
 
 # 以开发模式挂载到本机 Orca

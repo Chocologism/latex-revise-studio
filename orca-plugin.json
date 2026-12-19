@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "latex-revise-studio",
   "name": "LaTeX Revise Studio",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "Wide-screen LaTeX diff review studio with multi-branch comparison, first-class image/PDF figure diffs, synced PDF preview, optional AI refinement with rollback snapshots, and self-contained Overleaf / Overleaf CE sync.",
   "license": "MIT",
   "repository": "https://github.com/Chocologism/latex-revise-studio",
@@ -85,6 +85,15 @@
         "default": 3,
         "minimum": 1,
         "maximum": 6
+      },
+      {
+        "key": "botWaitTimeoutMinutes",
+        "title": "Bot Wait Timeout (Minutes, 0 = Unlimited)",
+        "description": "Maximum time in minutes to wait for an Orca Bot task (including cross-host figure/compute jobs). Set to 0 for no timeout (wait indefinitely until completed or cancelled).",
+        "type": "integer",
+        "default": 60,
+        "minimum": 0,
+        "maximum": 1440
       },
       {
         "key": "latexEngine",

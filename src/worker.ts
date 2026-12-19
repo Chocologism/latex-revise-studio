@@ -957,19 +957,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
   activeScheduler = scheduler
 
-  // Hydrate persisted jobs on startup and recover/resume any interrupted Orca Bot jobs
-  const jobsHydrated = orca.storage
-    .get(JOBS_STORAGE_KEY)
-    .then((raw) => {
-      if (Array.isArray(raw)) scheduler.seedJobs(raw as unknown as RefinementJob[])
-    })
-    .catch(() => {})
-
   type StudioSettings = {
     language: LanguageSetting
     botNameOrId: string
     runnerMode: RunnerMode
     maxConcurrency: number
+    botWaitTimeoutMinutes: number
     latexEngine: LatexEngineSetting
   }
 
@@ -984,11 +977,31 @@ export default function activate(orca: OrcaWorkerApi): void {
         : 'auto'
     const rawMax = Number((await orca.settings.get('maxConcurrency')) ?? 3)
     const maxConcurrency = Number.isFinite(rawMax) ? Math.max(1, Math.min(6, rawMax)) : 3
+    const rawTimeoutSetting = await orca.settings.get('botWaitTimeoutMinutes')
+    const rawTimeout =
+      rawTimeoutSetting === undefined || rawTimeoutSetting === null || rawTimeoutSetting === ''
+        ? 60
+        : Number(rawTimeoutSetting)
+    const botWaitTimeoutMinutes = Number.isFinite(rawTimeout)
+      ? Math.max(0, Math.min(1440, Math.round(rawTimeout)))
+      : 60
     const rawTex = String((await orca.settings.get('latexEngine')) || 'auto')
     const latexEngine: LatexEngineSetting =
       rawTex === 'pdflatex' || rawTex === 'xelatex' || rawTex === 'lualatex' ? rawTex : 'auto'
-    return { language, botNameOrId, runnerMode, maxConcurrency, latexEngine }
+    return { language, botNameOrId, runnerMode, maxConcurrency, botWaitTimeoutMinutes, latexEngine }
   }
+
+  // Hydrate persisted jobs on startup and recover/resume any interrupted Orca Bot jobs
+  const jobsHydrated = Promise.all([
+    orca.storage.get(JOBS_STORAGE_KEY).catch(() => null),
+    readConfig().catch(() => null)
+  ])
+    .then(([raw, cfg]) => {
+      if (Array.isArray(raw)) {
+        scheduler.seedJobs(raw as unknown as RefinementJob[], cfg?.botWaitTimeoutMinutes)
+      }
+    })
+    .catch(() => {})
 
   const loadBoundFolders = async (): Promise<BoundLocalFolder[]> => {
     try {
@@ -1511,11 +1524,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     return toCleanJson({ ok: true, freedBytes, stats })
   })
 
-  orca.panels.handle('studio.setPreferences', async ({ language, runnerMode, botNameOrId, latexEngine }) => {
+  orca.panels.handle('studio.setPreferences', async ({ language, runnerMode, botNameOrId, latexEngine, botWaitTimeoutMinutes }) => {
     if (language !== undefined) await orca.settings.set('language', language)
     if (runnerMode !== undefined) await orca.settings.set('runnerMode', runnerMode)
     if (botNameOrId !== undefined) await orca.settings.set('botNameOrId', botNameOrId)
     if (latexEngine !== undefined) await orca.settings.set('latexEngine', latexEngine)
+    if (botWaitTimeoutMinutes !== undefined && Number.isFinite(Number(botWaitTimeoutMinutes))) {
+      await orca.settings.set(
+        'botWaitTimeoutMinutes',
+        Math.max(0, Math.min(1440, Math.round(Number(botWaitTimeoutMinutes))))
+      )
+    }
     const cfg = await readConfig()
     const aiDet = await detectAvailableAiEngine(cfg.runnerMode)
     return toCleanJson({
@@ -1526,6 +1545,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         runnerMode: cfg.runnerMode,
         resolvedAiEngine: aiDet.engine,
         maxConcurrency: cfg.maxConcurrency,
+        botWaitTimeoutMinutes: cfg.botWaitTimeoutMinutes,
         latexEngine: cfg.latexEngine
       }
     })
@@ -1604,6 +1624,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         runnerMode: cfg.runnerMode,
         resolvedAiEngine: aiDet.engine,
         maxConcurrency: cfg.maxConcurrency,
+        botWaitTimeoutMinutes: cfg.botWaitTimeoutMinutes,
         latexEngine: cfg.latexEngine
       }
     })
@@ -2101,7 +2122,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const effCfg: RunnerConfig = {
         botNameOrId: botOverride !== undefined ? botOverride : cfg.botNameOrId,
         runnerMode: concreteRunner,
-        maxConcurrency: cfg.maxConcurrency
+        maxConcurrency: cfg.maxConcurrency,
+        botWaitTimeoutMinutes: cfg.botWaitTimeoutMinutes
       }
       if (hunk.draftComment) {
         hunk.draftComment = ''
@@ -2193,7 +2215,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const effCfg: RunnerConfig = {
         botNameOrId: botOverride !== undefined ? botOverride : cfg.botNameOrId,
         runnerMode: concreteRunner,
-        maxConcurrency: cfg.maxConcurrency
+        maxConcurrency: cfg.maxConcurrency,
+        botWaitTimeoutMinutes: cfg.botWaitTimeoutMinutes
       }
 
       const job = scheduler.enqueueGlobalOrBatch({
