@@ -379,7 +379,7 @@ async function ensureImageAssetsLoaded(img: ReviewImageChange): Promise<void> {
       worktreePath: currentDoc.worktreePath,
       imageId: img.imageId,
       file: img.file,
-      oldFile: img.oldFile,
+      ...(img.oldFile ? { oldFile: img.oldFile } : {}),
       changeKind: img.changeKind,
       baseCommit: currentDoc.baseCommit,
       targetRef: currentDoc.targetRef || currentDoc.branch,
@@ -2104,7 +2104,7 @@ async function switchBaseComparison(
       targetBranch: currentDoc.branch,
       targetWorktreePath: currentDoc.isReadOnly ? null : currentDoc.worktreePath,
       baseMode: nextBaseMode,
-      customBaseRef
+      ...(customBaseRef ? { customBaseRef } : {})
     })
     if (!res.ok || !res.document) {
       showToast(`切换基线失败：${res.error || '无效的 Commit 或分支'}`, 'error')
@@ -2140,7 +2140,7 @@ async function switchTargetBranch(nextBranch: string): Promise<void> {
       targetBranch: nextBranch,
       targetWorktreePath: branchInfo?.worktreePath ?? null,
       baseMode: currentDoc.baseMode || 'merge-base',
-      customBaseRef: currentDoc.customBaseRef
+      ...(currentDoc.customBaseRef ? { customBaseRef: currentDoc.customBaseRef } : {})
     })
     if (!res.ok || !res.document) {
       showToast(`切换分支失败：${res.error || '未知错误'}`, 'error')
