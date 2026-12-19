@@ -1702,6 +1702,17 @@ html:not(.light) .pdf-pages-stack.warm-tint .pdf-page-canvas {
   color: var(--danger);
 }
 
+.job-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 12px;
+}
+
 /* Actions */
 .hunk-actions {
   display: flex;

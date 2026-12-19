@@ -373,8 +373,36 @@ function syncActiveJobHeartbeat(): void {
   }, 12_000)
 }
 
+const notifiedJobTerminalStatus = new Map<string, string>()
+
 function applyIncomingJobs(nextJobs: RefinementJob[]): void {
+  const prevById = new Map(jobs.map((j) => [j.jobId, j]))
   jobs = nextJobs
+  for (const j of nextJobs) {
+    const prev = prevById.get(j.jobId)
+    if (
+      j.status === 'failed' &&
+      prev &&
+      prev.status !== 'failed' &&
+      notifiedJobTerminalStatus.get(j.jobId) !== 'failed'
+    ) {
+      notifiedJobTerminalStatus.set(j.jobId, 'failed')
+      showToast(
+        `Bot 任务（${j.hunkId}）失败：${(j.error || '未知错误').slice(0, 160)}`,
+        'error'
+      )
+    } else if (
+      j.status === 'ready' &&
+      j.kind &&
+      j.kind !== 'hunk' &&
+      prev &&
+      prev.status !== 'ready' &&
+      notifiedJobTerminalStatus.get(j.jobId) !== 'ready'
+    ) {
+      notifiedJobTerminalStatus.set(j.jobId, 'ready')
+      showToast(`Bot 已完成 ${j.hunkId}：${(j.proposal?.rationale || '工作树已更新').slice(0, 100)}`)
+    }
+  }
   if (currentDoc) {
     for (const h of currentDoc.hunks) {
       const latest = nextJobs.find((j) => j.hunkId === h.hunkId)
@@ -608,6 +636,12 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
         `</div>`
       : `<div class="img-refs"><span class="img-refs-label">未在 .tex 中检测到直接 \\includegraphics 引用</span></div>`
 
+  const imgJob = jobs.find((j) => j.worktreePath === doc.worktreePath && j.hunkId === img.imageId)
+  const imgJobRunning = imgJob?.status === 'queued' || imgJob?.status === 'running'
+  if (imgJob?.status === 'queued') badges.push(`<span class="state run"><span class="dot"></span>${L('排队中', 'Queued')}</span>`)
+  else if (imgJob?.status === 'running') badges.push(`<span class="state run"><span class="dot"></span>${L('Bot 改图中', 'AI running')}</span>`)
+  else if (imgJob?.status === 'failed') badges.push(`<span class="state danger"><span class="dot"></span>${L('改图失败', 'Failed')}</span>`)
+
   const acceptBtn =
     img.status === 'accepted'
       ? `<button class="btn is-on" data-action="set-img-status" data-img="${id}" data-status="pending"${ro ? ' disabled' : ''}>${icon('check', 14)}已采纳</button>`
@@ -617,6 +651,17 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
       ? `<button class="btn is-off-danger" data-action="set-img-status" data-img="${id}" data-status="pending"${ro ? ' disabled' : ''}>${icon('undo', 14)}恢复新图</button>`
       : `<button class="btn quiet" data-action="set-img-status" data-img="${id}" data-status="reverted"${ro ? ' disabled' : ''}>${icon('undo', 14)}撤回原图</button>`
   const commentBtn = `<button class="btn quiet" data-action="toggle-img-composer" data-img="${id}"${ro ? ' disabled' : ''}>${icon('message', 14)}叫 Bot 改图</button>`
+  const stopImgJobBtn =
+    imgJobRunning && imgJob
+      ? `<button class="btn quiet" data-action="cancel-job" data-job="${escapeHtml(imgJob.jobId)}">停止 Bot</button>`
+      : ''
+
+  const imgJobBannerHtml =
+    imgJobRunning && imgJob
+      ? `<div class="job-running">${icon('loader', 13, 'spin')}<span>${L('Bot 正在处理改图：', 'Bot revising figure: ')}${escapeHtml(imgJob.comment.slice(0, 80))}</span></div>`
+      : imgJob?.status === 'failed' && imgJob.error
+        ? `<div class="job-error">${L('Bot 没有完成这次改图：', 'Figure revision failed: ')}${escapeHtml(imgJob.error)}</div>`
+        : ''
 
   const imgDraft = imageCommentDrafts.get(img.imageId) ?? img.draftComment ?? ''
   const imgChipsHtml = renderMentionChipsHtml(imgDraft)
@@ -662,7 +707,8 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
     imgRationaleHtml +
     visualBody +
     refsHtml +
-    `<div class="hunk-actions"><div class="action-group">${acceptBtn}${revertBtn}${commentBtn}</div></div>` +
+    imgJobBannerHtml +
+    `<div class="hunk-actions"><div class="action-group">${acceptBtn}${revertBtn}${commentBtn}${stopImgJobBtn}</div></div>` +
     composerHtml +
     `</div></article>`
   )

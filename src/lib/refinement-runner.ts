@@ -1003,11 +1003,19 @@ export class ParallelRefinementScheduler {
     job.botChatSubject = subject
     this.onUpdate(job)
 
-    const runId = await this.createReplyRun(orcaBin, `LaTeX Revise Studio ${job.hunkId}`)
-    if (runId) {
-      job.replyRunId = runId
-      this.onUpdate(job)
+    const runRes = await this.createReplyRun(
+      orcaBin,
+      `LaTeX Revise Studio ${job.hunkId}`,
+      [doc.worktreePath, doc.repoRoot]
+    )
+    const runId = runRes.runId
+    if (!runId) {
+      throw new Error(
+        `无法创建 Orca 编排通道（${runRes.error || 'orchestration run-create 失败'}）。请确认 Orca 正在运行且该论文工作区已在 Orca 中打开。`
+      )
     }
+    job.replyRunId = runId
+    this.onUpdate(job)
 
     const promptText = buildGlobalOrBatchPrompt({
       doc,
@@ -1020,9 +1028,13 @@ export class ParallelRefinementScheduler {
     })
     fs.writeFileSync(promptPath, promptText, 'utf8')
 
-    const sendArgs = ['orchestration', 'send']
-    if (runId) sendArgs.push('--run', runId, '--from', `run:${runId}`)
-    sendArgs.push(
+    const sendArgs = [
+      'orchestration',
+      'send',
+      '--run',
+      runId,
+      '--from',
+      `run:${runId}`,
       '--to',
       `bot:${target.id}`,
       '--chat',
@@ -1034,7 +1046,7 @@ export class ParallelRefinementScheduler {
       '--body-file',
       promptPath,
       '--json'
-    )
+    ]
     const { stdout } = await execFileAsync(orcaBin, sendArgs, {
       timeout: 30_000,
       maxBuffer: 2 * 1024 * 1024
@@ -1064,18 +1076,17 @@ export class ParallelRefinementScheduler {
     return proposal
   }
 
-  private async createReplyRun(orcaBin: string, objective: string): Promise<string | null> {
-    try {
-      const { stdout } = await execFileAsync(
-        orcaBin,
-        ['orchestration', 'run-create', '--objective', objective, '--json'],
-        { timeout: 15_000, maxBuffer: 1024 * 1024 }
-      )
-      const parsed = JSON.parse(stdout) as { ok?: boolean; result?: { runId?: string } }
-      return parsed.ok && parsed.result?.runId ? parsed.result.runId : null
-    } catch {
-      return null
-    }
+  private async createReplyRun(
+    orcaBin: string,
+    objective: string,
+    candidatePaths: (string | null | undefined)[] = []
+  ): Promise<{ runId: string | null; error?: string }> {
+    return createAnchoredOrchestrationRun(
+      (cmd, args, opts) => execFileAsync(cmd, args, opts),
+      orcaBin,
+      objective,
+      candidatePaths
+    )
   }
 
   private async listBotOpenChats(
@@ -1159,14 +1170,19 @@ export class ParallelRefinementScheduler {
           })
         : (preferredChatId ?? null)
 
-    const runId = await this.createReplyRun(orcaBin, `LaTeX Revise Studio ${job.hunkId}`)
-    if (isRemote && !runId) {
-      throw new Error('无法创建本地 Orca 编排回执邮箱（orchestration run-create 失败），无法接收远程 Bot 回复。')
+    const runRes = await this.createReplyRun(
+      orcaBin,
+      `LaTeX Revise Studio ${job.hunkId}`,
+      [doc.worktreePath, doc.repoRoot]
+    )
+    const runId = runRes.runId
+    if (!runId) {
+      throw new Error(
+        `无法创建本地 Orca 编排回执邮箱（${runRes.error || 'orchestration run-create 失败'}），请确认 Orca 正在运行且该论文工作区已在 Orca 中打开。`
+      )
     }
-    if (runId) {
-      job.replyRunId = runId
-      this.onUpdate(job)
-    }
+    job.replyRunId = runId
+    this.onUpdate(job)
 
     const dispatchToChat = async (chatTarget: string, isFollowUp: boolean): Promise<string> => {
       const promptText = buildRefinementPrompt(
@@ -1419,4 +1435,137 @@ export class ParallelRefinementScheduler {
       createdAt: Date.now()
     }
   }
+}
+
+export type OrcaRunCmd = (
+  cmd: string,
+  args: string[],
+  opts: { timeout: number; maxBuffer: number }
+) => Promise<{ stdout: string; stderr?: string }>
+
+function extractCliErrorText(err: unknown): string {
+  if (!err || typeof err !== 'object') return String(err ?? '')
+  const e = err as { stdout?: unknown; stderr?: unknown; message?: unknown }
+  return [e.stdout, e.stderr, e.message]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .join('\n')
+}
+
+/**
+ * Create an official Orca orchestration Run usable as `--run <id> --from run:<id>`
+ * from a background plugin worker (where ORCA_TERMINAL_HANDLE is not set).
+ *
+ * 1. Fast path: try `orca orchestration run-create` directly (succeeds immediately
+ *    when Orca already has a live calling terminal).
+ * 2. Fallback when Orca reports `no_active_sender_terminal` / `stable_pane_required`:
+ *    create a short-lived plugin-owned terminal in the manuscript's workspace (without
+ *    stealing focus), anchor the new Run via `--from <handle>`, and immediately close
+ *    the temporary terminal in `finally` so zero stray tabs are left behind.
+ */
+export async function createAnchoredOrchestrationRun(
+  runCmd: OrcaRunCmd,
+  orcaBin: string,
+  objective: string,
+  candidatePaths: (string | null | undefined)[] = []
+): Promise<{ runId: string | null; error?: string }> {
+  const tryCreate = async (fromHandle?: string): Promise<{ runId: string | null; errText?: string }> => {
+    const args = ['orchestration', 'run-create', '--objective', objective]
+    if (fromHandle) args.push('--from', fromHandle)
+    args.push('--json')
+    try {
+      const { stdout } = await runCmd(orcaBin, args, { timeout: 15_000, maxBuffer: 1024 * 1024 })
+      const parsed = JSON.parse(stdout) as { ok?: boolean; result?: { runId?: string }; error?: { message?: string } }
+      if (parsed.ok && parsed.result?.runId) {
+        return { runId: parsed.result.runId }
+      }
+      return { runId: null, errText: parsed.error?.message || stdout }
+    } catch (err) {
+      return { runId: null, errText: extractCliErrorText(err) }
+    }
+  }
+
+  const first = await tryCreate()
+  if (first.runId) return { runId: first.runId }
+
+  let lastError = first.errText || 'orchestration run-create failed'
+  const needsTerminalAnchor = /no_active_sender_terminal|stable_pane_required|calling terminal/i.test(lastError)
+  if (!needsTerminalAnchor) {
+    return { runId: null, error: lastError.trim().split(/\r?\n/).pop() || lastError }
+  }
+
+  const selectors: string[] = []
+  const seen = new Set<string>()
+  for (const p of candidatePaths) {
+    const trimmed = (p ?? '').trim()
+    if (!trimmed) continue
+    const sel = `path:${trimmed}`
+    if (!seen.has(sel)) {
+      seen.add(sel)
+      selectors.push(sel)
+    }
+  }
+
+  // Also discover any registered local Orca workspace as fallback when the paper folder
+  // was bound directly from disk without being opened as an Orca workspace.
+  try {
+    const { stdout } = await runCmd(orcaBin, ['worktree', 'list', '--json'], {
+      timeout: 8_000,
+      maxBuffer: 2 * 1024 * 1024
+    })
+    const parsed = JSON.parse(stdout) as {
+      ok?: boolean
+      result?: { worktrees?: { id?: string; hostId?: string; isArchived?: boolean }[] }
+    }
+    const localWts = (parsed.result?.worktrees ?? []).filter(
+      (w) => w.id && (!w.hostId || w.hostId === 'local') && !w.isArchived
+    )
+    for (const wt of localWts.slice(0, 2)) {
+      const sel = `id:${wt.id}`
+      if (!seen.has(sel)) {
+        seen.add(sel)
+        selectors.push(sel)
+      }
+    }
+  } catch {
+    // Non-fatal; rely on candidatePaths
+  }
+
+  for (const selector of selectors) {
+    let handle = ''
+    try {
+      const { stdout } = await runCmd(
+        orcaBin,
+        ['terminal', 'create', '--worktree', selector, '--title', 'LaTeX Revise Studio', '--json'],
+        { timeout: 15_000, maxBuffer: 1024 * 1024 }
+      )
+      const created = JSON.parse(stdout) as {
+        ok?: boolean
+        result?: { terminal?: { handle?: string; id?: string } }
+      }
+      handle = created.result?.terminal?.handle || created.result?.terminal?.id || ''
+    } catch (err) {
+      lastError = extractCliErrorText(err) || lastError
+      continue
+    }
+    if (!handle) continue
+
+    try {
+      const anchored = await tryCreate(handle)
+      if (anchored.runId) {
+        return { runId: anchored.runId }
+      }
+      if (anchored.errText) lastError = anchored.errText
+    } finally {
+      try {
+        await runCmd(orcaBin, ['terminal', 'close', '--terminal', handle, '--json'], {
+          timeout: 10_000,
+          maxBuffer: 512 * 1024
+        })
+      } catch {
+        // Best-effort cleanup of ephemeral anchor terminal
+      }
+    }
+  }
+
+  return { runId: null, error: lastError.trim().split(/\r?\n/).pop() || lastError }
 }
