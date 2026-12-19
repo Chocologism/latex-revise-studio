@@ -290,6 +290,12 @@ body {
   color: var(--fg);
 }
 
+.btn.quiet.active {
+  color: var(--ring);
+  border-color: color-mix(in srgb, var(--ring) 42%, transparent);
+  background: color-mix(in srgb, var(--ring) 10%, transparent);
+}
+
 .btn.is-on {
   color: var(--ok);
   border-color: color-mix(in srgb, var(--ok) 40%, transparent);
@@ -2813,20 +2819,98 @@ html.light {
 }
 
 .global-bar-host.collapsed-pill {
+  position: fixed;
+  z-index: 30;
+  margin: 0;
+  padding: 0;
   border: none;
   background: transparent;
   backdrop-filter: none;
   box-shadow: none;
   overflow: visible;
   pointer-events: none;
-  margin-top: 12px;
-  padding-bottom: 4px;
+}
+
+.global-bar-host.collapsed-pill.dragging {
+  cursor: grabbing;
+}
+
+.global-bar-host.collapsed-pill.dragging .global-pill-capsule,
+.global-bar-host.collapsed-pill.dragging .global-pill-main {
+  cursor: grabbing;
+  border-color: var(--ring);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.32);
 }
 
 .global-pill-dock {
-  display: flex;
-  justify-content: flex-end;
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
+}
+
+.global-pill-capsule {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--popover) 92%, var(--bg));
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  overflow: hidden;
+  transition: border-color 150ms, box-shadow 150ms;
+}
+
+.global-pill-capsule:hover {
+  border-color: var(--ring);
+}
+
+.global-pill-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 8px 0 10px;
+  border: none;
+  background: transparent;
+  color: var(--fg-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: grab;
+  white-space: nowrap;
+}
+
+.global-pill-main:hover {
+  color: var(--fg);
+}
+
+.global-pill-grip {
+  font-size: 11px;
+  letter-spacing: -1px;
+  color: var(--fg-3);
+  opacity: 0.7;
+  user-select: none;
+}
+
+.global-pill-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 100%;
+  padding: 0 4px 0 0;
+  border: none;
+  border-left: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  background: transparent;
+  color: var(--fg-3);
+  cursor: pointer;
+  transition: color 120ms, background 120ms;
+}
+
+.global-pill-close:hover {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
 }
 
 .global-pill-btn {
@@ -2843,15 +2927,14 @@ html.light {
   color: var(--fg-2);
   font: inherit;
   font-size: 12px;
-  cursor: pointer;
+  cursor: grab;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
-  transition: border-color 150ms, color 150ms, transform 150ms;
+  transition: border-color 150ms, color 150ms;
 }
 
 .global-pill-btn:hover {
   border-color: var(--ring);
   color: var(--fg);
-  transform: translateY(-1px);
 }
 
 .global-pill-btn.quiet {

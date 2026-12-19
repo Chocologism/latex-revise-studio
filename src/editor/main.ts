@@ -60,7 +60,7 @@ let selfBotId: string | null = null
 let botsLoaded = false
 let botsLoading = false
 let mentionState: {
-  hunkId: string
+  targetKey: string
   startOffset: number
   query: string
   activeIdx: number
@@ -99,9 +99,43 @@ let isCreatingWorktree = false
 let showOtherFiles = false
 let openCompareMenu: 'base' | 'target' | null = null
 let customBaseInputDraft = ''
+const GLOBAL_BAR_DISMISSED_KEY = 'reviseStudio.globalBarDismissed.v1'
+const GLOBAL_PILL_POS_KEY = 'reviseStudio.globalPillPos.v1'
 let showSnapshotsDrawer = false
 let globalBarExpanded = false
+let globalBarDismissed = (() => {
+  try {
+    return window.localStorage.getItem(GLOBAL_BAR_DISMISSED_KEY) === '1'
+  } catch {
+    return false
+  }
+})()
+let globalPillPos: { x: number; y: number } | null = (() => {
+  try {
+    const raw = window.localStorage.getItem(GLOBAL_PILL_POS_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as { x?: unknown; y?: unknown }
+    if (typeof parsed?.x === 'number' && typeof parsed?.y === 'number' && Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) {
+      return { x: parsed.x, y: parsed.y }
+    }
+    return null
+  } catch {
+    return null
+  }
+})()
+let suppressGlobalPillClickUntil = 0
 let globalInstructionDraft = ''
+
+function saveGlobalBarPrefs(): void {
+  try {
+    if (globalBarDismissed) window.localStorage.setItem(GLOBAL_BAR_DISMISSED_KEY, '1')
+    else window.localStorage.removeItem(GLOBAL_BAR_DISMISSED_KEY)
+    if (globalPillPos) window.localStorage.setItem(GLOBAL_PILL_POS_KEY, JSON.stringify(globalPillPos))
+    else window.localStorage.removeItem(GLOBAL_PILL_POS_KEY)
+  } catch {
+    // ignore storage errors in restricted frames
+  }
+}
 let isDispatchingGlobal = false
 let isRestoringSnapshot = false
 const selectedHunkIds = new Set<string>()
@@ -585,11 +619,16 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
   const commentBtn = `<button class="btn quiet" data-action="toggle-img-composer" data-img="${id}"${ro ? ' disabled' : ''}>${icon('message', 14)}叫 Bot 改图</button>`
 
   const imgDraft = imageCommentDrafts.get(img.imageId) ?? img.draftComment ?? ''
+  const imgChipsHtml = renderMentionChipsHtml(imgDraft)
   const composerHtml = openImageComposerIds.has(img.imageId)
     ? `<div class="composer">` +
-      `<textarea data-img-comment-input="${id}" aria-label="${id} 的改图意见" placeholder="描述希望如何修改或重画这张图（输入 @ 可联动绘图/代码 Bot）…">${escapeHtml(imgDraft)}</textarea>` +
+      `<textarea data-img-comment-input="${id}" aria-label="${id} 的改图意见" placeholder="描述希望如何修改或重画这张图（输入 @ 可联动绘图/代码 Bot，按 ⌘↵ 发送）…">${escapeHtml(imgDraft)}</textarea>` +
+      `<div class="composer-mentions" data-mention-chips="img:${id}"${imgChipsHtml ? '' : ' hidden'}>${imgChipsHtml}</div>` +
       `<div class="composer-foot">` +
+      `<div class="action-group">` +
+      iconBtn('atSign', '@ 其他 Bot 协作改图（输入 @ 也可唤起）', `data-action="insert-mention" data-mention-target="img:${id}"`) +
       `<span class="inline-edit-hint">派发前会自动存安全快照，不满意可一键回退</span>` +
+      `</div>` +
       `<div class="action-group">` +
       `<button class="btn quiet" data-action="toggle-img-composer" data-img="${id}">取消</button>` +
       `<button class="btn primary" data-action="dispatch-img-refine" data-img="${id}">${icon('send', 13)}派发给 Bot</button>` +
@@ -742,15 +781,18 @@ async function ensureBotsLoaded(force = false): Promise<void> {
         render()
       }
       if (mentionState) {
-        const ta = document.querySelector(
-          `textarea[data-comment-input="${CSS.escape(mentionState.hunkId)}"]`
-        ) as HTMLTextAreaElement | null
+        const ta = findMentionTextarea(mentionState.targetKey)
         if (ta) renderMentionPopover(ta)
       }
       for (const hid of openComposerIds) {
         const h = currentDoc?.hunks.find((x) => x.hunkId === hid)
         if (h) updateMentionChips(hid, h.draftComment)
       }
+      for (const imgId of openImageComposerIds) {
+        const draft = imageCommentDrafts.get(imgId) ?? currentDoc?.imageChanges?.find((im) => im.imageId === imgId)?.draftComment ?? ''
+        updateMentionChips(`img:${imgId}`, draft)
+      }
+      updateMentionChips('global', globalInstructionDraft)
     }
   } catch {
     // Non-fatal: mention menu will retry on next open
@@ -902,20 +944,60 @@ function detectMentionTrigger(ta: HTMLTextAreaElement): { startOffset: number; q
   return { startOffset: atIdx, query }
 }
 
+function getMentionTargetKey(ta: HTMLTextAreaElement): string | null {
+  if (ta.dataset.commentInput) return ta.dataset.commentInput
+  if (ta.dataset.imgCommentInput) return `img:${ta.dataset.imgCommentInput}`
+  if (ta.hasAttribute('data-global-input')) return 'global'
+  return null
+}
+
+function findMentionTextarea(targetKey: string): HTMLTextAreaElement | null {
+  if (targetKey === 'global') {
+    return document.querySelector('textarea[data-global-input]') as HTMLTextAreaElement | null
+  }
+  if (targetKey.startsWith('img:')) {
+    const imgId = targetKey.slice(4)
+    return document.querySelector(
+      `textarea[data-img-comment-input="${CSS.escape(imgId)}"]`
+    ) as HTMLTextAreaElement | null
+  }
+  return document.querySelector(
+    `textarea[data-comment-input="${CSS.escape(targetKey)}"]`
+  ) as HTMLTextAreaElement | null
+}
+
+function persistMentionTargetValue(targetKey: string, nextVal: string): void {
+  if (!currentDoc) return
+  if (targetKey === 'global') {
+    globalInstructionDraft = nextVal
+    return
+  }
+  if (targetKey.startsWith('img:')) {
+    imageCommentDrafts.set(targetKey.slice(4), nextVal)
+    return
+  }
+  const hunk = currentDoc.hunks.find((h) => h.hunkId === targetKey)
+  if (hunk) {
+    hunk.draftComment = nextVal
+    commentDrafts.set(draftKey(currentDoc.worktreePath, targetKey), nextVal)
+    persistDraftsSoon()
+  }
+}
+
 function syncMentionForTextarea(ta: HTMLTextAreaElement): void {
-  const hunkId = ta.dataset.commentInput
-  if (!hunkId) return
+  const targetKey = getMentionTargetKey(ta)
+  if (!targetKey) return
   const trig = detectMentionTrigger(ta)
   if (!trig) {
-    if (mentionState?.hunkId === hunkId) closeMentionPopover()
+    if (mentionState?.targetKey === targetKey) closeMentionPopover()
     return
   }
   const sameQuery =
-    mentionState?.hunkId === hunkId &&
+    mentionState?.targetKey === targetKey &&
     mentionState.startOffset === trig.startOffset &&
     mentionState.query === trig.query
   mentionState = {
-    hunkId,
+    targetKey,
     startOffset: trig.startOffset,
     query: trig.query,
     activeIdx: sameQuery ? mentionState!.activeIdx : 0
@@ -926,10 +1008,8 @@ function syncMentionForTextarea(ta: HTMLTextAreaElement): void {
 
 function applyMentionSelection(bot: AvailableBot): void {
   if (!mentionState || !currentDoc) return
-  const { hunkId, startOffset } = mentionState
-  const ta = document.querySelector(
-    `textarea[data-comment-input="${CSS.escape(hunkId)}"]`
-  ) as HTMLTextAreaElement | null
+  const { targetKey, startOffset } = mentionState
+  const ta = findMentionTextarea(targetKey)
   if (!ta) {
     closeMentionPopover()
     return
@@ -941,14 +1021,39 @@ function applyMentionSelection(bot: AvailableBot): void {
   ta.value = nextVal
   ta.focus({ preventScroll: true })
   ta.setSelectionRange(nextCaret, nextCaret)
-  const hunk = currentDoc.hunks.find((h) => h.hunkId === hunkId)
-  if (hunk) {
-    hunk.draftComment = nextVal
-    commentDrafts.set(draftKey(currentDoc.worktreePath, hunkId), nextVal)
-    persistDraftsSoon()
-  }
-  updateMentionChips(hunkId, nextVal)
+  persistMentionTargetValue(targetKey, nextVal)
+  updateMentionChips(targetKey, nextVal)
   closeMentionPopover()
+}
+
+function handleMentionKeydown(ev: KeyboardEvent, target: HTMLTextAreaElement, targetKey: string): boolean {
+  if (mentionState?.targetKey !== targetKey || !mentionPopoverEl || mentionPopoverEl.hidden || ev.isComposing) {
+    return false
+  }
+  const matches = filterMentionBots(mentionState.query)
+  if (ev.key === 'ArrowDown' && matches.length > 0) {
+    ev.preventDefault()
+    mentionState.activeIdx = (mentionState.activeIdx + 1) % matches.length
+    renderMentionPopover(target)
+    return true
+  }
+  if (ev.key === 'ArrowUp' && matches.length > 0) {
+    ev.preventDefault()
+    mentionState.activeIdx = (mentionState.activeIdx - 1 + matches.length) % matches.length
+    renderMentionPopover(target)
+    return true
+  }
+  if ((ev.key === 'Enter' || ev.key === 'Tab') && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && matches.length > 0) {
+    ev.preventDefault()
+    applyMentionSelection(matches[mentionState.activeIdx] ?? matches[0])
+    return true
+  }
+  if (ev.key === 'Escape') {
+    ev.preventDefault()
+    closeMentionPopover()
+    return true
+  }
+  return false
 }
 
 /* ------------------------------------------------------------- PDF syncing */
@@ -1168,6 +1273,7 @@ function mountShell(root: HTMLElement): void {
         <dt><span class="kbd">E</span></dt><dd>直接编辑修订稿（左右对照）</dd>
         <dt><span class="kbd">⌘</span><span class="kbd">↵</span></dt><dd>发送意见</dd>
         <dt><span class="kbd">P</span></dt><dd>在 PDF 中定位</dd>
+        <dt><span class="kbd">G</span></dt><dd>唤出 / 收起 AI 整篇指令栏</dd>
         <dt><span class="kbd">Esc</span></dt><dd>收起输入框或弹层</dd>
       </dl>
     </div>
@@ -1236,6 +1342,8 @@ function mountShell(root: HTMLElement): void {
   }
 
   setupResizer()
+  setupGlobalPillDrag()
+  window.addEventListener('resize', () => positionGlobalPill())
   applyPaneLayout()
   renderPdfFloatingBar()
 }
@@ -1263,6 +1371,105 @@ function applyPaneLayout(): void {
   splitResizerEl.classList.toggle('hidden', paneMode !== 'split')
   edgeRestoreLeftEl?.classList.toggle('hidden', paneMode !== 'pdf-only')
   edgeRestoreRightEl?.classList.toggle('hidden', paneMode !== 'review-only')
+  positionGlobalPill()
+}
+
+function setupGlobalPillDrag(): void {
+  if (!globalBarHostEl) return
+  let dragging = false
+  let moved = false
+  let startX = 0
+  let startY = 0
+  let origLeft = 0
+  let origTop = 0
+
+  const onMove = (ev: PointerEvent) => {
+    if (!dragging || !globalBarHostEl) return
+    const dx = ev.clientX - startX
+    const dy = ev.clientY - startY
+    if (!moved && Math.hypot(dx, dy) < 5) return
+    if (!moved) {
+      moved = true
+      globalBarHostEl.classList.add('dragging')
+      document.body.style.userSelect = 'none'
+    }
+    const rect = globalBarHostEl.getBoundingClientRect()
+    const maxX = Math.max(10, window.innerWidth - rect.width - 10)
+    const maxY = Math.max(54, window.innerHeight - rect.height - 10)
+    const nextX = Math.max(10, Math.min(maxX, Math.round(origLeft + dx)))
+    const nextY = Math.max(54, Math.min(maxY, Math.round(origTop + dy)))
+    globalBarHostEl.style.left = `${nextX}px`
+    globalBarHostEl.style.top = `${nextY}px`
+    globalBarHostEl.style.right = 'auto'
+    globalBarHostEl.style.bottom = 'auto'
+    globalPillPos = { x: nextX, y: nextY }
+  }
+
+  const onEnd = () => {
+    if (!dragging) return
+    dragging = false
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onEnd)
+    window.removeEventListener('pointercancel', onEnd)
+    globalBarHostEl?.classList.remove('dragging')
+    document.body.style.userSelect = ''
+    if (moved) {
+      suppressGlobalPillClickUntil = Date.now() + 260
+      saveGlobalBarPrefs()
+    }
+    moved = false
+  }
+
+  globalBarHostEl.addEventListener('pointerdown', (ev) => {
+    if (!globalBarHostEl || !globalBarHostEl.classList.contains('collapsed-pill')) return
+    if (ev.button !== 0) return
+    const target = ev.target as HTMLElement | null
+    if (!target || target.closest('[data-action="dismiss-global-bar"]')) return
+    if (!target.closest('.global-pill-dock')) return
+    const rect = globalBarHostEl.getBoundingClientRect()
+    dragging = true
+    moved = false
+    startX = ev.clientX
+    startY = ev.clientY
+    origLeft = rect.left
+    origTop = rect.top
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onEnd)
+    window.addEventListener('pointercancel', onEnd)
+  })
+}
+
+function positionGlobalPill(): void {
+  if (!globalBarHostEl || globalBarHostEl.hidden || !globalBarHostEl.classList.contains('collapsed-pill')) return
+  if (paneMode === 'pdf-only') {
+    globalBarHostEl.style.visibility = 'hidden'
+    return
+  }
+  globalBarHostEl.style.visibility = ''
+  const pillRect = globalBarHostEl.getBoundingClientRect()
+  const w = pillRect.width || 160
+  const h = pillRect.height || 32
+  let x: number
+  let y: number
+  if (globalPillPos) {
+    x = globalPillPos.x
+    y = globalPillPos.y
+  } else {
+    const paneRect = reviewPaneEl?.getBoundingClientRect()
+    if (paneRect && paneRect.width > 0 && paneRect.height > 0) {
+      x = paneRect.right - w - 18
+      y = paneRect.bottom - h - 14
+    } else {
+      x = window.innerWidth - w - 20
+      y = window.innerHeight - h - 18
+    }
+  }
+  const maxX = Math.max(10, window.innerWidth - w - 10)
+  const maxY = Math.max(54, window.innerHeight - h - 10)
+  globalBarHostEl.style.left = `${Math.max(10, Math.min(maxX, Math.round(x)))}px`
+  globalBarHostEl.style.top = `${Math.max(54, Math.min(maxY, Math.round(y)))}px`
+  globalBarHostEl.style.right = 'auto'
+  globalBarHostEl.style.bottom = 'auto'
 }
 
 function setupResizer(): void {
@@ -1356,6 +1563,7 @@ function setupResizer(): void {
     } else {
       pdfViewer?.handlePaneRevealed()
     }
+    positionGlobalPill()
     pendingSnap = null
   })
 }
@@ -1854,11 +2062,40 @@ function renderCardHtml(h: ReviewHunk, multiFile: boolean): string {
   )
 }
 
+function isGlobalBarShouldExpand(): boolean {
+  if (!currentDoc || !currentDoc.worktreePath || currentDoc.isReadOnly) return false
+  const activeGlobalJobs = jobs.filter(
+    (j) =>
+      j.worktreePath === currentDoc!.worktreePath &&
+      j.kind &&
+      j.kind !== 'hunk' &&
+      (j.status === 'running' || j.status === 'queued')
+  )
+  const selCount = selectedHunkIds.size + selectedImageIds.size
+  return (
+    globalBarExpanded ||
+    selCount > 0 ||
+    activeGlobalJobs.length > 0 ||
+    showSnapshotsDrawer ||
+    globalInstructionDraft.trim().length > 0
+  )
+}
+
+function clearGlobalBarInlinePosition(): void {
+  if (!globalBarHostEl) return
+  globalBarHostEl.style.left = ''
+  globalBarHostEl.style.top = ''
+  globalBarHostEl.style.right = ''
+  globalBarHostEl.style.bottom = ''
+  globalBarHostEl.style.visibility = ''
+}
+
 function renderGlobalBar(): void {
   if (!globalBarHostEl) return
   if (!currentDoc || !currentDoc.worktreePath || currentDoc.isReadOnly) {
     globalBarHostEl.hidden = true
-    globalBarHostEl.classList.remove('collapsed-pill')
+    globalBarHostEl.classList.remove('collapsed-pill', 'dragging')
+    clearGlobalBarInlinePosition()
     globalBarHostEl.innerHTML = ''
     return
   }
@@ -1867,7 +2104,8 @@ function renderGlobalBar(): void {
   const snaps = doc.recentSnapshots ?? []
   if (resolvedAiEngine === 'none' && snaps.length === 0) {
     globalBarHostEl.hidden = true
-    globalBarHostEl.classList.remove('collapsed-pill')
+    globalBarHostEl.classList.remove('collapsed-pill', 'dragging')
+    clearGlobalBarInlinePosition()
     globalBarHostEl.innerHTML = ''
     return
   }
@@ -1875,14 +2113,16 @@ function renderGlobalBar(): void {
     (j) => j.worktreePath === doc.worktreePath && j.kind && j.kind !== 'hunk' && (j.status === 'running' || j.status === 'queued')
   )
   const selCount = selectedHunkIds.size + selectedImageIds.size
-  const shouldExpand =
-    globalBarExpanded ||
-    selCount > 0 ||
-    activeGlobalJobs.length > 0 ||
-    showSnapshotsDrawer ||
-    globalInstructionDraft.trim().length > 0
+  const shouldExpand = isGlobalBarShouldExpand()
 
   if (!shouldExpand) {
+    if (globalBarDismissed) {
+      globalBarHostEl.hidden = true
+      globalBarHostEl.classList.remove('collapsed-pill', 'dragging')
+      clearGlobalBarInlinePosition()
+      globalBarHostEl.innerHTML = ''
+      return
+    }
     globalBarHostEl.hidden = false
     globalBarHostEl.classList.add('collapsed-pill')
     globalBarHostEl.innerHTML =
@@ -1891,13 +2131,21 @@ function renderGlobalBar(): void {
         ? `<button type="button" class="global-pill-btn quiet" data-action="open-snapshots-from-pill" title="${escapeHtml(t(loc, 'ed.snapshotsTitle'))}">${icon('history', 13)}<span>${t(loc, 'ed.snapshots')} ${snaps.length}</span></button>`
         : '') +
       (resolvedAiEngine !== 'none'
-        ? `<button type="button" class="global-pill-btn" data-action="expand-global-bar" title="${escapeHtml(t(loc, 'ed.globalPlaceholder'))}">${icon('sparkles', 13)}<span>${L('AI 整篇指令', 'AI Command')}</span></button>`
+        ? `<div class="global-pill-capsule">` +
+          `<button type="button" class="global-pill-main" data-action="expand-global-bar" title="${L('点击展开 AI 整篇指令栏；按住可拖动位置（快捷键 G）', 'Click to expand AI command bar; drag to move (shortcut G)')}">` +
+          `<span class="global-pill-grip" aria-hidden="true">⋮⋮</span>` +
+          `${icon('sparkles', 13)}<span>${L('AI 整篇指令', 'AI Command')}</span></button>` +
+          `<button type="button" class="global-pill-close" data-action="dismiss-global-bar" title="${L('隐藏悬浮按钮（勾选改动项自动出现，或从顶栏「AI 指令」/ 按 G 唤出）', 'Hide floating pill (auto-shows on multi-select, or press G / toolbar button)')}" aria-label="${L('隐藏悬浮按钮', 'Hide floating pill')}">${icon('x', 11)}</button>` +
+          `</div>`
         : '') +
       `</div>`
+    positionGlobalPill()
+    requestAnimationFrame(() => positionGlobalPill())
     return
   }
 
-  globalBarHostEl.classList.remove('collapsed-pill')
+  globalBarHostEl.classList.remove('collapsed-pill', 'dragging')
+  clearGlobalBarInlinePosition()
   const selChips =
     selCount > 0
       ? `<div class="global-sel-bar">` +
@@ -1945,6 +2193,7 @@ function renderGlobalBar(): void {
     selChips +
     `<div class="global-input-row">` +
     `<span class="global-bind-badge" title="${escapeHtml(doc.worktreePath)}">${icon('sparkles', 13)}${escapeHtml(doc.branch)}</span>` +
+    iconBtn('atSign', L('@ 其他 Bot 协作确认（输入 @ 也可唤起）', 'Mention collaborator Bot (@)'), 'data-action="insert-mention" data-mention-target="global"') +
     `<textarea class="global-textarea" data-global-input rows="1" placeholder="${
       selCount > 0 ? t(loc, 'ed.batchPlaceholder', { count: selCount }) : t(loc, 'ed.globalPlaceholder')
     }">${escapeHtml(globalInstructionDraft)}</textarea>` +
@@ -1954,10 +2203,10 @@ function renderGlobalBar(): void {
     `<button class="btn primary sm" data-action="dispatch-global"${isDispatchingGlobal || resolvedAiEngine === 'none' ? ' disabled' : ''}>` +
     `${isDispatchingGlobal ? `${icon('loader', 12, 'spin')}${t(loc, 'app.loading')}` : `${icon('send', 12)}${selCount > 0 ? t(loc, 'ed.batchDispatchBtn', { count: selCount }) : t(loc, 'ed.dispatchBtn')}`}</button>` +
     (canCollapse
-      ? iconBtn('x', L('收起指令栏', 'Collapse command bar'), 'data-action="collapse-global-bar"')
+      ? iconBtn('x', L('关闭指令栏（Esc）', 'Close command bar (Esc)'), 'data-action="collapse-global-bar"')
       : '') +
     `</div>` +
-    (mentionChips ? `<div class="composer-mentions global-mentions">${mentionChips}</div>` : '')
+    `<div class="composer-mentions global-mentions" data-mention-chips="global"${mentionChips ? '' : ' hidden'}>${mentionChips}</div>`
 }
 
 function closeCompareMenu(): void {
@@ -2252,6 +2501,11 @@ function renderCompareBar(): void {
     `${clHasLoaded ? '<span class="changelog-dot"></span>' : icon('file', 12)}` +
     `${t(loc, 'ed.changelogBtn')}${clHasLoaded ? ` (${clFileCount})` : ''}</button>`
 
+  const aiSummonBtnHtml =
+    !doc.isReadOnly && (resolvedAiEngine !== 'none' || (doc.recentSnapshots?.length ?? 0) > 0)
+      ? `<button class="btn quiet sm${isGlobalBarShouldExpand() ? ' active' : ''}" data-action="toggle-global-bar" title="${L('唤出 / 收起 AI 整篇指令栏（快捷键 G）；勾选改动项时也会自动出现', 'Toggle global AI command bar (shortcut G); auto-opens on multi-select')}">${icon('sparkles', 12)}${L('AI 指令', 'AI Bar')}</button>`
+      : ''
+
   const closeoutTools = doc.isReadOnly
     ? `<span class="ro-pill">${icon('alert', 12)}${L('只读对比', 'Read-only')}</span>` +
       clBtnHtml +
@@ -2259,6 +2513,7 @@ function renderCompareBar(): void {
       `${isCreatingWorktree ? `${icon('loader', 12, 'spin')}${t(loc, 'app.loading')}` : `${icon('branch', 12)}${t(loc, 'ed.createWorktreeBtn')}`}</button>`
     : `<span class="live-dot" title="${L('已开启工作树静默监听：外部修改会自动同步', 'Live worktree watcher active: external edits sync automatically')}">${icon('refresh', 11)}${L('实时同步', 'Live')}</span>` +
       `<span class="tool-sep"></span>` +
+      aiSummonBtnHtml +
       `<button class="btn quiet sm" data-action="git-commit-wt"${isGitClosing ? ' disabled' : ''} title="${t(loc, 'ed.syncCommitBtn')}">${icon('gitCommit', 12)}${L('提交', 'Commit')}</button>` +
       (!isDefaultBranch
         ? `<button class="btn quiet sm" data-action="git-merge-main"${isGitClosing ? ' disabled' : ''} title="${t(loc, 'ed.syncMergeBtn', { branch: defBr })}">${icon('gitMerge', 12)}${L(`合入 ${escapeHtml(defBr)}`, `Merge → ${escapeHtml(defBr)}`)}</button>`
@@ -2763,10 +3018,11 @@ function render(): void {
   // Preserve the caret in an open comment box or inline editor across background re-renders.
   const active = document.activeElement as HTMLTextAreaElement | null
   const activeCommentId = active?.dataset?.commentInput ?? null
+  const activeImgCommentId = active?.dataset?.imgCommentInput ?? null
   const activeInlineEditId = active?.dataset?.inlineEdit ?? null
   const activeGlobalInput = Boolean(active?.hasAttribute('data-global-input'))
-  const selStart = activeCommentId || activeInlineEditId || activeGlobalInput ? active!.selectionStart : 0
-  const selEnd = activeCommentId || activeInlineEditId || activeGlobalInput ? active!.selectionEnd : 0
+  const selStart = activeCommentId || activeImgCommentId || activeInlineEditId || activeGlobalInput ? active!.selectionStart : 0
+  const selEnd = activeCommentId || activeImgCommentId || activeInlineEditId || activeGlobalInput ? active!.selectionEnd : 0
   const activeTaScrollTop = activeInlineEditId ? active!.scrollTop : 0
   const prevScrollTop = reviewPaneEl ? reviewPaneEl.scrollTop : 0
 
@@ -2818,6 +3074,14 @@ function render(): void {
   if (activeCommentId) {
     const ta = document.querySelector(
       `textarea[data-comment-input="${CSS.escape(activeCommentId)}"]`
+    ) as HTMLTextAreaElement | null
+    if (ta) {
+      ta.focus({ preventScroll: true })
+      ta.setSelectionRange(selStart, selEnd)
+    }
+  } else if (activeImgCommentId) {
+    const ta = document.querySelector(
+      `textarea[data-img-comment-input="${CSS.escape(activeImgCommentId)}"]`
     ) as HTMLTextAreaElement | null
     if (ta) {
       ta.focus({ preventScroll: true })
@@ -3063,7 +3327,7 @@ async function handleAction(el: HTMLElement): Promise<void> {
       focusedHunkId = hunkId
       if (openComposerIds.has(hunkId)) {
         openComposerIds.delete(hunkId)
-        if (mentionState?.hunkId === hunkId) closeMentionPopover()
+        if (mentionState?.targetKey === hunkId) closeMentionPopover()
       } else {
         openComposerIds.add(hunkId)
         void ensureBotsLoaded()
@@ -3080,9 +3344,9 @@ async function handleAction(el: HTMLElement): Promise<void> {
     }
     case 'insert-mention': {
       void ensureBotsLoaded()
-      const ta = document.querySelector(
-        `textarea[data-comment-input="${CSS.escape(hunkId)}"]`
-      ) as HTMLTextAreaElement | null
+      const targetKey = el.dataset.mentionTarget || hunkId
+      if (!targetKey) return
+      const ta = findMentionTextarea(targetKey)
       if (!ta) return
       const start = ta.selectionStart ?? ta.value.length
       const end = ta.selectionEnd ?? ta.value.length
@@ -3093,12 +3357,8 @@ async function handleAction(el: HTMLElement): Promise<void> {
       ta.value = nextVal
       ta.focus({ preventScroll: true })
       ta.setSelectionRange(nextCaret, nextCaret)
-      const hunk = currentDoc.hunks.find((h) => h.hunkId === hunkId)
-      if (hunk) {
-        hunk.draftComment = nextVal
-        commentDrafts.set(draftKey(currentDoc.worktreePath, hunkId), nextVal)
-        persistDraftsSoon()
-      }
+      persistMentionTargetValue(targetKey, nextVal)
+      updateMentionChips(targetKey, nextVal)
       syncMentionForTextarea(ta)
       return
     }
@@ -3109,7 +3369,7 @@ async function handleAction(el: HTMLElement): Promise<void> {
       return
     case 'close-composer':
       openComposerIds.delete(hunkId)
-      if (mentionState?.hunkId === hunkId) closeMentionPopover()
+      if (mentionState?.targetKey === hunkId) closeMentionPopover()
       render()
       return
     case 'start-inline-edit':
@@ -3224,12 +3484,23 @@ async function handleAction(el: HTMLElement): Promise<void> {
     case 'toggle-img-composer': {
       const imgId = el.dataset.img
       if (!imgId) return
-      if (openImageComposerIds.has(imgId)) openImageComposerIds.delete(imgId)
-      else {
+      if (openImageComposerIds.has(imgId)) {
+        openImageComposerIds.delete(imgId)
+        if (mentionState?.targetKey === `img:${imgId}`) closeMentionPopover()
+      } else {
         openImageComposerIds.add(imgId)
         void ensureBotsLoaded()
       }
       render()
+      if (openImageComposerIds.has(imgId)) {
+        const ta = document.querySelector(
+          `textarea[data-img-comment-input="${CSS.escape(imgId)}"]`
+        ) as HTMLTextAreaElement | null
+        if (ta) {
+          ta.focus()
+          ta.setSelectionRange(ta.value.length, ta.value.length)
+        }
+      }
       return
     }
     case 'img-jump-ref': {
@@ -3283,6 +3554,7 @@ async function handleAction(el: HTMLElement): Promise<void> {
         }
         openImageComposerIds.delete(imgId)
         imageCommentDrafts.set(imgId, '')
+        closeMentionPopover()
         if (res.document) {
           applyCommentDrafts(res.document)
           currentDoc = res.document
@@ -3320,6 +3592,8 @@ async function handleAction(el: HTMLElement): Promise<void> {
         globalInstructionDraft = ''
         selectedHunkIds.clear()
         selectedImageIds.clear()
+        globalBarExpanded = false
+        closeMentionPopover()
         if (res.document) {
           applyCommentDrafts(res.document)
           currentDoc = res.document
@@ -3462,21 +3736,68 @@ async function handleAction(el: HTMLElement): Promise<void> {
       }
       return
     }
+    case 'toggle-global-bar': {
+      const selCount = selectedHunkIds.size + selectedImageIds.size
+      const activeGlobalJobs = jobs.filter(
+        (j) =>
+          j.worktreePath === currentDoc!.worktreePath &&
+          j.kind &&
+          j.kind !== 'hunk' &&
+          (j.status === 'running' || j.status === 'queued')
+      )
+      if (isGlobalBarShouldExpand() && selCount === 0 && activeGlobalJobs.length === 0) {
+        globalBarExpanded = false
+        showSnapshotsDrawer = false
+        globalInstructionDraft = ''
+        if (mentionState?.targetKey === 'global') closeMentionPopover()
+        renderGlobalBar()
+        renderCompareBar()
+      } else {
+        globalBarExpanded = true
+        void ensureBotsLoaded()
+        renderGlobalBar()
+        renderCompareBar()
+        ;(document.querySelector('textarea[data-global-input]') as HTMLTextAreaElement | null)?.focus()
+      }
+      return
+    }
     case 'expand-global-bar':
+      if (Date.now() < suppressGlobalPillClickUntil) return
       globalBarExpanded = true
+      void ensureBotsLoaded()
       renderGlobalBar()
+      renderCompareBar()
       ;(document.querySelector('textarea[data-global-input]') as HTMLTextAreaElement | null)?.focus()
+      return
+    case 'dismiss-global-bar':
+      globalBarDismissed = true
+      globalBarExpanded = false
+      showSnapshotsDrawer = false
+      if (mentionState?.targetKey === 'global') closeMentionPopover()
+      saveGlobalBarPrefs()
+      renderGlobalBar()
+      renderCompareBar()
+      showToast(
+        L(
+          '已隐藏悬浮按钮（勾选改动项自动出现，或从顶栏「AI 指令」/ 按 G 唤出）',
+          'Floating pill hidden (auto-shows on multi-select, or press G / AI Bar)'
+        )
+      )
       return
     case 'collapse-global-bar':
       globalBarExpanded = false
       showSnapshotsDrawer = false
       globalInstructionDraft = ''
+      if (mentionState?.targetKey === 'global') closeMentionPopover()
       renderGlobalBar()
+      renderCompareBar()
       return
     case 'open-snapshots-from-pill':
+      if (Date.now() < suppressGlobalPillClickUntil) return
       globalBarExpanded = true
       showSnapshotsDrawer = true
       renderGlobalBar()
+      renderCompareBar()
       return
     case 'set-hunk-scope': {
       const hid = el.dataset.hunk
@@ -4021,10 +4342,15 @@ async function boot(): Promise<void> {
       globalInstructionDraft = target.value
       target.style.height = 'auto'
       target.style.height = `${Math.min(140, Math.max(30, target.scrollHeight))}px`
+      updateMentionChips('global', target.value)
+      syncMentionForTextarea(target)
       return
     }
     if (target instanceof HTMLTextAreaElement && target.dataset.imgCommentInput) {
-      imageCommentDrafts.set(target.dataset.imgCommentInput, target.value)
+      const imgId = target.dataset.imgCommentInput
+      imageCommentDrafts.set(imgId, target.value)
+      updateMentionChips(`img:${imgId}`, target.value)
+      syncMentionForTextarea(target)
       return
     }
     if (target instanceof HTMLTextAreaElement && target.dataset.inlineEdit) {
@@ -4046,7 +4372,8 @@ async function boot(): Promise<void> {
 
   root.addEventListener('keyup', (ev) => {
     const target = ev.target as HTMLTextAreaElement | null
-    if (!target || !(target instanceof HTMLTextAreaElement) || !target.dataset.commentInput) return
+    if (!target || !(target instanceof HTMLTextAreaElement)) return
+    if (!getMentionTargetKey(target)) return
     if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'Home' || ev.key === 'End') {
       syncMentionForTextarea(target)
     }
@@ -4084,6 +4411,7 @@ async function boot(): Promise<void> {
       if (target.checked) selectedHunkIds.add(target.dataset.selectHunk)
       else selectedHunkIds.delete(target.dataset.selectHunk)
       renderGlobalBar()
+      renderCompareBar()
       const card = root.querySelector(`[data-hunk-card="${CSS.escape(target.dataset.selectHunk)}"]`)
       card?.classList.toggle('batch-selected', target.checked)
       return
@@ -4092,6 +4420,7 @@ async function boot(): Promise<void> {
       if (target.checked) selectedImageIds.add(target.dataset.selectImg)
       else selectedImageIds.delete(target.dataset.selectImg)
       renderGlobalBar()
+      renderCompareBar()
       const card = root.querySelector(`[data-image-card="${CSS.escape(target.dataset.selectImg)}"]`)
       card?.classList.toggle('batch-selected', target.checked)
       return
@@ -4149,16 +4478,40 @@ async function boot(): Promise<void> {
     }
 
     if (target instanceof HTMLTextAreaElement && target.hasAttribute('data-global-input')) {
+      if (handleMentionKeydown(ev, target, 'global')) return
       if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
         ev.preventDefault()
+        closeMentionPopover()
         const btn = root.querySelector('button[data-action="dispatch-global"]') as HTMLElement | null
         if (btn) void handleAction(btn)
       } else if (ev.key === 'Escape') {
         ev.preventDefault()
+        closeMentionPopover()
         globalBarExpanded = false
         showSnapshotsDrawer = false
         globalInstructionDraft = ''
         renderGlobalBar()
+        renderCompareBar()
+      }
+      return
+    }
+
+    if (target instanceof HTMLTextAreaElement && target.dataset.imgCommentInput) {
+      const imgId = target.dataset.imgCommentInput
+      const targetKey = `img:${imgId}`
+      if (handleMentionKeydown(ev, target, targetKey)) return
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+        ev.preventDefault()
+        closeMentionPopover()
+        const btn = root.querySelector(
+          `button[data-action="dispatch-img-refine"][data-img="${CSS.escape(imgId)}"]`
+        ) as HTMLElement | null
+        if (btn) void handleAction(btn)
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault()
+        closeMentionPopover()
+        openImageComposerIds.delete(imgId)
+        render()
       }
       return
     }
@@ -4177,31 +4530,7 @@ async function boot(): Promise<void> {
 
     if (target instanceof HTMLTextAreaElement && target.dataset.commentInput) {
       const id = target.dataset.commentInput
-      if (mentionState?.hunkId === id && mentionPopoverEl && !mentionPopoverEl.hidden && !ev.isComposing) {
-        const matches = filterMentionBots(mentionState.query)
-        if (ev.key === 'ArrowDown' && matches.length > 0) {
-          ev.preventDefault()
-          mentionState.activeIdx = (mentionState.activeIdx + 1) % matches.length
-          renderMentionPopover(target)
-          return
-        }
-        if (ev.key === 'ArrowUp' && matches.length > 0) {
-          ev.preventDefault()
-          mentionState.activeIdx = (mentionState.activeIdx - 1 + matches.length) % matches.length
-          renderMentionPopover(target)
-          return
-        }
-        if ((ev.key === 'Enter' || ev.key === 'Tab') && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && matches.length > 0) {
-          ev.preventDefault()
-          applyMentionSelection(matches[mentionState.activeIdx] ?? matches[0])
-          return
-        }
-        if (ev.key === 'Escape') {
-          ev.preventDefault()
-          closeMentionPopover()
-          return
-        }
-      }
+      if (handleMentionKeydown(ev, target, id)) return
       if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
         ev.preventDefault()
         closeMentionPopover()
@@ -4243,6 +4572,13 @@ async function boot(): Promise<void> {
     if (ev.key === '?') {
       ev.preventDefault()
       toggleShortcuts()
+      return
+    }
+    if (ev.key.toLowerCase() === 'g' && !currentDoc.isReadOnly) {
+      ev.preventDefault()
+      const fakeBtn = document.createElement('button')
+      fakeBtn.dataset.action = 'toggle-global-bar'
+      void handleAction(fakeBtn)
       return
     }
 
