@@ -134,7 +134,7 @@ orca plugin validate .
 # Run UI scenario and custom editor checks
 orca plugin check .
 
-# Run the full test suite (49 tests across 13 files)
+# Run the full test suite (51 tests across 13 files)
 LATEX_REVISE_STUDIO_SKIP_CLI_OPEN=1 orca plugin test .
 
 # Load locally in Orca dev mode

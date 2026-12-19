@@ -4,14 +4,17 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import {
+  buildGlobalOrBatchPrompt,
   buildRefinementPrompt,
   extractChatIdFromSendResult,
   extractMentionedBots,
+  resolveCollaboratorBotTargets,
   selectExistingHunkChat,
+  selectExistingImageChat,
   selectOrcaBotFromList
 } from './lib/refinement-runner'
 import { getBranchProposalsDir } from './lib/storage-paths'
-import type { ReviewDocument, ReviewHunk } from './types'
+import type { AvailableBot, ReviewDocument, ReviewHunk, ReviewImageChange } from './types'
 import * as main from './worker'
 
 function createSyntheticWorktree(): { root: string; repo: string; wt: string } {
@@ -616,10 +619,155 @@ test('extracts @mentioned collaborator Bots and injects exact Orca contact comma
 
   const prompt = buildRefinementPrompt(doc, hunk, comment, '/tmp/p.json', false, false, false, mentioned)
   assert.ok(prompt.includes('Mentioned Collaborator Bots'))
-  assert.ok(prompt.includes('orca orchestration send --on compute-node --to bot:figure-bot-id --type question'))
-  assert.ok(prompt.includes('orca orchestration send --to bot:helper-bot-id --type question'))
+  assert.ok(
+    prompt.includes(
+      'orca orchestration send --on compute-node --to bot:figure-bot-id --type question --chat new --subject "审阅协作 demo_paper · H16 (main.tex)"'
+    )
+  )
+  assert.ok(
+    prompt.includes(
+      'orca orchestration send --to bot:helper-bot-id --type question --chat new --subject "审阅协作 demo_paper · H16 (main.tex)"'
+    )
+  )
   assert.ok(!prompt.includes('bot:self-bot'))
 
   const followUp = buildRefinementPrompt(doc, hunk, comment, '/tmp/p2.json', false, false, true, mentioned)
-  assert.ok(followUp.includes('orca orchestration send --on compute-node --to bot:figure-bot-id --type question'))
+  assert.ok(followUp.includes('orca orchestration send --on compute-node --to bot:figure-bot-id --type question --chat new'))
+})
+
+test('reuses open per-image side chat on primary Bot and ignores Home, closed, or other-paper chats', () => {
+  const chats = [
+    { id: 'home-chat', title: 'Home', home: true, closed: false, lastActivityAt: 999 },
+    { id: 'closed-img01', title: '改图 IMG01 (fig4.pdf) · demo_paper', home: false, closed: true, lastActivityAt: 500 },
+    { id: 'other-paper', title: '改图 IMG01 (fig4.pdf) · other_paper', home: false, closed: false, lastActivityAt: 400 },
+    { id: 'open-img01', title: "your owner's agent: 改图 IMG01 (fig4.pdf) · demo_paper", home: false, closed: false, lastActivityAt: 300 },
+    { id: 'legacy-img02', title: "your owner's agent: 审阅指令 demo_paper (revise/R1) · IMG02", home: false, closed: false, lastActivityAt: 250 }
+  ]
+
+  assert.equal(
+    selectExistingImageChat(chats, {
+      imageId: 'IMG01',
+      file: 'source/figs/fig4.pdf',
+      paperSlug: 'demo_paper',
+      branch: 'revise/R1',
+      subject: '改图 IMG01 (fig4.pdf) · demo_paper'
+    }),
+    'open-img01'
+  )
+
+  // Falls back cleanly to matching legacy subject for already-open figure chats
+  assert.equal(
+    selectExistingImageChat(chats, {
+      imageId: 'IMG02',
+      file: 'source/figs/fig6.pdf',
+      paperSlug: 'demo_paper',
+      branch: 'revise/R1',
+      subject: '改图 IMG02 (fig6.pdf) · demo_paper'
+    }),
+    'legacy-img02'
+  )
+
+  // Closed preferredChatId is ignored in favor of open match (or null when none open)
+  assert.equal(
+    selectExistingImageChat(chats, {
+      imageId: 'IMG03',
+      file: 'source/figs/fig9.pdf',
+      paperSlug: 'demo_paper',
+      branch: 'revise/R1',
+      subject: '改图 IMG03 (fig9.pdf) · demo_paper',
+      preferredChatId: 'home-chat'
+    }),
+    null
+  )
+})
+
+test('resolves per-figure dedicated side chats for @mentioned collaborator Bots (new on first contact, reused on follow-up)', async () => {
+  const collabBot: AvailableBot = {
+    id: 'plot-bot-id',
+    name: 'PlotBot',
+    serverOn: 'compute-node',
+    serverName: 'GPU Server'
+  }
+  const doc = {
+    paperSlug: 'demo_paper',
+    branch: 'revise/R1',
+    defaultBranch: 'main',
+    baseCommit: 'abcdef123456',
+    worktreePath: '/tmp/demo-wt',
+    mainTex: 'source/main.tex',
+    cleanPdfPath: null,
+    diffPdfPath: null,
+    changelogPath: null,
+    generatedAt: 1,
+    hunks: [],
+    unmatchedDecisions: [],
+    verifyWithAdvisor: []
+  } as ReviewDocument
+  const img1: ReviewImageChange = {
+    imageId: 'IMG01',
+    file: 'source/figs/fig4.pdf',
+    changeKind: 'modified',
+    format: 'pdf',
+    texRefs: [],
+    status: 'pending',
+    draftComment: ''
+  }
+
+  // Round 1: collaborator Bot only has Home Chat -> must open --chat new with deterministic subject
+  const targetsRound1 = await resolveCollaboratorBotTargets({
+    mentionedBots: [collabBot],
+    paperSlug: doc.paperSlug,
+    branch: doc.branch,
+    targetId: img1.imageId,
+    file: img1.file,
+    listChats: async () => [{ id: 'home-1', title: 'Home', home: true, closed: false, lastActivityAt: 100 }]
+  })
+  assert.equal(targetsRound1[0].chatId, null)
+  const prompt1 = buildGlobalOrBatchPrompt({
+    doc,
+    instruction: '@PlotBot remove the 4-arcsec mask circle',
+    selectedHunks: [],
+    selectedImages: [img1],
+    proposalPath: '/tmp/prop1.json',
+    kind: 'image',
+    mentionedBots: [collabBot],
+    collaboratorTargets: targetsRound1,
+    isFollowUp: false
+  })
+  assert.ok(prompt1.includes('--on compute-node --to bot:plot-bot-id --type question --chat new --subject "审阅协作 demo_paper · IMG01 (fig4.pdf)"'))
+  assert.ok(prompt1.includes('do NOT omit `--chat new` into Home Chat'))
+
+  // Round 2: collaborator Bot now has open IMG01 side chat -> follow-up reuses that exact side chat!
+  const targetsRound2 = await resolveCollaboratorBotTargets({
+    mentionedBots: [collabBot],
+    paperSlug: doc.paperSlug,
+    branch: doc.branch,
+    targetId: img1.imageId,
+    file: img1.file,
+    listChats: async () => [
+      { id: 'home-1', title: 'Home', home: true, closed: false, lastActivityAt: 900 },
+      { id: 'closed-old', title: '审阅协作 demo_paper · IMG01 (fig4.pdf)', home: false, closed: true, lastActivityAt: 800 },
+      { id: 'other-img', title: '审阅协作 demo_paper · IMG02 (fig6.pdf)', home: false, closed: false, lastActivityAt: 700 },
+      { id: 'collab-img01-open', title: "your owner's agent: 审阅协作 demo_paper · IMG01 (fig4.pdf)", home: false, closed: false, lastActivityAt: 600 }
+    ]
+  })
+  assert.equal(targetsRound2[0].chatId, 'collab-img01-open')
+  const prompt2 = buildGlobalOrBatchPrompt({
+    doc,
+    instruction: '@PlotBot also make the legend font 1pt larger',
+    selectedHunks: [],
+    selectedImages: [img1],
+    proposalPath: '/tmp/prop2.json',
+    kind: 'image',
+    mentionedBots: [collabBot],
+    collaboratorTargets: targetsRound2,
+    isFollowUp: true
+  })
+  assert.ok(prompt2.includes('Continue Figure Revision'))
+  assert.ok(
+    prompt2.includes(
+      '--on compute-node --to bot:plot-bot-id --type question --chat collab-img01-open --subject "审阅协作 demo_paper · IMG01 (fig4.pdf)"'
+    )
+  )
+  assert.ok(prompt2.includes('Reusing this Bot\'s open side chat `collab-img01-open`'))
 })

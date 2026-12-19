@@ -992,7 +992,9 @@ export async function collectAllChanges(opts: {
           ? { reopenedAfterEdit: true }
           : {}),
       draftComment: prev?.draftComment ?? '',
-      latestJobId: prev?.latestJobId
+      latestJobId: prev?.latestJobId,
+      ...(prev?.botChatId ? { botChatId: prev.botChatId } : {}),
+      ...(prev?.botChatBotId ? { botChatBotId: prev.botChatBotId } : {})
     })
   }
 

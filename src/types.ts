@@ -229,6 +229,8 @@ export type ReviewImageChange = {
   reopenedAfterEdit?: boolean
   draftComment: string
   latestJobId?: string
+  botChatId?: string
+  botChatBotId?: string
 }
 
 export type ImageCompareAssets = {

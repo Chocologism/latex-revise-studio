@@ -389,7 +389,11 @@ function hasSavedReviewProgress(doc: ReviewDocument): boolean {
   ) {
     return true
   }
-  if ((doc.imageChanges ?? []).some((im) => im.status !== 'pending' || Boolean(im.draftComment?.trim()))) {
+  if (
+    (doc.imageChanges ?? []).some(
+      (im) => im.status !== 'pending' || Boolean(im.draftComment?.trim()) || Boolean(im.botChatId)
+    )
+  ) {
     return true
   }
   if ((doc.recentSnapshots?.length ?? 0) > 0) return true
@@ -861,16 +865,28 @@ export default function activate(orca: OrcaWorkerApi): void {
     const existing = readExistingReviewFile(job.worktreePath)
     if (!existing) return null
     const hunk = existing.doc.hunks.find((h) => h.hunkId === job.hunkId)
-    if (!hunk) return existing.doc
-    hunk.latestJobId = job.jobId
-    if (job.botChatId) {
-      hunk.botChatId = job.botChatId
-      hunk.botChatBotId = job.botChatBotId
+    if (hunk) {
+      hunk.latestJobId = job.jobId
+      if (job.botChatId) {
+        hunk.botChatId = job.botChatId
+        hunk.botChatBotId = job.botChatBotId
+      }
+      if (job.proposal) {
+        hunk.latestProposal = job.proposal
+      }
+      fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+      return existing.doc
     }
-    if (job.proposal) {
-      hunk.latestProposal = job.proposal
+    const img = (existing.doc.imageChanges ?? []).find((im) => im.imageId === job.hunkId)
+    if (img) {
+      img.latestJobId = job.jobId
+      if (job.botChatId) {
+        img.botChatId = job.botChatId
+        img.botChatBotId = job.botChatBotId
+      }
+      fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+      return existing.doc
     }
-    fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
     return existing.doc
   }
 

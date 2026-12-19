@@ -97,6 +97,118 @@ export function selectExistingHunkChat(
   return matches[0]?.id ?? null
 }
 
+export type CollaboratorBotTarget = {
+  bot: AvailableBot
+  chatId: string | null
+  subject: string
+}
+
+export function buildCollaboratorSubject(opts: {
+  paperSlug: string
+  branch?: string
+  targetId: string
+  file?: string
+}): string {
+  const shortFile = opts.file ? path.basename(opts.file) : ''
+  if (shortFile && /^(?:H\d+|IMG\d+)$/i.test(opts.targetId)) {
+    return `审阅协作 ${opts.paperSlug} · ${opts.targetId} (${shortFile})`
+  }
+  const brPart = opts.branch ? ` (${opts.branch})` : ''
+  return `审阅协作 ${opts.paperSlug}${brPart} · ${opts.targetId}`
+}
+
+export function selectExistingImageChat(
+  chats: BotChatEntry[],
+  opts: {
+    imageId: string
+    file: string
+    paperSlug: string
+    branch: string
+    subject: string
+    preferredChatId?: string
+  }
+): string | null {
+  const open = chats.filter((c) => Boolean(c.id) && !c.home && !c.closed)
+  if (opts.preferredChatId && open.some((c) => c.id === opts.preferredChatId)) {
+    return opts.preferredChatId
+  }
+
+  const shortFile = path.basename(opts.file)
+  const candidates = new Set([
+    opts.subject,
+    `改图 ${opts.imageId} (${shortFile}) · ${opts.paperSlug}`,
+    `改图 ${opts.imageId} (${shortFile})`,
+    `审阅指令 ${opts.paperSlug} (${opts.branch}) · ${opts.imageId}`
+  ])
+
+  const matches = open.filter((c) => {
+    const title = String(c.title || '')
+    const titleMatches = [...candidates].some((needle) => needle && title.includes(needle))
+    if (!titleMatches) return false
+    // Guard against cross-paper collisions when title omitted paperSlug
+    if (opts.paperSlug && title.includes(' · ') && !title.includes(opts.paperSlug)) {
+      return false
+    }
+    return true
+  })
+
+  matches.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0))
+  return matches[0]?.id ?? null
+}
+
+export function selectExistingCollaboratorChat(
+  chats: BotChatEntry[],
+  opts: {
+    paperSlug: string
+    targetId: string
+    subject: string
+  }
+): string | null {
+  const open = chats.filter((c) => Boolean(c.id) && !c.home && !c.closed)
+  const prefix = `审阅协作 ${opts.paperSlug} · ${opts.targetId}`
+  const matches = open.filter((c) => {
+    const title = String(c.title || '')
+    return Boolean(title && (title.includes(opts.subject) || title.includes(prefix)))
+  })
+  matches.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0))
+  return matches[0]?.id ?? null
+}
+
+export async function resolveCollaboratorBotTargets(opts: {
+  mentionedBots: AvailableBot[]
+  paperSlug: string
+  branch?: string
+  targetId: string
+  file?: string
+  listChats: (bot: AvailableBot) => Promise<BotChatEntry[] | null>
+}): Promise<CollaboratorBotTarget[]> {
+  if (opts.mentionedBots.length === 0) return []
+  const subject = buildCollaboratorSubject({
+    paperSlug: opts.paperSlug,
+    branch: opts.branch,
+    targetId: opts.targetId,
+    file: opts.file
+  })
+  return Promise.all(
+    opts.mentionedBots.map(async (bot) => {
+      let chatId: string | null = null
+      try {
+        const chats = await opts.listChats(bot)
+        if (chats) {
+          chatId = selectExistingCollaboratorChat(chats, {
+            paperSlug: opts.paperSlug,
+            targetId: opts.targetId,
+            subject
+          })
+        }
+      } catch {
+        chatId = null
+      }
+      return { bot, chatId, subject }
+    })
+  )
+}
+
 export function extractChatIdFromSendResult(stdout: string): string | null {
   const obj = extractJsonObject(stdout)
   if (!obj) return null
@@ -230,28 +342,63 @@ export function extractMentionedBots(
   return found.map((x) => x.bot)
 }
 
-function formatCollaboratorBotsSection(mentionedBots: AvailableBot[]): string[] {
-  if (mentionedBots.length === 0) return []
+function formatCollaboratorBotsSection(
+  mentionedBots: AvailableBot[],
+  opts?: {
+    collaboratorTargets?: CollaboratorBotTarget[]
+    paperSlug?: string
+    branch?: string
+    targetId?: string
+    file?: string
+  }
+): string[] {
+  const targets: CollaboratorBotTarget[] =
+    opts?.collaboratorTargets && opts.collaboratorTargets.length > 0
+      ? opts.collaboratorTargets
+      : mentionedBots.map((bot) => ({
+          bot,
+          chatId: null,
+          subject: opts?.paperSlug && opts?.targetId
+            ? buildCollaboratorSubject({
+                paperSlug: opts.paperSlug,
+                branch: opts.branch,
+                targetId: opts.targetId,
+                file: opts.file
+              })
+            : '<short subject>'
+        }))
+  if (targets.length === 0) return []
   const lines: string[] = [
     '',
-    '## Mentioned Collaborator Bots (consult before finalizing)',
-    'The author `@`-mentioned the following Bots above. Consult them via `orca orchestration send` to verify facts, figures, or code details and wait for their reply before producing the final JSON; if unreachable, note that in `warnings`:'
+    '## Mentioned Collaborator Bots (consult in a dedicated side chat before finalizing)',
+    'The author `@`-mentioned the following Bots above. Consult them via `orca orchestration send` using the exact `--chat` and `--subject` below (keep their Home Chat clean; reuse the same per-item side chat on follow-up tweaks) and wait for their reply before producing the final JSON; if unreachable, note that in `warnings`:'
   ]
-  for (const bot of mentionedBots) {
+  for (const { bot, chatId, subject } of targets) {
     const loc = bot.serverOn
       ? `on paired server \`--on ${bot.serverOn}\`${bot.serverName && bot.serverName !== bot.serverOn ? ` (${bot.serverName})` : ''}`
       : 'on local Orca'
     const agentPart = bot.agent ? `, agent \`${bot.agent}\`` : ''
     const pausedPart = bot.paused ? ', status: paused' : ''
+    const safeSubj = subject.replace(/"/g, '\\"')
+    const chatFlag = chatId ? `--chat ${chatId}` : '--chat new'
     const sendCmd = bot.serverOn
-      ? `orca orchestration send --on ${bot.serverOn} --to bot:${bot.id} --type question --subject "<short subject>" --body-file <msg-file> --json`
-      : `orca orchestration send --to bot:${bot.id} --type question --subject "<short subject>" --body-file <msg-file> --json`
+      ? `orca orchestration send --on ${bot.serverOn} --to bot:${bot.id} --type question ${chatFlag} --subject "${safeSubj}" --body-file <msg-file> --json`
+      : `orca orchestration send --to bot:${bot.id} --type question ${chatFlag} --subject "${safeSubj}" --body-file <msg-file> --json`
     lines.push(`- **@${bot.name}** (\`bot:${bot.id}\`, ${loc}${agentPart}${pausedPart})`)
     if (bot.specialty) {
       const brief = bot.specialty.replace(/\s+/g, ' ').trim()
       lines.push(`  - Specialty: ${brief.length > 140 ? `${brief.slice(0, 140)}…` : brief}`)
     }
     lines.push(`  - Command: \`${sendCmd}\``)
+    if (chatId) {
+      lines.push(
+        `  - Side chat: Reusing this Bot's open side chat \`${chatId}\` for this item so prior context carries over (if rejected as closed, retry with \`--chat new\` using the same \`--subject\`).`
+      )
+    } else {
+      lines.push(
+        `  - Side chat: Opens a dedicated side chat for this item (do NOT omit \`--chat new\` into Home Chat; keep \`--subject\` intact so follow-up tweaks automatically reuse it).`
+      )
+    }
   }
   return lines
 }
@@ -286,7 +433,8 @@ export function buildRefinementPrompt(
   structuralMode: boolean,
   remoteMode = false,
   isFollowUp = false,
-  mentionedBots: AvailableBot[] = []
+  mentionedBots: AvailableBot[] = [],
+  collaboratorTargets?: CollaboratorBotTarget[]
 ): string {
   const feedbackSummary =
     hunk.feedbackItems.length > 0
@@ -299,7 +447,13 @@ export function buildRefinementPrompt(
           .join('\n')
       : '- (Direct working-tree edit block)'
 
-  const collaboratorSection = formatCollaboratorBotsSection(mentionedBots)
+  const collaboratorSection = formatCollaboratorBotsSection(mentionedBots, {
+    collaboratorTargets,
+    paperSlug: doc.paperSlug,
+    branch: doc.branch,
+    targetId: hunk.hunkId,
+    file: hunk.file
+  })
 
   if (structuralMode) {
     return [
@@ -444,13 +598,39 @@ export function buildGlobalOrBatchPrompt(opts: {
   proposalPath: string
   kind: JobKind
   mentionedBots?: AvailableBot[]
+  collaboratorTargets?: CollaboratorBotTarget[]
+  isFollowUp?: boolean
 }): string {
-  const { doc, instruction, selectedHunks, selectedImages, proposalPath, kind, mentionedBots = [] } = opts
-  const collaboratorSection = formatCollaboratorBotsSection(mentionedBots)
+  const {
+    doc,
+    instruction,
+    selectedHunks,
+    selectedImages,
+    proposalPath,
+    kind,
+    mentionedBots = [],
+    collaboratorTargets,
+    isFollowUp = false
+  } = opts
+  const singleImg = kind === 'image' && selectedImages.length === 1 ? selectedImages[0] : null
+  const targetId = singleImg
+    ? singleImg.imageId
+    : kind === 'batch'
+      ? `BATCH(${selectedHunks.length + selectedImages.length})`
+      : 'GLOBAL'
+  const collaboratorSection = formatCollaboratorBotsSection(mentionedBots, {
+    collaboratorTargets,
+    paperSlug: doc.paperSlug,
+    branch: doc.branch,
+    targetId,
+    file: singleImg?.file
+  })
 
   const title =
     kind === 'image'
-      ? `# Figure Revision Task (${doc.paperSlug} · ${doc.branch})`
+      ? isFollowUp && singleImg
+        ? `# Continue Figure Revision (${doc.paperSlug} · ${doc.branch} · ${singleImg.imageId})`
+        : `# Figure Revision Task (${doc.paperSlug} · ${doc.branch}${singleImg ? ` · ${singleImg.imageId}` : ''})`
       : kind === 'batch'
         ? `# Batch Multi-Item Revision Task (${doc.paperSlug} · ${doc.branch})`
         : `# Manuscript-Wide Revision Instruction (${doc.paperSlug} · ${doc.branch})`
@@ -458,6 +638,12 @@ export function buildGlobalOrBatchPrompt(opts: {
   const lines: string[] = [
     title,
     '',
+    ...(kind === 'image' && isFollowUp
+      ? [
+          '> **Follow-up in existing figure side chat**: Continue from our previous context on this figure; apply the newly requested adjustments inside the bound worktree below.',
+          ''
+        ]
+      : []),
     `> **Bound worktree (a rollback snapshot was saved automatically before dispatch)**: Edit files ONLY inside the target worktree below. Never modify the default branch (\`${doc.defaultBranch || 'main'}\`) or other worktrees.`,
     '',
     `- **Paper**: \`${doc.paperSlug}\``,
@@ -1016,9 +1202,51 @@ export class ParallelRefinementScheduler {
     }
 
     const mentionedBots = extractMentionedBots(job.comment, allBots, target.id)
-    const subject = `审阅指令 ${doc.paperSlug} (${doc.branch}) · ${job.hunkId}`
+    const singleImg = job.kind === 'image' && selectedImages.length === 1 ? selectedImages[0] : null
+    const subject = singleImg
+      ? `改图 ${singleImg.imageId} (${path.basename(singleImg.file)}) · ${doc.paperSlug}`
+      : `审阅指令 ${doc.paperSlug} (${doc.branch}) · ${job.hunkId}`
     job.botChatSubject = subject
     this.onUpdate(job)
+
+    const targetKey = singleImg ? `${doc.worktreePath}::${singleImg.imageId}` : null
+    let reuseChatId: string | null = null
+    if (singleImg && targetKey) {
+      const cachedChat = this.hunkChats.get(targetKey)
+      const preferredChatId =
+        singleImg.botChatId && (!singleImg.botChatBotId || singleImg.botChatBotId === target.id)
+          ? singleImg.botChatId
+          : cachedChat?.botId === target.id
+            ? cachedChat.chatId
+            : undefined
+      const openChats = await this.listBotOpenChats(orcaBin, target)
+      reuseChatId =
+        openChats !== null
+          ? selectExistingImageChat(openChats, {
+              imageId: singleImg.imageId,
+              file: singleImg.file,
+              paperSlug: doc.paperSlug,
+              branch: doc.branch,
+              subject,
+              preferredChatId
+            })
+          : (preferredChatId ?? null)
+    }
+
+    const collaboratorTargets = await resolveCollaboratorBotTargets({
+      mentionedBots,
+      paperSlug: doc.paperSlug,
+      branch: doc.branch,
+      targetId: job.hunkId,
+      file: singleImg?.file,
+      listChats: (b) =>
+        this.listBotOpenChats(orcaBin, {
+          id: b.id,
+          name: b.name,
+          serverOn: b.serverOn,
+          serverName: b.serverName
+        })
+    })
 
     const runRes = await this.createReplyRun(
       orcaBin,
@@ -1034,44 +1262,85 @@ export class ParallelRefinementScheduler {
     job.replyRunId = runId
     this.onUpdate(job)
 
-    const promptText = buildGlobalOrBatchPrompt({
-      doc,
-      instruction: job.comment,
-      selectedHunks,
-      selectedImages,
-      proposalPath,
-      kind: job.kind || 'global',
-      mentionedBots
-    })
-    fs.writeFileSync(promptPath, promptText, 'utf8')
+    const dispatchGlobalToChat = async (chatTarget: string, isFollowUp: boolean): Promise<string> => {
+      const promptText = buildGlobalOrBatchPrompt({
+        doc,
+        instruction: job.comment,
+        selectedHunks,
+        selectedImages,
+        proposalPath,
+        kind: job.kind || 'global',
+        mentionedBots,
+        collaboratorTargets,
+        isFollowUp
+      })
+      fs.writeFileSync(promptPath, promptText, 'utf8')
 
-    const sendArgs = [
-      'orchestration',
-      'send',
-      '--run',
-      runId,
-      '--from',
-      `run:${runId}`,
-      '--to',
-      `bot:${target.id}`,
-      '--chat',
-      'new',
-      '--type',
-      'handoff',
-      '--subject',
-      subject,
-      '--body-file',
-      promptPath,
-      '--json'
-    ]
-    const { stdout } = await execFileAsync(orcaBin, sendArgs, {
-      timeout: 30_000,
-      maxBuffer: 2 * 1024 * 1024
-    })
-    const chatId = extractChatIdFromSendResult(stdout)
-    if (chatId) {
-      job.botChatId = chatId
+      const sendArgs = [
+        'orchestration',
+        'send',
+        '--run',
+        runId,
+        '--from',
+        `run:${runId}`,
+        '--to',
+        `bot:${target.id}`,
+        '--chat',
+        chatTarget,
+        '--type',
+        'handoff',
+        '--subject',
+        subject,
+        '--body-file',
+        promptPath,
+        '--json'
+      ]
+      const { stdout } = await execFileAsync(orcaBin, sendArgs, {
+        timeout: 30_000,
+        maxBuffer: 2 * 1024 * 1024
+      })
+      return stdout
+    }
+
+    let sendStdout = ''
+    try {
+      sendStdout = await dispatchGlobalToChat(reuseChatId ?? 'new', Boolean(reuseChatId))
+    } catch (err) {
+      if (reuseChatId) {
+        this.log(
+          `[refine:${job.jobId}] failed to reuse figure chat ${reuseChatId}, falling back to new chat: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        )
+        reuseChatId = null
+        sendStdout = await dispatchGlobalToChat('new', false)
+      } else {
+        throw err
+      }
+    }
+
+    let resolvedChatId: string | null = reuseChatId
+    if (!resolvedChatId) {
+      resolvedChatId = extractChatIdFromSendResult(sendStdout)
+      if (!resolvedChatId && singleImg) {
+        const chatsAfter = await this.listBotOpenChats(orcaBin, target)
+        if (chatsAfter) {
+          resolvedChatId = selectExistingImageChat(chatsAfter, {
+            imageId: singleImg.imageId,
+            file: singleImg.file,
+            paperSlug: doc.paperSlug,
+            branch: doc.branch,
+            subject
+          })
+        }
+      }
+    }
+    if (resolvedChatId) {
+      job.botChatId = resolvedChatId
       job.botChatBotId = target.id
+      if (targetKey) {
+        this.hunkChats.set(targetKey, { chatId: resolvedChatId, botId: target.id })
+      }
       this.onUpdate(job)
     }
 
@@ -1188,6 +1457,21 @@ export class ParallelRefinementScheduler {
           })
         : (preferredChatId ?? null)
 
+    const collaboratorTargets = await resolveCollaboratorBotTargets({
+      mentionedBots,
+      paperSlug: doc.paperSlug,
+      branch: doc.branch,
+      targetId: hunk.hunkId,
+      file: hunk.file,
+      listChats: (b) =>
+        this.listBotOpenChats(orcaBin, {
+          id: b.id,
+          name: b.name,
+          serverOn: b.serverOn,
+          serverName: b.serverName
+        })
+    })
+
     const runRes = await this.createReplyRun(
       orcaBin,
       `LaTeX Revise Studio ${job.hunkId}`,
@@ -1211,7 +1495,8 @@ export class ParallelRefinementScheduler {
         job.structuralMode,
         isRemote,
         isFollowUp,
-        mentionedBots
+        mentionedBots,
+        collaboratorTargets
       )
       fs.writeFileSync(promptPath, promptText, 'utf8')
 
