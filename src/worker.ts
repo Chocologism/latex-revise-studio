@@ -196,6 +196,53 @@ function findCachedReviewFileForWorktree(
   return best ? { path: best.path, doc: best.doc } : null
 }
 
+function hasSavedReviewProgress(doc: ReviewDocument): boolean {
+  if (doc.hunks.some((h) => h.status !== 'pending' || Boolean(h.latestProposal) || Boolean(h.botChatId) || Boolean(h.draftComment?.trim()))) {
+    return true
+  }
+  if ((doc.imageChanges ?? []).some((im) => im.status !== 'pending' || Boolean(im.draftComment?.trim()))) {
+    return true
+  }
+  if ((doc.recentSnapshots?.length ?? 0) > 0) return true
+  if (
+    (doc.cleanPdfPath && fs.existsSync(doc.cleanPdfPath)) ||
+    (doc.diffPdfPath && fs.existsSync(doc.diffPdfPath)) ||
+    (doc.originalPdfPath && fs.existsSync(doc.originalPdfPath))
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Read-only legacy migration helper for users upgrading from v0.1/v0.2 where
+ * `*.revise-review.json` lived directly inside the worktree. Never writes back to the repo.
+ */
+function findLegacyWorktreeReviewFile(worktreePath: string): { path: string; doc: ReviewDocument } | null {
+  if (!worktreePath || !fs.existsSync(worktreePath)) return null
+  let best: { path: string; doc: ReviewDocument; mtimeMs: number } | null = null
+  try {
+    for (const fname of fs.readdirSync(worktreePath)) {
+      if (!fname.endsWith('.revise-review.json') || fname.startsWith('.branch-')) continue
+      const full = path.join(worktreePath, fname)
+      try {
+        const doc = JSON.parse(fs.readFileSync(full, 'utf8')) as ReviewDocument
+        if (doc && doc.schemaVersion === 1) {
+          const mtimeMs = fs.statSync(full).mtimeMs
+          if (!best || mtimeMs > best.mtimeMs) {
+            best = { path: full, doc, mtimeMs }
+          }
+        }
+      } catch {
+        // ignore unreadable legacy file
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return best ? { path: best.path, doc: best.doc } : null
+}
+
 function readExistingReviewFile(
   worktreePath: string,
   preferredPath?: string | null
@@ -268,7 +315,19 @@ async function buildReviewDocument(
   const defaultReviewPath = getReviewFilePath(repoRoot, targetBranch, { isReadOnly })
   const reviewFilePath = opts.reviewFilePathOverride || defaultReviewPath
 
-  const existing = preserveExisting ? readExistingReviewFile(gitCwd, reviewFilePath) : null
+  let existing = preserveExisting ? readExistingReviewFile(gitCwd, reviewFilePath) : null
+  if (preserveExisting && !isReadOnly) {
+    const needsLegacySeed =
+      !existing ||
+      existing.doc.branch !== targetBranch ||
+      !hasSavedReviewProgress(existing.doc)
+    if (needsLegacySeed) {
+      const legacy = findLegacyWorktreeReviewFile(gitCwd)
+      if (legacy && legacy.doc.branch === targetBranch && hasSavedReviewProgress(legacy.doc)) {
+        existing = legacy
+      }
+    }
+  }
   const sameComparisonTarget = Boolean(
     existing &&
       existing.doc.branch === targetBranch &&
@@ -2464,8 +2523,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     const existing = readSessionFile(worktreePath)
     if (!existing) return { ok: false, pdfPath: null, marks: [], error: '未找到审阅会话文件' }
     const doc = existing.doc
-    const pdfPath = originalPdfTarget(doc)
-    if (!fs.existsSync(pdfPath)) return { ok: false, pdfPath: null, marks: [], error: '原稿 PDF 还没有生成' }
+    const pdfPath =
+      doc.originalPdfPath && fs.existsSync(doc.originalPdfPath)
+        ? doc.originalPdfPath
+        : originalPdfTarget(doc)
+    if (!fs.existsSync(pdfPath)) return { ok: false, pdfPath: null, marks: [], error: 'Original PDF has not been built yet' }
     try {
       const { sourcePath, comments } = await loadReviewComments(doc)
       const key = [
@@ -2475,7 +2537,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ].join('|')
       const cached = locateCache.get(worktreePath)
       if (cached && cached.key === key) return toCleanJson({ ok: true, pdfPath, marks: cached.marks })
-      const marks = await locateCommentsInOriginal(doc, comments, resolvePythonBin(), HELPER_SCRIPT)
+      const marks = await locateCommentsInOriginal(doc, comments, resolvePythonBin(), HELPER_SCRIPT, pdfPath)
       locateCache.set(worktreePath, { key, marks })
       return toCleanJson({ ok: true, pdfPath, marks })
     } catch (err) {

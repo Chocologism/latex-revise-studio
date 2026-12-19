@@ -115,16 +115,46 @@ function locateInText(
   return { start: expected, end: expected + needle.length, located: false }
 }
 
+async function loadBaseCommitComments(
+  worktreePath: string,
+  baseCommit: string
+): Promise<Record<string, RawThread> | null> {
+  if (!baseCommit) return null
+  try {
+    const raw = await git(worktreePath, ['show', `${baseCommit}:review_history/comments.json`])
+    const parsed = JSON.parse(raw) as Record<string, RawThread>
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
 export async function loadReviewComments(
   doc: ReviewDocument
 ): Promise<{ sourcePath: string | null; comments: ReviewComment[] }> {
-  const sourcePath = await findCommentsFile(doc.worktreePath, doc.repoRoot)
-  if (!sourcePath) return { sourcePath: null, comments: [] }
-  let raw: Record<string, RawThread>
-  try {
-    raw = JSON.parse(fs.readFileSync(sourcePath, 'utf8')) as Record<string, RawThread>
-  } catch {
-    return { sourcePath, comments: [] }
+  const [sourcePath, baseRaw] = await Promise.all([
+    findCommentsFile(doc.worktreePath, doc.repoRoot),
+    loadBaseCommitComments(doc.worktreePath, doc.baseCommit)
+  ])
+  let latestRaw: Record<string, RawThread> | null = null
+  if (sourcePath) {
+    try {
+      latestRaw = JSON.parse(fs.readFileSync(sourcePath, 'utf8')) as Record<string, RawThread>
+    } catch {
+      latestRaw = null
+    }
+  }
+  if (!latestRaw && !baseRaw) return { sourcePath, comments: [] }
+
+  // Merge: keep resolved state & latest collaborator messages from newest comments.json,
+  // while preferring baseCommit's exact pre-edit anchor coordinates/text so comments
+  // stay accurately anchored on `doc.baseCommit` even after upstream sync shifts line numbers.
+  const raw: Record<string, RawThread> = {}
+  const activeSource = latestRaw ?? baseRaw!
+  for (const [id, th] of Object.entries(activeSource)) {
+    if (!th || typeof th !== 'object') continue
+    const baseAnchor = baseRaw?.[id]?.anchor
+    raw[id] = baseAnchor ? { ...th, anchor: baseAnchor } : th
   }
 
   const texDir = path.posix.dirname(doc.mainTex.replace(/\\/g, '/'))
@@ -287,10 +317,11 @@ export async function locateCommentsInOriginal(
   doc: ReviewDocument,
   comments: ReviewComment[],
   pythonBin: string,
-  helperScript: string
+  helperScript: string,
+  pdfPathOverride?: string | null
 ): Promise<CommentPdfMark[]> {
   const p = originalBuildPaths(doc)
-  const pdfPath = originalPdfTarget(doc)
+  const pdfPath = pdfPathOverride && fs.existsSync(pdfPathOverride) ? pdfPathOverride : originalPdfTarget(doc)
   if (!fs.existsSync(pdfPath) || comments.length === 0) return []
   const texRel = doc.mainTex.replace(/\\/g, '/')
   const hasSynctex = fs.existsSync(p.pdf)

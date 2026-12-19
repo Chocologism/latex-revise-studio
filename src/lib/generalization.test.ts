@@ -220,3 +220,158 @@ test('binds non-Git local folder, initializes Git baseline in one click, and man
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('migrates legacy v0.2 worktree review progress into OS cache and aligns shifted comments with baseCommit anchors', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-migrate-comments-'))
+  const repo = path.join(root, 'mig_paper')
+  const wt = path.join(root, 'mig_paper-wt-R1')
+  const testCache = path.join(root, '__cache__')
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = testCache
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
+  try {
+    fs.mkdirSync(path.join(repo, 'source'), { recursive: true })
+    fs.mkdirSync(path.join(repo, 'review_history'), { recursive: true })
+    fs.writeFileSync(
+      path.join(repo, 'source', 'main.tex'),
+      [
+        '\\documentclass{article}',
+        '\\begin{document}',
+        'Line three baseline equation $r$.',
+        'Line four unchanged.',
+        '\\end{document}',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+    // Base commit comments.json has exact pre-revision line 3 anchor
+    fs.writeFileSync(
+      path.join(repo, 'review_history', 'comments.json'),
+      JSON.stringify({
+        c1: {
+          resolved: false,
+          anchor: { file: 'main.tex', line_start: 3, line_end: 3, col_start: 29, col_end: 32, text: '$r$' },
+          messages: [{ content: 'Use 2D R instead of r', timestamp: 1000, user: { first_name: 'Reviewer' } }]
+        }
+      }),
+      'utf8'
+    )
+
+    execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
+    const baseSha = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+    execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
+    fs.writeFileSync(
+      path.join(wt, 'source', 'main.tex'),
+      [
+        '\\documentclass{article}',
+        '\\begin{document}',
+        'Line three revised equation $R$.',
+        'Line four unchanged.',
+        '\\end{document}',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+    execFileSync('git', ['-C', wt, 'add', '-A'])
+    execFileSync('git', ['-C', wt, 'commit', '-q', '-m', 'R1 edit'])
+
+    // Simulate upstream sync advancing main with shifted line numbers + empty anchor text + new reply
+    fs.writeFileSync(
+      path.join(repo, 'review_history', 'comments.json'),
+      JSON.stringify({
+        c1: {
+          resolved: false,
+          anchor: { file: 'main.tex', line_start: 5, line_end: 5, col_start: 1, col_end: 1, text: '' },
+          messages: [
+            { content: 'Use 2D R instead of r', timestamp: 1000, user: { first_name: 'Reviewer' } },
+            { content: 'Looks good now', timestamp: 2000, user: { first_name: 'Author' } }
+          ]
+        }
+      }),
+      'utf8'
+    )
+
+    // Seed a legacy v0.2 review JSON directly inside worktree with an accepted hunk & saved chatId
+    fs.writeFileSync(
+      path.join(wt, 'R1.1.revise-review.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        worktreePath: wt,
+        repoRoot: repo,
+        revisionsDir: '',
+        paperSlug: 'mig_paper',
+        round: 'R1',
+        iterationTag: 'R1.1',
+        branch: 'revise/R1',
+        baseCommit: baseSha,
+        headCommit: 'HEAD',
+        mainTex: 'source/main.tex',
+        cleanPdfPath: null,
+        diffPdfPath: null,
+        changelogPath: null,
+        generatedAt: 1,
+        hunks: [
+          {
+            hunkId: 'H01',
+            file: 'source/main.tex',
+            oldStart: 3,
+            oldLines: 1,
+            newStart: 3,
+            newLines: 1,
+            oldText: 'Line three baseline equation $r$.',
+            newText: 'Line three revised equation $R$.',
+            contextBefore: '\\begin{document}',
+            contextAfter: 'Line four unchanged.',
+            wordDiff: [],
+            status: 'accepted',
+            feedbackItems: [],
+            needsDecision: false,
+            draftComment: '',
+            botChatId: 'chat-legacy-123'
+          }
+        ],
+        unmatchedDecisions: [],
+        verifyWithAdvisor: []
+      }),
+      'utf8'
+    )
+
+    const host = mockHost({
+      capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
+      results: { 'workspace.list': { workspaces: [], truncated: false } },
+      settings: { language: 'en', runnerMode: 'auto', maxConcurrency: 3 }
+    })
+    const worker = await mountWorker(main, { host })
+    try {
+      const opened = await worker.request('studio.openReview', { worktreePath: wt })
+      assert.ok(opened.reviewFilePath.startsWith(testCache))
+      assert.equal(opened.document.hunks.length, 1)
+      // Migrated accepted status + botChatId preserved seamlessly
+      assert.equal(opened.document.hunks[0].status, 'accepted')
+      assert.equal(opened.document.hunks[0].botChatId, 'chat-legacy-123')
+
+      // Comments use baseCommit anchor (matches H01 on line 3!) AND latest replies (2 messages!)
+      const cRes = await worker.request('studio.getComments', { worktreePath: wt })
+      assert.equal(cRes.ok, true)
+      assert.equal(cRes.comments.length, 1)
+      assert.equal(cRes.comments[0].hunkId, 'H01')
+      assert.equal(cRes.comments[0].lineStart, 3)
+      assert.equal(cRes.comments[0].messages.length, 2)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
