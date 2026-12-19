@@ -226,6 +226,8 @@ export type ReviewImageChange = {
   needsDecision?: boolean
   hasUncommittedChanges?: boolean
   contentHash?: string
+  /** SHA-1 of the current worktree image file (invariant across comparison baseline switches) */
+  newFileHash?: string
   reopenedAfterEdit?: boolean
   draftComment: string
   latestJobId?: string
@@ -420,6 +422,40 @@ export type ReviewDocument = {
   remoteBinding?: RemoteProjectBinding | null
   /** Optional branch-bound or repo-standard changelog metadata summary */
   changelogSource?: ChangelogSourceSummary | null
+  /** Append/upsert-only per-branch decision ledger preserved across comparison baseline switches */
+  savedHunkStates?: Record<string, SavedHunkState>
+  savedImageStates?: Record<string, SavedImageState>
+}
+
+export type SavedHunkState = {
+  file: string
+  newStart: number
+  newLines: number
+  newText: string
+  contextBefore?: string
+  status: HunkStatus
+  draftComment?: string
+  latestJobId?: string
+  latestProposal?: ProposalCandidate
+  botChatId?: string
+  botChatBotId?: string
+  appliedAiNotes?: AppliedAiNote[]
+  reopenedAfterEdit?: boolean
+  acceptedText?: string
+  acceptedAt?: number
+  acceptedCommit?: string
+}
+
+export type SavedImageState = {
+  file: string
+  status: HunkStatus
+  contentHash?: string
+  newFileHash?: string
+  reopenedAfterEdit?: boolean
+  draftComment?: string
+  latestJobId?: string
+  botChatId?: string
+  botChatBotId?: string
 }
 
 export type WorktreeSummary = {

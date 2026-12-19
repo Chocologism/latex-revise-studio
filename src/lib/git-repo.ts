@@ -809,8 +809,9 @@ export async function collectAllChanges(opts: {
   isReadOnly: boolean
   mainTex?: string
   previousImages?: Map<string, ReviewImageChange>
+  sameBaseCommit?: boolean
 }): Promise<CollectedChanges> {
-  const { cwd, baseCommit, targetRef, isReadOnly, mainTex, previousImages } = opts
+  const { cwd, baseCommit, targetRef, isReadOnly, mainTex, previousImages, sameBaseCommit = true } = opts
   const nameStatusArgs = isReadOnly
     ? ['diff', '--name-status', '-M', '-z', baseCommit, targetRef]
     : ['diff', '--name-status', '-M', '-z', baseCommit]
@@ -970,8 +971,17 @@ export async function collectAllChanges(opts: {
       rec.changeKind === 'added' ? '' : ((await gitBlobHash(cwd, baseCommit, oldLookupFile)) || '')
     const contentHash = hashText(`${rec.file}\0${rec.changeKind}\0${oldSig}\0${newSig}`)
 
-    const prev = previousImages?.get(rec.file) ?? previousImages?.get(imageId)
-    const contentChanged = Boolean(prev && prev.contentHash && prev.contentHash !== contentHash)
+    const prev = sameBaseCommit
+      ? (previousImages?.get(rec.file) ?? previousImages?.get(imageId))
+      : previousImages?.get(rec.file)
+    // Compare worktree file hash (`newFileHash`) rather than base-dependent `contentHash` so
+    // switching comparison baselines never falsely reopens an unchanged accepted figure.
+    const contentChanged = Boolean(
+      prev &&
+        (prev.newFileHash !== undefined
+          ? prev.newFileHash !== newSig
+          : sameBaseCommit && prev.contentHash && prev.contentHash !== contentHash)
+    )
     const shouldReopen = Boolean(contentChanged && (prev?.status === 'accepted' || prev?.status === 'reverted'))
 
     imageChanges.push({
@@ -986,6 +996,7 @@ export async function collectAllChanges(opts: {
       texRefs: refsMap.get(rec.file) ?? [],
       status: shouldReopen ? 'pending' : (prev?.status ?? 'pending'),
       contentHash,
+      newFileHash: newSig,
       ...(shouldReopen
         ? { reopenedAfterEdit: true }
         : !contentChanged && prev?.reopenedAfterEdit

@@ -1014,8 +1014,10 @@ function appliedAiNotesToFeedback(notes?: AppliedAiNote[]): FeedbackMeta[] {
 export function attachMetadataToHunks(
   rawHunks: RawDiffHunk[],
   parsed: ParsedChangelog,
-  previousHunks?: Map<string, ReviewHunk>
+  previousHunks?: Map<string, ReviewHunk>,
+  opts?: { sameBaseCommit?: boolean }
 ): { hunks: ReviewHunk[]; unmatchedDecisions: FeedbackMeta[] } {
+  const sameBaseCommit = opts?.sameBaseCommit !== false
   const matchedDecisionIds = new Set<string>()
   const deltaItems = parsed.deltaItems ?? []
 
@@ -1122,18 +1124,32 @@ export function attachMetadataToHunks(
 
     // Preserve previous user review state; if a previously accepted hunk was edited externally,
     // automatically reopen it as `pending` with `reopenedAfterEdit: true` so no change slips by.
+    // When switching comparison baselines (`sameBaseCommit === false`), NEVER match by positional
+    // `hunkId` or `oldStart` (which change when the baseline changes) — match only by exact revised
+    // content or identical worktree anchor (`newStart` + `contextBefore`).
     const contentHash = hashText(`${raw.file}\0${raw.oldText}\0${raw.newText}`)
     const exactPrev = previousHunks?.get(`${raw.file}::${raw.newText}`)
-    const idPrev = !exactPrev ? previousHunks?.get(hunkId) : undefined
+    const idPrev = sameBaseCommit && !exactPrev ? previousHunks?.get(hunkId) : undefined
     const sameFileIdPrev = idPrev && idPrev.file === raw.file ? idPrev : undefined
     let prev = exactPrev ?? sameFileIdPrev
     if (!prev && previousHunks) {
       // Fall back to nearby anchor match in the same file (handles inserted hunks shifting hunkIds)
       for (const cand of previousHunks.values()) {
         if (cand.file !== raw.file) continue
-        if (
-          (raw.oldLines > 0 && cand.oldLines > 0 && Math.abs(cand.oldStart - raw.oldStart) <= 3) ||
-          (raw.contextBefore && cand.contextBefore === raw.contextBefore)
+        if (sameBaseCommit) {
+          if (
+            (raw.oldLines > 0 && cand.oldLines > 0 && Math.abs(cand.oldStart - raw.oldStart) <= 3) ||
+            (raw.contextBefore && cand.contextBefore === raw.contextBefore)
+          ) {
+            prev = cand
+            break
+          }
+        } else if (
+          raw.newLines > 0 &&
+          cand.newLines > 0 &&
+          cand.newStart === raw.newStart &&
+          raw.contextBefore &&
+          cand.contextBefore === raw.contextBefore
         ) {
           prev = cand
           break

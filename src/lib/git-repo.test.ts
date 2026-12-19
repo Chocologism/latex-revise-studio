@@ -365,3 +365,139 @@ test('watchSession immediately syncs stale pre-upgrade review JSON containing ol
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('switching comparison baselines preserves all accepted hunk and image decisions without wiping or mis-mapping H01', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-baseline-ledger-'))
+  const cacheDir = path.join(root, 'cache')
+  const prevCacheEnv = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = cacheDir
+
+  const repo = path.join(root, 'ledger_paper')
+  const wtR1 = path.join(root, 'ledger_paper-wt-R1')
+  fs.mkdirSync(path.join(repo, 'source', 'figs'), { recursive: true })
+  const imgA1 = Buffer.from('PNG-A-BASE-1111')
+  const imgA2 = Buffer.from('PNG-A-REV1-2222')
+  const imgB1 = Buffer.from('PNG-B-BASE-1111')
+  const imgB2 = Buffer.from('PNG-B-REV1-2222')
+  const imgB3 = Buffer.from('PNG-B-REV2-3333')
+
+  const baseTex = [
+    '\\documentclass{article}',
+    '\\begin{document}',
+    'Section 1 original paragraph.',
+    '',
+    'Filler line 1.',
+    'Filler line 2.',
+    'Filler line 3.',
+    'Filler line 4.',
+    'Filler line 5.',
+    '',
+    'Section 2 original paragraph.',
+    '\\end{document}',
+    ''
+  ].join('\n')
+  fs.writeFileSync(path.join(repo, 'source', 'main.tex'), baseTex, 'utf8')
+  fs.writeFileSync(path.join(repo, 'source', 'figs', 'figA.png'), imgA1)
+  fs.writeFileSync(path.join(repo, 'source', 'figs', 'figB.png'), imgB1)
+
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wtR1, '-b', 'revise/R1', 'HEAD'])
+
+  // R1 modifies Section 1, Section 2, figA.png, and figB.png
+  const r1Tex = baseTex
+    .replace('Section 1 original paragraph.', 'Section 1 revised paragraph.')
+    .replace('Section 2 original paragraph.', 'Section 2 revised paragraph.')
+  fs.writeFileSync(path.join(wtR1, 'source', 'main.tex'), r1Tex, 'utf8')
+  fs.writeFileSync(path.join(wtR1, 'source', 'figs', 'figA.png'), imgA2)
+  fs.writeFileSync(path.join(wtR1, 'source', 'figs', 'figB.png'), imgB2)
+  execFileSync('git', ['-C', wtR1, 'add', '-A'])
+  execFileSync('git', ['-C', wtR1, 'commit', '-q', '-m', 'revise(R1.4)'])
+  const r14Sha = execFileSync('git', ['-C', wtR1, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+  // Advance main to include R1.4 (simulating online sync into main)
+  fs.writeFileSync(path.join(repo, 'source', 'main.tex'), r1Tex, 'utf8')
+  fs.writeFileSync(path.join(repo, 'source', 'figs', 'figA.png'), imgA2)
+  fs.writeFileSync(path.join(repo, 'source', 'figs', 'figB.png'), imgB2)
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'sync R1.4 to main'])
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own', 'notifications:show'],
+    results: { 'workspace.list': { workspaces: [], truncated: false }, 'workspace.open': { opened: true }, 'editor.open': { opened: true } },
+    settings: { botNameOrId: 'Revision Bot', runnerMode: 'orca-bot', maxConcurrency: 3 }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    // 1. Open on merge-base -> accept ALL 2 hunks + 2 images
+    const opened = await worker.request('studio.openReview', { worktreePath: wtR1 })
+    assert.equal(opened.document.hunks.length, 2)
+    assert.equal(opened.document.imageChanges?.length, 2)
+
+    for (const h of opened.document.hunks) {
+      await worker.request('studio.setHunkStatus', { worktreePath: wtR1, hunkId: h.hunkId, status: 'accepted' })
+    }
+    for (const im of opened.document.imageChanges ?? []) {
+      await worker.request('studio.setImageStatus', { worktreePath: wtR1, imageId: im.imageId, status: 'accepted' })
+    }
+
+    // 2. Subsequent tweak on Section 2 & figB.png only (leaving Section 1 & figA.png untouched!)
+    const r15Tex = r1Tex.replace('Section 2 revised paragraph.', 'Section 2 further tweaked paragraph.')
+    fs.writeFileSync(path.join(wtR1, 'source', 'main.tex'), r15Tex, 'utf8')
+    fs.writeFileSync(path.join(wtR1, 'source', 'figs', 'figB.png'), imgB3)
+    execFileSync('git', ['-C', wtR1, 'add', '-A'])
+    execFileSync('git', ['-C', wtR1, 'commit', '-q', '-m', 'revise(R1.5)'])
+
+    const afterEdit = await worker.request('studio.refreshSession', { worktreePath: wtR1, preserveDecisions: true })
+    assert.equal(afterEdit.document.hunks.find((h) => h.newText.includes('Section 1'))?.status, 'accepted')
+    assert.equal(afterEdit.document.hunks.find((h) => h.newText.includes('Section 2'))?.status, 'pending')
+    assert.equal(afterEdit.document.imageChanges?.find((im) => im.file.endsWith('figA.png'))?.status, 'accepted')
+    assert.equal(afterEdit.document.imageChanges?.find((im) => im.file.endsWith('figB.png'))?.status, 'pending')
+
+    // 3. Switch baseline to latest `main` (ONLY Section 2 & figB.png are in diff; Section 1 & figA.png absent!)
+    const onMain = await worker.request('studio.switchComparison', {
+      worktreePath: wtR1,
+      baseMode: 'default-branch'
+    })
+    assert.equal(onMain.ok, true)
+    assert.equal(onMain.document?.hunks.length, 1)
+    assert.ok(onMain.document?.hunks[0].newText.includes('Section 2'))
+    assert.equal(onMain.document?.hunks[0].status, 'pending')
+    assert.equal(onMain.document?.imageChanges?.length, 1)
+
+    // 4. Switch to custom commit R1.4, then switch BACK to merge-base!
+    await worker.request('studio.switchComparison', {
+      worktreePath: wtR1,
+      baseMode: 'custom',
+      customBaseRef: r14Sha
+    })
+    const backToMergeBase = await worker.request('studio.switchComparison', {
+      worktreePath: wtR1,
+      baseMode: 'merge-base'
+    })
+    assert.equal(backToMergeBase.ok, true)
+    assert.equal(backToMergeBase.document?.hunks.length, 2)
+    assert.equal(backToMergeBase.document?.imageChanges?.length, 2)
+
+    // CRITICAL: Section 1 & figA.png MUST STILL BE ACCEPTED (never wiped!) and Section 2 stays pending!
+    const h1 = backToMergeBase.document!.hunks.find((h) => h.newText.includes('Section 1'))!
+    const h2 = backToMergeBase.document!.hunks.find((h) => h.newText.includes('Section 2'))!
+    const imA = backToMergeBase.document!.imageChanges!.find((im) => im.file.endsWith('figA.png'))!
+    const imB = backToMergeBase.document!.imageChanges!.find((im) => im.file.endsWith('figB.png'))!
+    assert.equal(h1.status, 'accepted')
+    assert.equal(h1.acceptedText, 'Section 1 revised paragraph.')
+    assert.equal(h2.status, 'pending')
+    assert.equal(h2.reopenedAfterEdit, true)
+    assert.equal(imA.status, 'accepted')
+    assert.equal(imB.status, 'pending')
+  } finally {
+    await worker.deactivate()
+    if (prevCacheEnv === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCacheEnv
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

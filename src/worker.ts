@@ -113,6 +113,8 @@ import type {
   ReviewHunk,
   ReviewImageChange,
   RunnerMode,
+  SavedHunkState,
+  SavedImageState,
   WorktreeSnapshot,
   WorktreeSummary
 } from './types'
@@ -332,7 +334,86 @@ function getReviewFilePath(
   return getSessionFilePath(repoRoot, branch, { isReadOnly: opts?.isReadOnly })
 }
 
+function hunkLedgerKey(file: string, newText: string): string {
+  return `${file}::${newText}`
+}
+
+function hasNonDefaultHunkState(h: ReviewHunk): boolean {
+  return (
+    h.status !== 'pending' ||
+    Boolean(h.draftComment?.trim()) ||
+    Boolean(h.latestProposal) ||
+    Boolean(h.botChatId) ||
+    Boolean(h.acceptedText) ||
+    Boolean(h.reopenedAfterEdit) ||
+    (h.appliedAiNotes?.length ?? 0) > 0
+  )
+}
+
+function hasNonDefaultImageState(img: ReviewImageChange): boolean {
+  return (
+    img.status !== 'pending' ||
+    Boolean(img.draftComment?.trim()) ||
+    Boolean(img.botChatId) ||
+    Boolean(img.reopenedAfterEdit)
+  )
+}
+
+/**
+ * Upsert all current hunks & images into the append/upsert-only branch decision ledger
+ * so switching comparison baselines (`merge-base` <-> `main` <-> custom SHA) NEVER loses
+ * accepted decisions, acceptedText snapshots, AI notes, or Bot chat bindings.
+ */
+function syncDocDecisionLedger(doc: ReviewDocument): void {
+  const hunkLedger: Record<string, SavedHunkState> = { ...(doc.savedHunkStates ?? {}) }
+  for (const h of doc.hunks ?? []) {
+    const key = hunkLedgerKey(h.file, h.newText)
+    if (hasNonDefaultHunkState(h) || key in hunkLedger) {
+      hunkLedger[key] = {
+        file: h.file,
+        newStart: h.newStart,
+        newLines: h.newLines,
+        newText: h.newText,
+        ...(h.contextBefore ? { contextBefore: h.contextBefore } : {}),
+        status: h.status,
+        ...(h.draftComment ? { draftComment: h.draftComment } : {}),
+        ...(h.latestJobId ? { latestJobId: h.latestJobId } : {}),
+        ...(h.latestProposal ? { latestProposal: h.latestProposal } : {}),
+        ...(h.botChatId ? { botChatId: h.botChatId } : {}),
+        ...(h.botChatBotId ? { botChatBotId: h.botChatBotId } : {}),
+        ...(h.appliedAiNotes && h.appliedAiNotes.length > 0 ? { appliedAiNotes: h.appliedAiNotes } : {}),
+        ...(h.reopenedAfterEdit ? { reopenedAfterEdit: true } : {}),
+        ...(h.acceptedText !== undefined ? { acceptedText: h.acceptedText } : {}),
+        ...(h.acceptedAt !== undefined ? { acceptedAt: h.acceptedAt } : {}),
+        ...(h.acceptedCommit ? { acceptedCommit: h.acceptedCommit } : {})
+      }
+    }
+  }
+
+  const imageLedger: Record<string, SavedImageState> = { ...(doc.savedImageStates ?? {}) }
+  for (const img of doc.imageChanges ?? []) {
+    const key = img.file
+    if (hasNonDefaultImageState(img) || key in imageLedger) {
+      imageLedger[key] = {
+        file: img.file,
+        status: img.status,
+        ...(img.contentHash ? { contentHash: img.contentHash } : {}),
+        ...(img.newFileHash !== undefined ? { newFileHash: img.newFileHash } : {}),
+        ...(img.reopenedAfterEdit ? { reopenedAfterEdit: true } : {}),
+        ...(img.draftComment ? { draftComment: img.draftComment } : {}),
+        ...(img.latestJobId ? { latestJobId: img.latestJobId } : {}),
+        ...(img.botChatId ? { botChatId: img.botChatId } : {}),
+        ...(img.botChatBotId ? { botChatBotId: img.botChatBotId } : {})
+      }
+    }
+  }
+
+  if (Object.keys(hunkLedger).length > 0) doc.savedHunkStates = hunkLedger
+  if (Object.keys(imageLedger).length > 0) doc.savedImageStates = imageLedger
+}
+
 function writeReviewFileAtomic(filePath: string, doc: ReviewDocument): void {
+  syncDocDecisionLedger(doc)
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   fs.writeFileSync(filePath, JSON.stringify(doc, null, 2), 'utf8')
 }
@@ -393,6 +474,12 @@ function hasSavedReviewProgress(doc: ReviewDocument): boolean {
     (doc.imageChanges ?? []).some(
       (im) => im.status !== 'pending' || Boolean(im.draftComment?.trim()) || Boolean(im.botChatId)
     )
+  ) {
+    return true
+  }
+  if (
+    Object.keys(doc.savedHunkStates ?? {}).length > 0 ||
+    Object.keys(doc.savedImageStates ?? {}).length > 0
   ) {
     return true
   }
@@ -556,17 +643,75 @@ async function buildReviewDocument(
     changelogBaseCommit: parsed.baseCommit
   })
   const baseCommit = resolvedBase.baseCommit
+  const sameBaseAsPrev = Boolean(existing && sameComparisonTarget && existing.doc.baseCommit === baseCommit)
 
+  // Snapshot all existing hunks/images into the durable branch ledger BEFORE rebuilding
+  // so switching comparison baselines (`merge-base` <-> `main` <-> custom SHA) never wipes
+  // previously accepted items that happen not to appear in the alternate diff.
+  let carriedHunkLedger: Record<string, SavedHunkState> | undefined
+  let carriedImageLedger: Record<string, SavedImageState> | undefined
   const prevHunkMap = new Map<string, ReviewHunk>()
   const prevImageMap = new Map<string, ReviewImageChange>()
   if (existing && sameComparisonTarget) {
+    syncDocDecisionLedger(existing.doc)
+    carriedHunkLedger = existing.doc.savedHunkStates ? { ...existing.doc.savedHunkStates } : undefined
+    carriedImageLedger = existing.doc.savedImageStates ? { ...existing.doc.savedImageStates } : undefined
+
+    // 1. Hydrate from durable ledger first (survives arbitrary baseline switches)
+    for (const [k, s] of Object.entries(carriedHunkLedger ?? {})) {
+      prevHunkMap.set(k, {
+        hunkId: '',
+        file: s.file,
+        oldStart: 0,
+        oldLines: 0,
+        newStart: s.newStart,
+        newLines: s.newLines,
+        oldText: '',
+        newText: s.newText,
+        contextBefore: s.contextBefore ?? '',
+        contextAfter: '',
+        wordDiff: [],
+        status: s.status,
+        feedbackItems: [],
+        needsDecision: false,
+        draftComment: s.draftComment ?? '',
+        latestJobId: s.latestJobId,
+        latestProposal: s.latestProposal,
+        botChatId: s.botChatId,
+        botChatBotId: s.botChatBotId,
+        appliedAiNotes: s.appliedAiNotes,
+        reopenedAfterEdit: s.reopenedAfterEdit,
+        acceptedText: s.acceptedText,
+        acceptedAt: s.acceptedAt,
+        acceptedCommit: s.acceptedCommit
+      })
+    }
+    for (const [fileKey, s] of Object.entries(carriedImageLedger ?? {})) {
+      prevImageMap.set(fileKey, {
+        imageId: '',
+        file: s.file,
+        changeKind: 'modified',
+        format: '',
+        texRefs: [],
+        status: s.status,
+        contentHash: s.contentHash,
+        newFileHash: s.newFileHash,
+        reopenedAfterEdit: s.reopenedAfterEdit,
+        draftComment: s.draftComment ?? '',
+        latestJobId: s.latestJobId,
+        botChatId: s.botChatId,
+        botChatBotId: s.botChatBotId
+      })
+    }
+
+    // 2. Overlay current view's hunks/images (positional hunkId/imageId keys ONLY when baseCommit is identical)
     for (const h of existing.doc.hunks) {
-      prevHunkMap.set(`${h.file}::${h.newText}`, h)
-      prevHunkMap.set(h.hunkId, h)
+      prevHunkMap.set(hunkLedgerKey(h.file, h.newText), h)
+      if (sameBaseAsPrev) prevHunkMap.set(h.hunkId, h)
     }
     for (const img of existing.doc.imageChanges ?? []) {
       prevImageMap.set(img.file, img)
-      prevImageMap.set(img.imageId, img)
+      if (sameBaseAsPrev) prevImageMap.set(img.imageId, img)
     }
   }
 
@@ -576,13 +721,15 @@ async function buildReviewDocument(
     targetRef: isReadOnly ? targetBranch : 'HEAD',
     isReadOnly,
     mainTex,
-    previousImages: prevImageMap
+    previousImages: prevImageMap,
+    sameBaseCommit: sameBaseAsPrev
   })
 
   const { hunks: metaHunks, unmatchedDecisions } = attachMetadataToHunks(
     collected.rawHunks,
     parsed,
-    sameComparisonTarget ? prevHunkMap : undefined
+    sameComparisonTarget ? prevHunkMap : undefined,
+    { sameBaseCommit: sameBaseAsPrev }
   )
   const metaImages = attachMetadataToImageChanges(collected.imageChanges, parsed)
 
@@ -611,7 +758,6 @@ async function buildReviewDocument(
 
   // Manual PDF ownership: keep existing PDF paths only if they match this branch or came from round outputs,
   // and always preserve pdfBuiltForBranch/Base/Fingerprint so UI can show exact ownership & staleness.
-  const sameBaseAsPrev = Boolean(existing && existing.doc.baseCommit === baseCommit)
   const existingClean =
     sameComparisonTarget && existing?.doc.cleanPdfPath && fs.existsSync(existing.doc.cleanPdfPath)
       ? existing.doc.cleanPdfPath
@@ -686,7 +832,9 @@ async function buildReviewDocument(
     verifyWithAdvisor: parsed.verifyWithAdvisor,
     lastCompileSummary: sameComparisonTarget ? existing?.doc.lastCompileSummary : undefined,
     recentSnapshots: sameComparisonTarget ? existing?.doc.recentSnapshots : undefined,
-    remoteBinding: existing?.doc.remoteBinding
+    remoteBinding: existing?.doc.remoteBinding,
+    ...(carriedHunkLedger ? { savedHunkStates: carriedHunkLedger } : {}),
+    ...(carriedImageLedger ? { savedImageStates: carriedImageLedger } : {})
   }
 
   writeReviewFileAtomic(reviewFilePath, doc)
@@ -874,7 +1022,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (job.proposal) {
         hunk.latestProposal = job.proposal
       }
-      fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+      writeReviewFileAtomic(existing.path, existing.doc)
       return existing.doc
     }
     const img = (existing.doc.imageChanges ?? []).find((im) => im.imageId === job.hunkId)
@@ -884,7 +1032,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         img.botChatId = job.botChatId
         img.botChatBotId = job.botChatBotId
       }
-      fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+      writeReviewFileAtomic(existing.path, existing.doc)
       return existing.doc
     }
     return existing.doc
@@ -1981,7 +2129,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         isReadOnly: false,
         mainTex: existing.doc.mainTex
       })
-      fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+      writeReviewFileAtomic(existing.path, existing.doc)
       const cleanDoc = toCleanJson(existing.doc)
       orca.panels.post('studio.sessionUpdated', {
         worktreePath: cleanDoc.worktreePath,
@@ -2081,7 +2229,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         isReadOnly: false,
         mainTex: existing.doc.mainTex
       })
-      fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+      writeReviewFileAtomic(existing.path, existing.doc)
       const cleanDoc = toCleanJson(existing.doc)
       orca.panels.post('studio.sessionUpdated', {
         worktreePath: cleanDoc.worktreePath,
@@ -2295,7 +2443,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!res.ok) return { ok: false, error: res.error || '回退快照失败' }
 
       snap.restoredAt = Date.now()
-      fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+      writeReviewFileAtomic(existing.path, existing.doc)
       const rebuilt = await buildReviewDocument(existing.doc.worktreePath, {
         preserveExisting: true,
         targetBranch: existing.doc.branch,
@@ -2350,7 +2498,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const hunk = existing.doc.hunks.find((h) => h.hunkId === hunkId)
     if (hunk?.latestProposal && hunk.latestProposal.jobId === jobId) {
       hunk.latestProposal.discarded = true
-      fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+      writeReviewFileAtomic(existing.path, existing.doc)
       const cleanDoc = toCleanJson(existing.doc)
       orca.panels.post('studio.sessionUpdated', {
         worktreePath: cleanDoc.worktreePath,
@@ -2649,7 +2797,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         isReadOnly: false,
         mainTex: existing.doc.mainTex
       })
-      fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+      writeReviewFileAtomic(existing.path, existing.doc)
       if (recompile && appliedCount > 0) {
         await recompileWorktreePdf(existing.doc, existing.path)
       }
@@ -2917,7 +3065,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         isReadOnly: false,
         mainTex: existing.doc.mainTex
       })
-      fs.writeFileSync(existing.path, JSON.stringify(existing.doc, null, 2), 'utf8')
+      writeReviewFileAtomic(existing.path, existing.doc)
       const cleanDoc = toCleanJson(existing.doc)
       orca.panels.post('studio.sessionUpdated', {
         worktreePath: cleanDoc.worktreePath,
