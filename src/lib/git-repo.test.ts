@@ -7,6 +7,7 @@ import { attachMetadataToHunks, parseChangelogMarkdown } from './diff-engine'
 import {
   classifyFile,
   collectAllChanges,
+  findTexImageReferences,
   inspectRepoBranches,
   resolveBaseCommit
 } from './git-repo'
@@ -498,6 +499,64 @@ test('switching comparison baselines preserves all accepted hunk and image decis
     await worker.deactivate()
     if (prevCacheEnv === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
     else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCacheEnv
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('findTexImageReferences scopes strictly to mainTex and its \\input/\\include tree, excluding orphan backup .tex drafts', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-img-refs-test-'))
+  try {
+    fs.mkdirSync(path.join(root, 'source', 'sections'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'source', 'figs'), { recursive: true })
+    fs.writeFileSync(
+      path.join(root, 'source', 'main.tex'),
+      [
+        '\\documentclass{article}',
+        '\\begin{document}',
+        '\\includegraphics[width=\\linewidth]{figs/fig1.pdf}',
+        '\\input{sections/results}',
+        '% \\input{old_backup}',
+        '\\end{document}',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+    fs.writeFileSync(
+      path.join(root, 'source', 'sections', 'results.tex'),
+      '\\includegraphics{figs/fig2.pdf}\n',
+      'utf8'
+    )
+    // Orphan backup draft that ALSO references both figures must be excluded!
+    fs.writeFileSync(
+      path.join(root, 'source', 'old_backup.tex'),
+      [
+        '\\documentclass{article}',
+        '\\begin{document}',
+        '\\includegraphics{figs/fig1.pdf}',
+        '\\includegraphics{figs/fig2.pdf}',
+        '\\end{document}',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+
+    const refs = await findTexImageReferences(
+      root,
+      ['source/figs/fig1.pdf', 'source/figs/fig2.pdf'],
+      'HEAD',
+      false,
+      'source/main.tex'
+    )
+
+    assert.deepEqual(
+      (refs.get('source/figs/fig1.pdf') ?? []).map((r) => `${r.file}:L${r.line}`),
+      ['source/main.tex:L3']
+    )
+    assert.deepEqual(
+      (refs.get('source/figs/fig2.pdf') ?? []).map((r) => `${r.file}:L${r.line}`),
+      ['source/sections/results.tex:L1']
+    )
+  } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

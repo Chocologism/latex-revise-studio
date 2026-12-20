@@ -839,14 +839,98 @@ function fileSha1(absPath: string): string {
 }
 
 /**
- * Scan `.tex` files in the worktree (or a read-only git branch) to find `\includegraphics` citations
+ * Resolve the active LaTeX compile tree starting from `mainTex` by recursively following
+ * uncommented `\input`, `\include`, `\subfile`, and `\import`/`\subimport` statements.
+ * Excludes orphan backup `.tex` drafts (e.g. `old_Main_v2.tex`) that are not part of the manuscript.
+ */
+function selectMainTexCompileTree(
+  texSources: { relPath: string; content: string }[],
+  mainTex?: string
+): { relPath: string; content: string }[] {
+  if (!mainTex?.trim() || texSources.length === 0) return texSources
+  const normPath = (p: string) => p.replace(/\\/g, '/').replace(/^\.\//, '')
+  const mainNorm = normPath(mainTex.trim())
+  const byLower = new Map<string, { relPath: string; content: string }>()
+  for (const s of texSources) {
+    byLower.set(normPath(s.relPath).toLowerCase(), s)
+  }
+
+  const root = byLower.get(mainNorm.toLowerCase())
+  if (!root) return texSources
+
+  const mainDir = path.posix.dirname(normPath(root.relPath))
+  const ordered: { relPath: string; content: string }[] = []
+  const visited = new Set<string>()
+  const queue: { relPath: string; content: string }[] = [root]
+  visited.add(normPath(root.relPath).toLowerCase())
+
+  const inputRe = /\\(?:input|include|subfile)\s*\{([^}]+)\}/g
+  const importRe = /\\(?:sub)?import\*?\s*\{([^}]+)\}\s*\{([^}]+)\}/g
+
+  const tryEnqueue = (candidate: string) => {
+    const cleaned = normPath(candidate).replace(/^\/+/, '')
+    if (!cleaned) return
+    const variants = cleaned.toLowerCase().endsWith('.tex') ? [cleaned] : [`${cleaned}.tex`, cleaned]
+    for (const v of variants) {
+      const hit = byLower.get(v.toLowerCase())
+      if (hit) {
+        const key = normPath(hit.relPath).toLowerCase()
+        if (!visited.has(key)) {
+          visited.add(key)
+          queue.push(hit)
+        }
+        return
+      }
+    }
+  }
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!
+    ordered.push(cur)
+    const curDir = path.posix.dirname(normPath(cur.relPath))
+    const lines = cur.content.replace(/\r\n/g, '\n').split('\n')
+    for (const line of lines) {
+      if (/^\s*%/.test(line)) continue
+      const uncommented = line.replace(/(?<!\\)%.*$/, '')
+      if (!uncommented.includes('\\')) continue
+
+      inputRe.lastIndex = 0
+      let m: RegExpExecArray | null
+      while ((m = inputRe.exec(uncommented)) !== null) {
+        const ref = m[1].trim()
+        if (!ref) continue
+        if (curDir !== '.') tryEnqueue(path.posix.join(curDir, ref))
+        if (mainDir !== '.' && mainDir !== curDir) tryEnqueue(path.posix.join(mainDir, ref))
+        tryEnqueue(ref)
+      }
+
+      importRe.lastIndex = 0
+      while ((m = importRe.exec(uncommented)) !== null) {
+        const dirPart = m[1].trim()
+        const filePart = m[2].trim()
+        if (!filePart) continue
+        const joined = path.posix.join(dirPart, filePart)
+        if (curDir !== '.') tryEnqueue(path.posix.join(curDir, joined))
+        if (mainDir !== '.' && mainDir !== curDir) tryEnqueue(path.posix.join(mainDir, joined))
+        tryEnqueue(joined)
+      }
+    }
+  }
+
+  return ordered
+}
+
+/**
+ * Scan the active manuscript `.tex` tree (`mainTex` + its `\input`/`\include` subfiles)
+ * in the worktree (or a read-only git branch) to find `\includegraphics` citations
  * pointing to each changed image file.
  */
 export async function findTexImageReferences(
   cwd: string,
   imageFiles: string[],
   targetRef: string,
-  isReadOnly: boolean
+  isReadOnly: boolean,
+  mainTex?: string
 ): Promise<Map<string, TexImageRef[]>> {
   const result = new Map<string, TexImageRef[]>()
   for (const img of imageFiles) result.set(img, [])
@@ -906,6 +990,9 @@ export async function findTexImageReferences(
     walk(cwd, 0)
   }
 
+  const resolvedMainTex = mainTex || (!isReadOnly ? detectMainTexInDir(cwd) : undefined)
+  const scanSources = selectMainTexCompileTree(texSources, resolvedMainTex)
+
   const normalizedTargets = imageFiles.map((file) => {
     const norm = file.replace(/\\/g, '/')
     const noExt = norm.replace(/\.[^/.]+$/, '')
@@ -916,7 +1003,7 @@ export async function findTexImageReferences(
 
   const includeRe = /\\includegraphics(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}/g
 
-  for (const src of texSources) {
+  for (const src of scanSources) {
     const lines = src.content.replace(/\r\n/g, '\n').split('\n')
     for (let idx = 0; idx < lines.length; idx += 1) {
       const lineText = lines[idx]
@@ -1102,7 +1189,8 @@ export async function collectAllChanges(opts: {
     cwd,
     imageRecords.map((r) => r.file),
     targetRef,
-    isReadOnly
+    isReadOnly,
+    mainTex
   )
 
   const imageChanges: ReviewImageChange[] = []
