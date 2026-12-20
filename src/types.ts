@@ -136,6 +136,8 @@ export type ProposalCandidate = {
   runner: ConcreteRunnerMode
   structuralMode: boolean
   proposedText: string
+  /** Hash of the hunk text this proposal was generated against; blocks applying stale proposals after external edits */
+  baseTextHash?: string
   rationale: string
   warnings: string[]
   createdAt: number
@@ -153,6 +155,8 @@ export type RefinementJob = {
   comment: string
   runner: ConcreteRunnerMode
   structuralMode: boolean
+  /** Hash of the hunk text when this job was enqueued (guards against stale proposal apply) */
+  baseTextHash?: string
   status: RefinementJobStatus
   createdAt: number
   startedAt?: number

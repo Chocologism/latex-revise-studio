@@ -9,6 +9,7 @@ import {
   attachMetadataToHunks,
   attachMetadataToImageChanges,
   computeWordDiff,
+  hashText,
   mergeGitProvenance,
   mergeParsedChangelogs,
   naturalCompareNames,
@@ -1021,7 +1022,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   const syncJobIntoReviewDoc = (job: RefinementJob): ReviewDocument | null => {
     const existing = readExistingReviewFile(job.worktreePath)
     if (!existing) return null
-    const hunk = existing.doc.hunks.find((h) => h.hunkId === job.hunkId)
+    const hunk =
+      (job.baseTextHash
+        ? existing.doc.hunks.find(
+            (h) =>
+              h.file === job.file &&
+              hashText(h.status === 'reverted' ? h.oldText : h.newText) === job.baseTextHash
+          )
+        : undefined) ??
+      existing.doc.hunks.find((h) => h.hunkId === job.hunkId && (!job.file || h.file === job.file))
     if (hunk) {
       hunk.latestJobId = job.jobId
       if (job.botChatId) {
@@ -1029,7 +1038,20 @@ export default function activate(orca: OrcaWorkerApi): void {
         hunk.botChatBotId = job.botChatBotId
       }
       if (job.proposal) {
-        hunk.latestProposal = job.proposal
+        const curHash = hashText(hunk.status === 'reverted' ? hunk.oldText : hunk.newText)
+        const isStale = Boolean(
+          !job.proposal.structuralMode &&
+            job.proposal.baseTextHash &&
+            job.proposal.baseTextHash !== curHash
+        )
+        if (isStale) {
+          job.proposal.discarded = true
+          if (!job.proposal.warnings.some((w) => w.includes('已失效'))) {
+            job.proposal.warnings.push('该改动块在 Bot 处理期间已被外部修改，旧提案已自动失效，请基于最新版本重新发起。')
+          }
+        } else {
+          hunk.latestProposal = job.proposal
+        }
       }
       writeReviewFileAtomic(existing.path, existing.doc)
       return existing.doc
@@ -2694,16 +2716,28 @@ export default function activate(orca: OrcaWorkerApi): void {
       return Boolean(p && !p.appliedAt && !p.discarded && !p.structuralMode && p.proposedText)
     })
 
-    // Group patches by file for safe bottom-to-top atomic application
+    // Group patches by file for safe bottom-to-top atomic application;
+    // hard-block any stale proposal whose source block changed externally.
     const byFile = new Map<string, { hunk: ReviewHunk; patch: HunkPatch }[]>()
+    const staleSkipped: { hunkId: string; reason: string }[] = []
     for (const h of targets) {
+      const expectedText = h.status === 'reverted' ? h.oldText : h.newText
+      const prop = h.latestProposal!
+      if (prop.baseTextHash && prop.baseTextHash !== hashText(expectedText)) {
+        prop.discarded = true
+        staleSkipped.push({
+          hunkId: h.hunkId,
+          reason: '该改动块在生成提案后已被外部修改，旧提案已自动失效并拦截，请重新发起精修'
+        })
+        continue
+      }
       const list = byFile.get(h.file) ?? []
       list.push({
         hunk: h,
         patch: {
           hunkId: h.hunkId,
-          expectedText: h.status === 'reverted' ? h.oldText : h.newText,
-          replacementText: h.latestProposal!.proposedText,
+          expectedText,
+          replacementText: prop.proposedText,
           hintLine: h.newStart,
           contextBefore: h.contextBefore,
           contextAfter: h.contextAfter,
@@ -2715,7 +2749,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     return await withWriteLock(existing.doc.worktreePath, async () => {
       let appliedCount = 0
-      const skipped: { hunkId: string; reason: string }[] = []
+      const skipped: { hunkId: string; reason: string }[] = [...staleSkipped]
 
       for (const [relFile, items] of byFile.entries()) {
         const absFile = path.join(existing.doc.worktreePath, relFile)

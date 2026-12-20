@@ -1300,6 +1300,22 @@ export function attachMetadataToHunks(
           ? 'studio-ai'
           : 'free-edit'
 
+    // Auto-invalidate any pending (unapplied, non-structural) proposal if the underlying hunk
+    // changed externally so a stale proposal can NEVER overwrite newer worktree edits.
+    const rawPrevProposal = prev?.latestProposal
+    const proposalIsPending = Boolean(
+      rawPrevProposal &&
+        !rawPrevProposal.appliedAt &&
+        !rawPrevProposal.discarded &&
+        !rawPrevProposal.structuralMode
+    )
+    const proposalIsStale = Boolean(
+      proposalIsPending &&
+        (contentChangedFromPrev ||
+          (rawPrevProposal?.baseTextHash && rawPrevProposal.baseTextHash !== hashText(raw.newText)))
+    )
+    const carriedProposal = proposalIsStale ? undefined : rawPrevProposal
+
     return {
       hunkId,
       file: raw.file,
@@ -1317,7 +1333,7 @@ export function attachMetadataToHunks(
       needsDecision: feedbackItems.some((f) => f.needsDecision),
       draftComment: prev?.draftComment ?? '',
       latestJobId: prev?.latestJobId,
-      latestProposal: prev?.latestProposal,
+      latestProposal: carriedProposal,
       botChatId: prev?.botChatId,
       botChatBotId: prev?.botChatBotId,
       pdfPageHint: prev?.pdfPageHint,

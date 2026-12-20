@@ -14,6 +14,7 @@ import type {
   ReviewHunk,
   ReviewImageChange
 } from '../types'
+import { hashText } from './diff-engine'
 import { getBranchProposalsDir } from './storage-paths'
 
 const execFileAsync = promisify(execFile)
@@ -920,6 +921,9 @@ export class ParallelRefinementScheduler {
     structuralMode = false
   ): RefinementJob {
     const jobId = `job_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`
+    const baseTextHash = !structuralMode
+      ? hashText(hunk.status === 'reverted' ? hunk.oldText : hunk.newText)
+      : undefined
     const job: RefinementJob = {
       jobId,
       worktreePath: doc.worktreePath,
@@ -928,6 +932,7 @@ export class ParallelRefinementScheduler {
       comment,
       runner: config.runnerMode,
       structuralMode,
+      ...(baseTextHash ? { baseTextHash } : {}),
       status: 'queued',
       createdAt: Date.now()
     }
@@ -1736,6 +1741,7 @@ export class ParallelRefinementScheduler {
       runner: job.runner,
       structuralMode: job.structuralMode,
       proposedText,
+      ...(job.baseTextHash ? { baseTextHash: job.baseTextHash } : {}),
       rationale: typeof obj.rationale === 'string' ? obj.rationale : '已完成精修。',
       warnings: Array.isArray(obj.warnings)
         ? obj.warnings.filter((w): w is string => typeof w === 'string')

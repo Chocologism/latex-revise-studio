@@ -3,6 +3,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { hashText } from './lib/diff-engine'
 import { sanitizeCheckpointBranchSlug, suggestNextRoundBranchName } from './lib/git-repo'
 import {
   buildGlobalOrBatchPrompt,
@@ -999,6 +1000,126 @@ test('studio.finishRound merges round into main, tags archive, and creates a cle
     assert.ok(fs.readFileSync(path.join(repo, 'source', 'main.tex'), 'utf8').includes('Final R1 wording here.'))
     const tagList = execFileSync('git', ['-C', repo, 'tag', '-l', 'revise-round/*'], { encoding: 'utf8' }).trim()
     assert.equal(tagList, 'revise-round/revise-R1-final')
+  } finally {
+    await worker.deactivate()
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('stale proposals are auto-invalidated on external edits and hard-blocked in studio.applyProposals', async () => {
+  const { root, wt } = createSyntheticWorktree()
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  const testCache = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = testCache
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    const opened = await worker.request('studio.openReview', { worktreePath: wt })
+    const sessionPath = opened.reviewFilePath
+    const origBlock = opened.document.hunks[0].newText
+    assert.equal(origBlock, 'Improved academic wording here.')
+
+    // 1. Attach an unapplied proposal bound to origBlock, then simulate an external edit on disk
+    const doc1 = JSON.parse(fs.readFileSync(sessionPath, 'utf8')) as ReviewDocument
+    doc1.hunks[0].latestProposal = {
+      jobId: 'job_stale_1',
+      hunkId: 'H01',
+      comment: 'Old tweak',
+      runner: 'orca-bot',
+      structuralMode: false,
+      proposedText: 'STALE OVERWRITE THAT MUST NOT LAND.',
+      baseTextHash: hashText(origBlock),
+      rationale: 'old',
+      warnings: [],
+      createdAt: Date.now()
+    }
+    fs.writeFileSync(sessionPath, JSON.stringify(doc1, null, 2), 'utf8')
+
+    // External edit updates the block on disk (e.g. from group chat Bot)
+    const externalBlock = 'Clean group-chat authoritative update.'
+    fs.writeFileSync(
+      path.join(wt, 'source', 'main.tex'),
+      ['\\documentclass{article}', '\\begin{document}', externalBlock, '\\end{document}', ''].join('\n'),
+      'utf8'
+    )
+
+    // Refresh MUST auto-invalidate the stale pending proposal so it disappears from UI
+    const refreshed = await worker.request('studio.refreshSession', {
+      worktreePath: wt,
+      preserveDecisions: true
+    })
+    assert.equal(refreshed.document.hunks[0].newText, externalBlock)
+    assert.equal(refreshed.document.hunks[0].latestProposal, undefined)
+
+    // 2. Defense-in-depth: even if a stale proposal with mismatched baseTextHash reaches studio.applyProposals,
+    // it MUST be hard-blocked and NEVER overwrite the newer file on disk!
+    const doc2 = JSON.parse(fs.readFileSync(sessionPath, 'utf8')) as ReviewDocument
+    doc2.hunks[0].latestProposal = {
+      jobId: 'job_stale_2',
+      hunkId: 'H01',
+      comment: 'Old tweak 2',
+      runner: 'orca-bot',
+      structuralMode: false,
+      proposedText: 'STALE OVERWRITE 2.',
+      baseTextHash: hashText(origBlock),
+      rationale: 'stale',
+      warnings: [],
+      createdAt: Date.now()
+    }
+    fs.writeFileSync(sessionPath, JSON.stringify(doc2, null, 2), 'utf8')
+
+    const blocked = await worker.request('studio.applyProposals', {
+      worktreePath: wt,
+      hunkIds: ['H01'],
+      recompile: false
+    })
+    assert.equal(blocked.ok, true)
+    assert.equal(blocked.appliedCount, 0)
+    assert.equal(blocked.skipped.length, 1)
+    assert.ok(blocked.skipped[0].reason.includes('失效'))
+    assert.ok(fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8').includes(externalBlock))
+
+    // 3. Valid fresh proposal (matching current baseTextHash) still applies cleanly!
+    const doc3 = JSON.parse(fs.readFileSync(sessionPath, 'utf8')) as ReviewDocument
+    doc3.hunks[0].latestProposal = {
+      jobId: 'job_fresh_3',
+      hunkId: 'H01',
+      comment: 'Fresh polish',
+      runner: 'orca-bot',
+      structuralMode: false,
+      proposedText: 'Clean group-chat authoritative update (polished).',
+      baseTextHash: hashText(externalBlock),
+      rationale: 'fresh',
+      warnings: [],
+      createdAt: Date.now()
+    }
+    fs.writeFileSync(sessionPath, JSON.stringify(doc3, null, 2), 'utf8')
+
+    const applied = await worker.request('studio.applyProposals', {
+      worktreePath: wt,
+      hunkIds: ['H01'],
+      recompile: false
+    })
+    assert.equal(applied.ok, true)
+    assert.equal(applied.appliedCount, 1)
+    assert.ok(
+      fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8').includes('Clean group-chat authoritative update (polished).')
+    )
   } finally {
     await worker.deactivate()
     if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
