@@ -560,3 +560,148 @@ test('findTexImageReferences scopes strictly to mainTex and its \\input/\\includ
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('inserting new hunks above or on blank-line context never steals acceptedText from shifted or unrelated paragraphs', () => {
+  const parsed = parseChangelogMarkdown('')
+  // Previous view on same baseCommit had 2 accepted hunks at oldStart 407 and 448,
+  // plus a ledger-only accepted abstract hunk at line 112 whose contextBefore is a blank line "\n".
+  const first = attachMetadataToHunks(
+    [
+      {
+        file: 'source/main.tex',
+        oldStart: 407,
+        oldLines: 1,
+        newStart: 407,
+        newLines: 1,
+        oldText: 'Old likelihood sentence.',
+        newText: 'Accepted likelihood sentence.',
+        contextBefore: '\\section{Methods}\nSome preceding method text.',
+        contextAfter: ''
+      },
+      {
+        file: 'source/main.tex',
+        oldStart: 448,
+        oldLines: 1,
+        newStart: 448,
+        newLines: 1,
+        oldText: 'Old figure caption.',
+        newText: 'Accepted figure caption.',
+        contextBefore: '\\begin{figure}\n\\centering',
+        contextAfter: ''
+      }
+    ],
+    parsed
+  )
+  first.hunks[0].status = 'accepted'
+  first.hunks[0].acceptedText = first.hunks[0].newText
+  first.hunks[1].status = 'accepted'
+  first.hunks[1].acceptedText = first.hunks[1].newText
+
+  const prevMap = new Map<string, (typeof first.hunks)[number]>()
+  // Hydrate ledger-only abstract hunk (hunkId: '', contextBefore: '\n')
+  prevMap.set('source/main.tex::\\abstract{Accepted abstract text.}', {
+    ...first.hunks[0],
+    hunkId: '',
+    oldStart: 0,
+    oldLines: 0,
+    newStart: 112,
+    newLines: 1,
+    oldText: '',
+    newText: '\\abstract{Accepted abstract text.}',
+    contextBefore: '\n',
+    status: 'accepted',
+    acceptedText: '\\abstract{Accepted abstract text.}'
+  })
+  for (const h of first.hunks) {
+    prevMap.set(`${h.file}::${h.newText}`, h)
+    prevMap.set(h.hunkId, h)
+  }
+
+  // Now insert 2 new author/affil hunks above (shifting H01/H02 -> H03/H04), edit oldStart 407 slightly,
+  // and add a new correspondence hunk at oldStart 648 ALSO preceded by blank-line context "\n".
+  const next = attachMetadataToHunks(
+    [
+      {
+        file: 'source/main.tex',
+        oldStart: 95,
+        oldLines: 1,
+        newStart: 95,
+        newLines: 5,
+        oldText: '\\author{A}',
+        newText: '\\author{A, B, C}',
+        contextBefore: '\\title{Paper}',
+        contextAfter: ''
+      },
+      {
+        file: 'source/main.tex',
+        oldStart: 105,
+        oldLines: 0,
+        newStart: 109,
+        newLines: 4,
+        oldText: '',
+        newText: '\\affil{Institute}',
+        contextBefore: '\\author{A, B, C}',
+        contextAfter: ''
+      },
+      {
+        file: 'source/main.tex',
+        oldStart: 407,
+        oldLines: 1,
+        newStart: 415,
+        newLines: 1,
+        oldText: 'Old likelihood sentence.',
+        newText: 'Accepted likelihood sentence, refined.',
+        contextBefore: '\\section{Methods}\nSome preceding method text.',
+        contextAfter: ''
+      },
+      {
+        file: 'source/main.tex',
+        oldStart: 448,
+        oldLines: 1,
+        newStart: 456,
+        newLines: 1,
+        oldText: 'Old figure caption.',
+        newText: 'Accepted figure caption.',
+        contextBefore: '\\begin{figure}\n\\centering',
+        contextAfter: ''
+      },
+      {
+        file: 'source/main.tex',
+        oldStart: 648,
+        oldLines: 1,
+        newStart: 656,
+        newLines: 1,
+        oldText: '\\paragraph{Correspondence:} Old',
+        newText: '\\paragraph{Correspondence:} New',
+        contextBefore: '\n',
+        contextAfter: ''
+      }
+    ],
+    parsed,
+    prevMap,
+    { sameBaseCommit: true }
+  )
+
+  const [hAuthor, hAffil, hMethods, hCaption, hCorresp] = next.hunks
+  // Brand-new hunks must NEVER inherit acceptedText or reopenedAfterEdit from unrelated paragraphs!
+  assert.equal(hAuthor.status, 'pending')
+  assert.equal(hAuthor.reopenedAfterEdit, undefined)
+  assert.equal(hAuthor.acceptedText, undefined)
+
+  assert.equal(hAffil.status, 'pending')
+  assert.equal(hAffil.reopenedAfterEdit, undefined)
+  assert.equal(hAffil.acceptedText, undefined)
+
+  assert.equal(hCorresp.status, 'pending')
+  assert.equal(hCorresp.reopenedAfterEdit, undefined)
+  assert.equal(hCorresp.acceptedText, undefined)
+
+  // Genuinely edited Methods hunk (shifted from H01 -> H03) MUST reopen cleanly with its OWN acceptedText!
+  assert.equal(hMethods.status, 'pending')
+  assert.equal(hMethods.reopenedAfterEdit, true)
+  assert.equal(hMethods.acceptedText, 'Accepted likelihood sentence.')
+
+  // Untouched Caption hunk (shifted from H02 -> H04) MUST remain accepted!
+  assert.equal(hCaption.status, 'accepted')
+  assert.equal(hCaption.reopenedAfterEdit, undefined)
+})

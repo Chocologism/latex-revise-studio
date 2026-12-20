@@ -1011,6 +1011,129 @@ function appliedAiNotesToFeedback(notes?: AppliedAiNote[]): FeedbackMeta[] {
   }))
 }
 
+function hasMeaningfulContext(ctx?: string): boolean {
+  return Boolean(ctx && ctx.trim().length >= 16)
+}
+
+/**
+ * Match each newly parsed diff hunk against previous review state using a strict two-pass
+ * exclusive matcher:
+ * 1. Pass 1 claims all exact revised-content hits (`file + newText`) so shifting hunk indices
+ *    (when new edits are inserted above) can NEVER steal an already-matched hunk's state.
+ * 2. Pass 2 matches remaining edited hunks ONLY against unclaimed previous hunks by genuine
+ *    anchor proximity (`oldStart` on identical base commit, or non-whitespace `contextBefore`
+ *    with >= 16 chars plus line proximity) — NEVER blindly by positional `hunkId` and NEVER on
+ *    blank-line / whitespace-only context like `"\n"`.
+ */
+function matchPreviousHunks(
+  rawHunks: RawDiffHunk[],
+  previousHunks: Map<string, ReviewHunk> | undefined,
+  sameBaseCommit: boolean
+): (ReviewHunk | undefined)[] {
+  const matched: (ReviewHunk | undefined)[] = new Array(rawHunks.length).fill(undefined)
+  if (!previousHunks || previousHunks.size === 0 || rawHunks.length === 0) return matched
+
+  // Deduplicate candidate objects (callers may store the same ReviewHunk under both content key & hunkId)
+  const uniquePrevs: ReviewHunk[] = []
+  const seenObj = new Set<ReviewHunk>()
+  for (const cand of previousHunks.values()) {
+    if (!seenObj.has(cand)) {
+      seenObj.add(cand)
+      uniquePrevs.push(cand)
+    }
+  }
+  // Prefer entries from the active previous view (`hunkId !== ''`) over ledger-only hydrated entries (`hunkId === ''`)
+  uniquePrevs.sort((a, b) => Number(Boolean(b.hunkId)) - Number(Boolean(a.hunkId)))
+
+  const claimed = new Set<ReviewHunk>()
+
+  // Pass 1: Exact content match (`file` + `newText`), claiming each previous hunk at most once
+  for (let i = 0; i < rawHunks.length; i += 1) {
+    const raw = rawHunks[i]
+    const direct = previousHunks.get(`${raw.file}::${raw.newText}`)
+    if (direct && !claimed.has(direct) && direct.file === raw.file && direct.newText === raw.newText) {
+      matched[i] = direct
+      claimed.add(direct)
+      continue
+    }
+    let bestExact: ReviewHunk | undefined
+    let bestDist = Number.POSITIVE_INFINITY
+    for (const cand of uniquePrevs) {
+      if (claimed.has(cand)) continue
+      if (cand.file !== raw.file || cand.newText !== raw.newText) continue
+      const dist = Math.abs(cand.newStart - raw.newStart)
+      if (dist < bestDist) {
+        bestDist = dist
+        bestExact = cand
+      }
+    }
+    if (bestExact) {
+      matched[i] = bestExact
+      claimed.add(bestExact)
+    }
+  }
+
+  // Pass 2: Genuine anchor match for edited hunks whose text changed since last review
+  for (let i = 0; i < rawHunks.length; i += 1) {
+    if (matched[i]) continue
+    const raw = rawHunks[i]
+    let best: ReviewHunk | undefined
+    let bestScore = Number.POSITIVE_INFINITY
+
+    for (const cand of uniquePrevs) {
+      if (claimed.has(cand) || cand.file !== raw.file) continue
+
+      if (sameBaseCommit) {
+        // Ignore ledger-only entries hydrated from other baselines (`hunkId === ''`) for fuzzy matching
+        if (!cand.hunkId) continue
+
+        if (raw.oldLines > 0 && cand.oldLines > 0) {
+          const dOld = Math.abs(cand.oldStart - raw.oldStart)
+          if (dOld <= 3 && dOld < bestScore) {
+            bestScore = dOld
+            best = cand
+            continue
+          }
+        } else if (raw.oldLines === 0 && cand.oldLines === 0 && cand.oldStart > 0) {
+          const dOld = Math.abs(cand.oldStart - raw.oldStart)
+          if (dOld <= 2 && dOld < bestScore) {
+            bestScore = dOld
+            best = cand
+            continue
+          }
+        }
+
+        if (hasMeaningfulContext(raw.contextBefore) && cand.contextBefore === raw.contextBefore) {
+          const dNew = Math.abs(cand.newStart - raw.newStart)
+          if (dNew <= 40) {
+            const score = 10 + dNew
+            if (score < bestScore) {
+              bestScore = score
+              best = cand
+            }
+          }
+        }
+      } else if (
+        raw.newLines > 0 &&
+        cand.newLines > 0 &&
+        cand.newStart === raw.newStart &&
+        hasMeaningfulContext(raw.contextBefore) &&
+        cand.contextBefore === raw.contextBefore
+      ) {
+        best = cand
+        break
+      }
+    }
+
+    if (best) {
+      matched[i] = best
+      claimed.add(best)
+    }
+  }
+
+  return matched
+}
+
 export function attachMetadataToHunks(
   rawHunks: RawDiffHunk[],
   parsed: ParsedChangelog,
@@ -1020,6 +1143,7 @@ export function attachMetadataToHunks(
   const sameBaseCommit = opts?.sameBaseCommit !== false
   const matchedDecisionIds = new Set<string>()
   const deltaItems = parsed.deltaItems ?? []
+  const matchedPrevList = matchPreviousHunks(rawHunks, previousHunks, sameBaseCommit)
 
   const hunks: ReviewHunk[] = rawHunks.map((raw, idx) => {
     const hunkId = `H${String(idx + 1).padStart(2, '0')}`
@@ -1122,40 +1246,11 @@ export function attachMetadataToHunks(
       })
     }
 
-    // Preserve previous user review state; if a previously accepted hunk was edited externally,
-    // automatically reopen it as `pending` with `reopenedAfterEdit: true` so no change slips by.
-    // When switching comparison baselines (`sameBaseCommit === false`), NEVER match by positional
-    // `hunkId` or `oldStart` (which change when the baseline changes) — match only by exact revised
-    // content or identical worktree anchor (`newStart` + `contextBefore`).
+    // Preserve previous user review state via the strict two-pass exclusive matcher above;
+    // if a previously accepted hunk was edited externally, reopen it cleanly with its exact
+    // prior `acceptedText` without ever stealing unrelated hunks or matching blank-line context.
     const contentHash = hashText(`${raw.file}\0${raw.oldText}\0${raw.newText}`)
-    const exactPrev = previousHunks?.get(`${raw.file}::${raw.newText}`)
-    const idPrev = sameBaseCommit && !exactPrev ? previousHunks?.get(hunkId) : undefined
-    const sameFileIdPrev = idPrev && idPrev.file === raw.file ? idPrev : undefined
-    let prev = exactPrev ?? sameFileIdPrev
-    if (!prev && previousHunks) {
-      // Fall back to nearby anchor match in the same file (handles inserted hunks shifting hunkIds)
-      for (const cand of previousHunks.values()) {
-        if (cand.file !== raw.file) continue
-        if (sameBaseCommit) {
-          if (
-            (raw.oldLines > 0 && cand.oldLines > 0 && Math.abs(cand.oldStart - raw.oldStart) <= 3) ||
-            (raw.contextBefore && cand.contextBefore === raw.contextBefore)
-          ) {
-            prev = cand
-            break
-          }
-        } else if (
-          raw.newLines > 0 &&
-          cand.newLines > 0 &&
-          cand.newStart === raw.newStart &&
-          raw.contextBefore &&
-          cand.contextBefore === raw.contextBefore
-        ) {
-          prev = cand
-          break
-        }
-      }
-    }
+    const prev = matchedPrevList[idx]
 
     const appliedAiNotes = prev?.appliedAiNotes ? [...prev.appliedAiNotes] : undefined
     if (appliedAiNotes && appliedAiNotes.length > 0) {
