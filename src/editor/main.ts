@@ -169,7 +169,7 @@ let syncPreflightBusy = false
 let syncPushBusy = false
 let syncSavingConfig = false
 let syncAllowDelete = false
-let syncMergeAfter = true
+let syncMergeAfter = false
 const syncSelectedFiles = new Set<string>()
 let isGitClosing = false
 let showChangelogModal = false
@@ -3077,6 +3077,7 @@ async function openSyncModal(): Promise<void> {
   if (!currentDoc) return
   showSyncModal = true
   syncPreflight = null
+  syncMergeAfter = false
   syncSelectedFiles.clear()
   renderSyncModal()
   try {
@@ -3181,7 +3182,10 @@ function renderSyncModal(): void {
       const pendingTotal = syncPreflight.pendingHunksCount + syncPreflight.pendingImagesCount
       const pendingWarn =
         pendingTotal > 0
-          ? `<div class="sync-pending-warn">${icon('alert', 13)}${L(`还有 ${syncPreflight.pendingHunksCount} 处文字与 ${syncPreflight.pendingImagesCount} 张图片未标记处理（确认无误仍可推送）。`, `${syncPreflight.pendingHunksCount} text block(s) and ${syncPreflight.pendingImagesCount} figure(s) are still marked pending.`)}</div>`
+          ? `<div class="sync-pending-warn">${icon('alert', 13)}${L(
+              `本分支共有 ${syncPreflight.pendingHunksCount} 处文字与 ${syncPreflight.pendingImagesCount} 张图片尚未采纳——确认推送会上传当前工作树磁盘上的整份文件（含未采纳改动）。如暂不希望上传某些未审完的文件，请在下方取消勾选，或先点「撤回」。`,
+              `${syncPreflight.pendingHunksCount} text block(s) and ${syncPreflight.pendingImagesCount} figure(s) are still pending — pushing uploads the current worktree file on disk (including pending edits). Uncheck unfinished files below or revert them first.`
+            )}</div>`
           : `<div class="sync-pass-note">${icon('check', 13)}${L('推送前线上只读强检通过：无合作者并发改动、无新增未读批注。', 'Pre-push check passed: no concurrent remote edits or unread comments.')}</div>`
 
       const actRows =

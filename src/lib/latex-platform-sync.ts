@@ -418,6 +418,54 @@ function mapLocalToRemotePath(localRel: string, hasSourceSubdir: boolean): strin
   return norm
 }
 
+/**
+ * Resolve the true Git baselines for Online Sync independently of the UI's visual
+ * baseline mode (`last-pass`, historical checkpoint tag, etc.):
+ * - `upstreamCheckBase`: `doc.baseCommit` only when the author explicitly switched
+ *   to `default-branch` to reconcile upstream changes; otherwise `merge-base(defaultBranch, HEAD)`.
+ *   This guarantees viewing `last-pass` NEVER triggers false upstream collaborator blocks!
+ * - `pushDiffBase`: `defaultBranch`'s commit (on revision branches), ensuring EVERY
+ *   file changed across all passes of the round relative to online `defaultBranch` is
+ *   included in the push list — never omitting earlier-pass edits.
+ */
+export async function resolveSyncBaselines(opts: {
+  repoRoot: string
+  doc: ReviewDocument
+  defaultBranch: string
+}): Promise<{ upstreamCheckBase: string; pushDiffBase: string }> {
+  const { repoRoot, doc, defaultBranch } = opts
+  let defaultSha: string | null = null
+  try {
+    const out = (await runGit(repoRoot, ['rev-parse', '--verify', `${defaultBranch}^{commit}`])).trim()
+    if (out) defaultSha = out
+  } catch {
+    defaultSha = null
+  }
+
+  if (doc.branch !== defaultBranch && defaultSha) {
+    let mergeBase: string | null = null
+    try {
+      const mb = (await runGit(doc.worktreePath, ['merge-base', defaultBranch, 'HEAD'])).trim()
+      if (mb) mergeBase = mb
+    } catch {
+      mergeBase = null
+    }
+    const upstreamCheckBase =
+      doc.baseMode === 'default-branch' && doc.baseCommit
+        ? doc.baseCommit
+        : mergeBase || doc.baseCommit
+    return {
+      upstreamCheckBase,
+      pushDiffBase: defaultSha
+    }
+  }
+
+  return {
+    upstreamCheckBase: doc.baseCommit,
+    pushDiffBase: doc.baseCommit
+  }
+}
+
 export async function runRemoteSyncPreflight(opts: {
   orca: OrcaWorkerApi
   doc: ReviewDocument
@@ -510,10 +558,16 @@ export async function runRemoteSyncPreflight(opts: {
     }
   }
 
-  // Detect upstream manuscript changes on defaultBranch ahead of baseCommit
+  const { upstreamCheckBase, pushDiffBase } = await resolveSyncBaselines({
+    repoRoot,
+    doc,
+    defaultBranch
+  })
+
+  // Detect upstream manuscript changes on defaultBranch ahead of the true fork/reconciled baseline
   let upstreamChangedFiles: string[] = []
   try {
-    const out = await runGit(repoRoot, ['diff', '--name-only', doc.baseCommit, defaultBranch])
+    const out = await runGit(repoRoot, ['diff', '--name-only', upstreamCheckBase, defaultBranch])
     upstreamChangedFiles = out
       .split('\n')
       .map((s) => s.trim())
@@ -529,15 +583,44 @@ export async function runRemoteSyncPreflight(opts: {
     if (commentsBefore.get(tid) !== sig) newCommentsCount += 1
   }
 
-  // Build exact incremental action list (current worktree vs baseCommit)
+  // Build exact incremental action list across the whole round (current worktree vs defaultBranch)
   const hasSourceSubdir = fs.existsSync(path.join(repoRoot, 'source'))
   const collected = await collectAllChanges({
     cwd: doc.worktreePath,
-    baseCommit: doc.baseCommit,
+    baseCommit: pushDiffBase,
     targetRef: 'HEAD',
     isReadOnly: false,
     mainTex: doc.mainTex
   })
+
+  // Count pending hunks/images across ALL changes about to be pushed (using both current view
+  // and durable branch ledger so `last-pass` view still flags un-accepted items from earlier passes).
+  const currentHunkStatus = new Map<string, string>()
+  for (const h of doc.hunks) currentHunkStatus.set(`${h.file}::${h.newText}`, h.status)
+  const effectivePendingHunksCount =
+    pushDiffBase === doc.baseCommit
+      ? pendingHunksCount
+      : collected.rawHunks.filter((h) => {
+          const k = `${h.file}::${h.newText}`
+          const status = currentHunkStatus.get(k) ?? doc.savedHunkStates?.[k]?.status ?? 'pending'
+          return status === 'pending'
+        }).length
+
+  const currentImgByFile = new Map((doc.imageChanges ?? []).map((im) => [im.file, im]))
+  const effectivePendingImagesCount =
+    pushDiffBase === doc.baseCommit
+      ? pendingImagesCount
+      : collected.imageChanges.filter((im) => {
+          const cur = currentImgByFile.get(im.file)
+          if (cur && (!im.newFileHash || !cur.newFileHash || cur.newFileHash === im.newFileHash)) {
+            return cur.status === 'pending'
+          }
+          const saved = doc.savedImageStates?.[im.file]
+          if (saved && (!im.newFileHash || !saved.newFileHash || saved.newFileHash === im.newFileHash)) {
+            return saved.status === 'pending'
+          }
+          return true
+        }).length
 
   const actionsMap = new Map<string, RemoteSyncFileAction>()
   for (const h of collected.rawHunks) {
@@ -591,8 +674,8 @@ export async function runRemoteSyncPreflight(opts: {
     pulledFresh,
     upstreamChangedFiles,
     newCommentsCount,
-    pendingHunksCount,
-    pendingImagesCount,
+    pendingHunksCount: effectivePendingHunksCount,
+    pendingImagesCount: effectivePendingImagesCount,
     actions
   }
 }
@@ -628,11 +711,17 @@ export async function executeRemoteSyncPush(opts: {
     }
   }
 
+  const defaultBranch = doc.defaultBranch || 'main'
+  const { pushDiffBase } = await resolveSyncBaselines({
+    repoRoot,
+    doc,
+    defaultBranch
+  })
   const hasSourceSubdir = fs.existsSync(path.join(repoRoot, 'source'))
   const selSet = new Set(selectedFiles)
   const collected = await collectAllChanges({
     cwd: doc.worktreePath,
-    baseCommit: doc.baseCommit,
+    baseCommit: pushDiffBase,
     targetRef: 'HEAD',
     isReadOnly: false,
     mainTex: doc.mainTex

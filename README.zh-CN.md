@@ -123,7 +123,7 @@ orca plugin validate .
 # 检查侧边栏面板场景与宽屏编辑器资源加载
 orca plugin check .
 
-# 运行完整单元测试（13 个测试文件，56 项测试）
+# 运行完整单元测试（13 个测试文件，57 项测试）
 LATEX_REVISE_STUDIO_SKIP_CLI_OPEN=1 orca plugin test .
 
 # 以开发模式挂载到本机 Orca

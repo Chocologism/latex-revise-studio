@@ -874,3 +874,126 @@ test('lossless OT push fails closed without destructive /upload fallback on Sock
     }
   }
 })
+
+test('online sync preflight & push stay anchored to merge-base/main even when UI is viewing last-pass checkpoint', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'latex-revise-lastpass-sync-'))
+  const repo = path.join(root, 'paper')
+  const wt = path.join(root, 'paper-wt-R1')
+  const cookiePath = path.join(root, 'mock.cookie')
+  const projectId = '68f1234567890abcdef12349'
+  const baseTex = '\\documentclass{article}\n\\begin{document}\nPass 0 original text.\n\\end{document}\n'
+  const pass1Tex = '\\documentclass{article}\n\\begin{document}\nPass 1 accepted text.\n\\end{document}\n'
+
+  fs.mkdirSync(path.join(repo, 'source'), { recursive: true })
+  fs.writeFileSync(path.join(repo, 'source', 'main.tex'), baseTex, 'utf8')
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
+
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
+  fs.writeFileSync(path.join(wt, 'source', 'main.tex'), pass1Tex, 'utf8')
+
+  fs.writeFileSync(cookiePath, 'overleaf.sid=lastpass-token-123\n', { mode: 0o600 })
+  fs.chmodSync(cookiePath, 0o600)
+
+  const mockSrv = createMockOverleafServer({
+    projectId,
+    cookieToken: 'lastpass-token-123',
+    dialect: 'classic-joinProjectResponse',
+    initialDocText: baseTex,
+    initialDocVersion: 5
+  })
+  await new Promise<void>((resolve) => mockSrv.server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = mockSrv.server.address() as { port: number }
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    },
+    settings: { botNameOrId: 'Revision Bot', runnerMode: 'orca-bot', maxConcurrency: 3 }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('studio.openReview', { worktreePath: wt })
+    // Accept Pass #1 text change, then checkpoint Pass #1 and switch UI baseline to `last-pass`
+    const acc = await worker.request('studio.setHunkStatus', {
+      worktreePath: wt,
+      hunkId: 'H01',
+      status: 'accepted'
+    })
+    assert.equal(acc.ok, true)
+
+    const cp = await worker.request('studio.checkpointPass', {
+      worktreePath: wt,
+      label: 'Pass 1 done',
+      switchBaseToCheckpoint: true
+    })
+    assert.equal(cp.ok, true)
+    assert.equal(cp.document?.baseMode, 'last-pass')
+
+    // In Pass #2, add a new figure (leave it pending!)
+    fs.mkdirSync(path.join(wt, 'source', 'figs'), { recursive: true })
+    fs.writeFileSync(path.join(wt, 'source', 'figs', 'pass2.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    const ref2 = await worker.request('studio.refreshSession', { worktreePath: wt, preserveDecisions: true })
+    assert.equal(ref2.document.baseMode, 'last-pass')
+    assert.equal(ref2.document.hunks.length, 0)
+    assert.equal(ref2.document.imageChanges?.length, 1)
+
+    await worker.request('studio.saveSyncConfig', {
+      worktreePath: wt,
+      projectUrl: `${baseUrl}/project/${projectId}`,
+      platformUpdate: {
+        id: 'mock-lastpass',
+        kind: 'custom',
+        label: 'Mock LastPass',
+        baseUrl,
+        cookieMode: 'file',
+        cookieFilePath: cookiePath
+      }
+    })
+
+    // Preflight MUST NOT falsely block on Pass #1 commit, MUST include BOTH Pass #1 main.tex
+    // and Pass #2 pass2.png, and MUST accurately report 0 pending hunks + 1 pending image!
+    const pre = await worker.request('studio.remoteSyncPreflight', { worktreePath: wt })
+    assert.equal(pre.ok, true)
+    assert.equal(pre.blocked, false)
+    assert.deepEqual(pre.upstreamChangedFiles, [])
+    assert.deepEqual(
+      pre.actions.map((a) => `${a.action}:${a.remotePath}`).sort(),
+      ['add:figs/pass2.png', 'update:main.tex']
+    )
+    assert.equal(pre.pendingHunksCount, 0)
+    assert.equal(pre.pendingImagesCount, 1)
+
+    // Pushing BOTH files while still in `last-pass` view succeeds cleanly via OT + upload
+    const pushRes = await worker.request('studio.remoteSyncPush', {
+      worktreePath: wt,
+      selectedFiles: ['source/main.tex', 'source/figs/pass2.png'],
+      mergeToMainAfter: false
+    })
+    assert.equal(pushRes.ok, true)
+    assert.equal(pushRes.pushedCount, 2)
+    assert.equal(pushRes.otDocsCount, 1)
+    assert.equal(pushRes.uploadedCount, 1)
+    assert.equal(mockSrv.getState().remoteDocText, pass1Tex)
+  } finally {
+    await worker.deactivate()
+    mockSrv.closeAll()
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
