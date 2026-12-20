@@ -12,7 +12,8 @@ Review every text edit, untracked file, and image/PDF figure change between any 
 
 - **Zero-Config Discovery + Explicit Local Binding**: Automatically discovers LaTeX Git projects and worktrees open in Orca, plus lets you bind any local paper folder or parent scan directory directly from the sidebar. Non-Git folders are detected and can be initialized with a clean Git baseline in one click.
 - **Zero Directory Pollution (Standard OS Cache)**: Sessions, compiled PDFs, AI proposal receipts, and temp caches live strictly inside your OS cache directory (`~/Library/Caches/latex-revise-studio` on macOS, `~/.cache/latex-revise-studio` on Linux, `%LOCALAPPDATA%\latex-revise-studio\Cache` on Windows) — never dirtying your paper folder, cloud sync drives (iCloud/Dropbox/OneDrive), or arXiv submission archives. Built-in auto-pruning, **Open/Clear Cache**, and **Export PDF** controls included.
-- **Zero-Omision Multi-Branch Comparison**: Compare `merge-base(main)`, latest `main`, or any custom Git ref against any branch or worktree. Captures tracked edits, deletions, renames, untracked new files, and external edits live — auto-reopening previously kept blocks if modified externally.
+- **Author-Controlled Pass Checkpoints & Round Closeout**: Bots edit files only and never commit or bump pass/round numbers behind your back. Open **Pass / Round** on the compare bar to **Checkpoint Pass** (commits & tags `revise-pass/<branch>/<N>` and switches to a focused **Current Pass** baseline showing only newer edits while preserving every accepted decision in the durable branch ledger) or **Finish Round** (merges cleanly into `main`, tags `revise-round/<branch>-final`, and optionally spins up a clean next-round worktree like `revise/R2`).
+- **Zero-Omission Multi-Branch Comparison**: Compare **Current Pass** (`last-pass`), `merge-base(main)`, latest `main`, past pass checkpoints, or any custom Git ref against any branch or worktree without ever losing prior accepted decisions across baseline switches. Captures tracked edits, deletions, renames, untracked new files, and external edits live — auto-reopening previously kept blocks if modified externally.
 - **First-Class Figure & Vector PDF Diffs (No PyMuPDF Required)**: Inspect PNG, JPG, SVG, WebP, GIF, and vector PDF figure changes in **Side-by-Side**, **Swipe**, and **Pixel Diff** modes rendered directly via bundled PDF.js and browser Canvas, with `\includegraphics` reference lookup and lossless revert/restore.
 - **Synced Continuous PDF Preview & Auto-Detected TeX Engine**: Built-in offline PDF.js viewer (Original / Diff / Clean) with chunked loading, warm-tint toggle, hunk-to-PDF navigation, **Export PDF**, and automatic `pdflatex` / `xelatex` / `lualatex` engine selection (auto-detects CJK/fontspec and `% !TEX program`).
 - **Optional AI Refinement with Strict Separation of Concerns**: Auto-detects **Orca Bots**, **Claude Code CLI**, or **Codex CLI**, and degrades gracefully to a pure Diff/PDF studio when no AI is configured. Parallel per-hunk proposals stay strictly read-only until applied; manuscript-wide, batch, and figure dispatches auto-capture hidden Git snapshots under `refs/revise-studio/snapshots/*` for one-click lossless rollback.
@@ -59,7 +60,7 @@ Open **Settings → Plugins → Install from GitHub**, enter `Chocologism/latex-
 3. Select a branch and click **Open Wide Studio**.
 4. Review text hunks (`A` keep, `R` revert, `E` inline edit, `C` ask AI) and figure diffs (Side-by-Side / Swipe / Pixel Diff).
 5. Click **Compile PDF** to build Clean + red/blue Diff PDFs (stored cleanly in OS cache; use the toolbar download icon to **Export PDF** anywhere).
-6. Use the comparison bar to **Commit**, **Merge** back into your default branch, or open **Overleaf Sync** to bind any Overleaf / Overleaf CE project URL with encrypted Keyring credentials and pull-before-push protection.
+6. Use the comparison bar to open **Pass / Round** (checkpoint the current refinement pass, or close out & merge into `main` to start the next round), or open **Overleaf Sync** to bind any Overleaf / Overleaf CE project URL with encrypted Keyring credentials and pull-before-push protection.
 
 ---
 
@@ -74,7 +75,8 @@ Open **Settings → Plugins → Install from GitHub**, enter `Chocologism/latex-
 | `C` | Open AI refinement composer (supports `@Bot` mentions) |
 | `⌘↵` / `Ctrl+↵` | Dispatch refinement instruction |
 | `P` | Locate current block in the PDF preview |
-| `Esc` | Close active composer or popover |
+| `G` | Toggle floating global AI command bar |
+| `Esc` | Close active composer, modal, or popover |
 
 ---
 
@@ -134,7 +136,7 @@ orca plugin validate .
 # Run UI scenario and custom editor checks
 orca plugin check .
 
-# Run the full test suite (52 tests across 13 files)
+# Run the full test suite (56 tests across 13 files)
 LATEX_REVISE_STUDIO_SKIP_CLI_OPEN=1 orca plugin test .
 
 # Load locally in Orca dev mode

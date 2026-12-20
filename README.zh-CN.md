@@ -12,7 +12,8 @@
 
 - **零配置自动发现 + 侧边栏显式绑定**：自动识别 Orca 中已打开的 LaTeX Git 项目与工作树，同时在侧边栏直接提供「添加本地目录」（支持系统文件夹选择器或路径粘贴）。若选中尚未初始化的普通 LaTeX 文件夹，提供**一键初始化 Git 基线**引导。
 - **零目录污染（系统标准缓存）**：审阅会话、编译生成的 PDF、AI 提案回执和临时缓存全部归口到系统标准缓存目录（macOS：`~/Library/Caches/latex-revise-studio`；Linux：`~/.cache/latex-revise-studio`；Windows：`%LOCALAPPDATA%\latex-revise-studio\Cache`），绝不向论文目录或上级目录写入临时文件，不触发 iCloud/Dropbox/OneDrive 网盘冲突，也不污染投稿打包。内置过期缓存自动清理、**打开/清理缓存**与 **导出 PDF** 按钮。
-- **任意分支零遗漏对比**：默认对比 `merge-base(main)`，可自由切换最新主分支或任意 Git Tag / Commit，完整覆盖已跟踪改动、删除、重命名、未跟踪新文件及后台实时外部改动；已确认内容被外部改写时自动重新标记待复核。
+- **作者主导的小轮敲定与大轮收尾**：Bot 仅负责编辑工作树文件，禁止私自 `git commit` 或越权递增小轮/大轮号。点击对比栏 **「轮次敲定」** 即可随时 **敲定本小轮**（自动整理提交并打 Git 标签 `revise-pass/<branch>/<N>`，可选切换为「本小轮新增」聚焦视角，后续只显示新小轮增量，历史采纳记录由持久分支台账永久保存），或 **结束本大轮**（安全合入 `main`、打归档标签 `revise-round/<branch>-final` 并一键创建打开下一大轮如 `revise/R2` 的干净工作树）。
+- **任意分支零遗漏对比（切基线不丢进度）**：支持对比「本小轮新增（`last-pass`）」、`merge-base(main)`、最新主分支、历史小轮里程碑或任意 Git Tag / Commit，切换对比基线绝不覆盖或丢失已采纳/已撤回记录；完整覆盖已跟踪改动、删除、重命名、未跟踪新文件及后台实时外部改动，已确认内容被外部改写时自动重新标记待复核。
 - **一等公民图片与矢量 PDF 对比（无需 PyMuPDF）**：对 PNG / JPG / SVG / WebP / GIF 与矢量 PDF 插图提供**并排 / 卷帘 / 像素差异热力图**三种视图，缺 `pymupdf` 时自动由内置 PDF.js + 浏览器 Canvas 完整渲染并计算像素变化占比，同时检出 `.tex` 中 `\includegraphics` 引用位置并支持无损撤回/恢复。
 - **内置离线 PDF 预览与编译引擎自适应**：内置离线 PDF.js 连续滚屏预览（原稿 / 红蓝 Diff / 新稿）、护眼纸色、点击改动块联动定位、**导出 PDF**，以及自动识别 `pdflatex` / `xelatex`（检测到 `ctex`/`xeCJK`/`fontspec` 自动切换）/ `lualatex` 编译引擎。
 - **可选 AI 精修（严格职责分离）**：自动探测 **Orca Bot**、**Claude Code CLI** 或 **Codex CLI**，也可在界面直接切换；本机未配置任何 AI 时自动优雅退化为纯 Diff/PDF 审阅台。后台模板仅传递任务上下文、安全边界与回执契约，绝不干预 Bot 自身技能配置；全局/打包/图片改写前自动保存隐藏 Git 快照（`refs/revise-studio/snapshots/*`），随时一键无损回退。
@@ -59,7 +60,7 @@ orca plugin install Chocologism/latex-revise-studio --approve <fingerprint>
 3. 选中分支并点击 **打开宽屏审阅台**。
 4. 逐块审阅文字改动（`A` 保留、`R` 撤回、`E` 行内编辑、`C` 派发 AI）与图片差异（并排 / 卷帘 / 像素差异）。
 5. 点击 **编译 PDF** 生成 Clean 与红蓝 Diff PDF（自动存入系统缓存，不污染论文目录；随时可点 PDF 工具栏下载图标导出到任意位置）。
-6. 在顶部对比栏完成本地 **提交**、**合入主分支**，或点击 **线上同步** 粘贴任意 Overleaf / 自建 Overleaf CE 项目链接开启先拉后推安全同步。
+6. 在顶部对比栏点击 **轮次敲定** 敲定本小轮里程碑或合入主分支开启下一大轮，或点击 **线上同步** 粘贴任意 Overleaf / 自建 Overleaf CE 项目链接开启先拉后推安全同步。
 
 ---
 
@@ -74,7 +75,8 @@ orca plugin install Chocologism/latex-revise-studio --approve <fingerprint>
 | `C` | 打开 AI 精修意见框（支持 `@Bot` 协作） |
 | `⌘↵` / `Ctrl+↵` | 发送精修或全局指令 |
 | `P` | 在右侧 PDF 中定位当前改动 |
-| `Esc` | 关闭当前输入框或弹层 |
+| `G` | 唤出 / 收起 AI 整篇指令栏 |
+| `Esc` | 关闭当前输入框、弹窗或弹层 |
 
 ---
 
@@ -121,7 +123,7 @@ orca plugin validate .
 # 检查侧边栏面板场景与宽屏编辑器资源加载
 orca plugin check .
 
-# 运行完整单元测试（13 个测试文件，52 项测试）
+# 运行完整单元测试（13 个测试文件，56 项测试）
 LATEX_REVISE_STUDIO_SKIP_CLI_OPEN=1 orca plugin test .
 
 # 以开发模式挂载到本机 Orca

@@ -3,6 +3,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { sanitizeCheckpointBranchSlug, suggestNextRoundBranchName } from './lib/git-repo'
 import {
   buildGlobalOrBatchPrompt,
   buildRefinementPrompt,
@@ -770,4 +771,240 @@ test('resolves per-figure dedicated side chats for @mentioned collaborator Bots 
     )
   )
   assert.ok(prompt2.includes('Reusing this Bot\'s open side chat `collab-img01-open`'))
+})
+
+test('suggestNextRoundBranchName and sanitizeCheckpointBranchSlug handle common branch naming conventions', () => {
+  assert.equal(suggestNextRoundBranchName('revise/R1'), 'revise/R2')
+  assert.equal(suggestNextRoundBranchName('R2'), 'R3')
+  assert.equal(suggestNextRoundBranchName('round-3'), 'round-4')
+  assert.equal(suggestNextRoundBranchName('main'), 'revise/R1')
+  assert.equal(suggestNextRoundBranchName('master'), 'revise/R1')
+  assert.equal(suggestNextRoundBranchName('feat/intro'), 'feat/intro-r2')
+  assert.equal(sanitizeCheckpointBranchSlug('revise/R1'), 'revise-R1')
+  assert.equal(sanitizeCheckpointBranchSlug('feat/fig 4:final'), 'feat-fig-4-final')
+})
+
+test('Bot prompts explicitly prohibit git commit, tags, or autonomous pass/round number bumps', () => {
+  const doc = {
+    schemaVersion: 1,
+    worktreePath: '/tmp/wt',
+    paperSlug: 'demo_paper',
+    round: 'R1',
+    iterationTag: 'R1.1',
+    branch: 'revise/R1',
+    defaultBranch: 'main',
+    baseCommit: 'abc123456789',
+    headCommit: 'def1234',
+    mainTex: 'source/main.tex',
+    cleanPdfPath: null,
+    diffPdfPath: null,
+    changelogPath: null,
+    generatedAt: 1,
+    hunks: [],
+    unmatchedDecisions: [],
+    verifyWithAdvisor: []
+  } as ReviewDocument
+  const hunk = {
+    hunkId: 'H01',
+    file: 'source/main.tex',
+    oldStart: 1,
+    oldLines: 1,
+    newStart: 1,
+    newLines: 1,
+    oldText: 'Old',
+    newText: 'New',
+    contextBefore: '',
+    contextAfter: '',
+    wordDiff: [],
+    status: 'pending',
+    feedbackItems: [],
+    needsDecision: false,
+    draftComment: ''
+  } as ReviewHunk
+
+  const structuralPrompt = buildRefinementPrompt(doc, hunk, 'Adjust wording across sections', '/tmp/p.json', true)
+  assert.ok(structuralPrompt.includes('Do NOT run `git commit`'))
+  assert.ok(structuralPrompt.includes('bump pass/round numbers'))
+
+  const globalPrompt = buildGlobalOrBatchPrompt({
+    doc,
+    instruction: 'Update Figure 4 color palette',
+    selectedHunks: [],
+    selectedImages: [],
+    proposalPath: '/tmp/g.json',
+    kind: 'global'
+  })
+  assert.ok(globalPrompt.includes('Do NOT run `git commit`'))
+  assert.ok(globalPrompt.includes('bump pass/round numbers'))
+})
+
+test('studio.checkpointPass checkpoints worktree, scopes diffs to last-pass, and preserves accepted ledger across baseline switches', async () => {
+  const { root, wt } = createSyntheticWorktree()
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  const testCache = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = testCache
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    const opened = await worker.request('studio.openReview', { worktreePath: wt })
+    assert.equal(opened.document.hunks.length, 1)
+    const acc = await worker.request('studio.setHunkStatus', {
+      worktreePath: wt,
+      hunkId: 'H01',
+      status: 'accepted'
+    })
+    assert.equal(acc.ok, true)
+
+    // Add an uncommitted edit before finalizing pass #1
+    fs.writeFileSync(
+      path.join(wt, 'source', 'notes.tex'),
+      '% extra section\nAdded during pass 1.\n',
+      'utf8'
+    )
+
+    const cp1 = await worker.request('studio.checkpointPass', {
+      worktreePath: wt,
+      label: 'Pass 1 polish',
+      switchBaseToCheckpoint: true
+    })
+    assert.equal(cp1.ok, true)
+    assert.equal(cp1.committedChanges, true)
+    assert.equal(cp1.checkpoint?.passNumber, 1)
+    assert.equal(cp1.checkpoint?.tag, 'revise-pass/revise-R1/1')
+    assert.equal(cp1.document?.baseMode, 'last-pass')
+    assert.equal(cp1.document?.hunks.length, 0)
+    assert.equal(cp1.document?.checkpoints?.length, 1)
+
+    // Worktree must be clean after checkpoint commit
+    const stat = execFileSync('git', ['-C', wt, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
+    assert.equal(stat, '')
+
+    // Make a new edit for pass #2 -> last-pass view must show ONLY this new hunk
+    fs.writeFileSync(
+      path.join(wt, 'source', 'notes.tex'),
+      '% extra section\nAdded during pass 1.\nBrand new pass 2 sentence.\n',
+      'utf8'
+    )
+    const refreshed = await worker.request('studio.refreshSession', {
+      worktreePath: wt,
+      preserveDecisions: true
+    })
+    assert.equal(refreshed.document.baseMode, 'last-pass')
+    assert.equal(refreshed.document.hunks.length, 1)
+    assert.equal(refreshed.document.hunks[0].file, 'source/notes.tex')
+
+    // Switching back to merge-base must preserve H01's accepted decision from pass #1!
+    const fullView = await worker.request('studio.switchComparison', {
+      worktreePath: wt,
+      targetBranch: 'revise/R1',
+      targetWorktreePath: wt,
+      baseMode: 'merge-base'
+    })
+    assert.equal(fullView.ok, true)
+    const mainHunk = fullView.document?.hunks.find((h) => h.file === 'source/main.tex')
+    assert.ok(mainHunk)
+    assert.equal(mainHunk?.status, 'accepted')
+    assert.equal(fullView.document?.checkpoints?.length, 1)
+
+    // Checkpoint again after committing -> clean-tree checkpoint #2 tags HEAD cleanly
+    const cp2 = await worker.request('studio.checkpointPass', {
+      worktreePath: wt,
+      label: 'Pass 2 ready',
+      switchBaseToCheckpoint: true
+    })
+    assert.equal(cp2.ok, true)
+    assert.equal(cp2.checkpoint?.passNumber, 2)
+    assert.equal(cp2.document?.checkpoints?.length, 2)
+
+    const cp3Clean = await worker.request('studio.checkpointPass', {
+      worktreePath: wt,
+      label: 'Clean tag check',
+      switchBaseToCheckpoint: false
+    })
+    assert.equal(cp3Clean.ok, true)
+    assert.equal(cp3Clean.committedChanges, false)
+    assert.equal(cp3Clean.checkpoint?.passNumber, 3)
+  } finally {
+    await worker.deactivate()
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('studio.finishRound merges round into main, tags archive, and creates a clean next-round worktree', async () => {
+  const { root, repo, wt } = createSyntheticWorktree()
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  const testCache = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = testCache
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('studio.openReview', { worktreePath: wt })
+
+    // Guardrail: reject duplicate / invalid next branch BEFORE touching main
+    const bad = await worker.request('studio.finishRound', {
+      worktreePath: wt,
+      createNextRound: true,
+      nextBranchName: 'revise/R1'
+    })
+    assert.equal(bad.ok, false)
+    assert.ok(fs.readFileSync(path.join(repo, 'source', 'main.tex'), 'utf8').includes('Old wording here.'))
+
+    // Leave an uncommitted edit in R1 to verify auto-commit before merge
+    fs.writeFileSync(
+      path.join(wt, 'source', 'main.tex'),
+      ['\\documentclass{article}', '\\begin{document}', 'Final R1 wording here.', '\\end{document}', ''].join('\n'),
+      'utf8'
+    )
+
+    const fin = await worker.request('studio.finishRound', {
+      worktreePath: wt,
+      createNextRound: true,
+      nextBranchName: 'revise/R2',
+      archiveLabel: 'R1 complete'
+    })
+    assert.equal(fin.ok, true)
+    assert.equal(fin.archiveTag, 'revise-round/revise-R1-final')
+    assert.equal(fin.nextBranch, 'revise/R2')
+    assert.ok(fin.nextWorktreePath && fs.existsSync(fin.nextWorktreePath))
+    assert.equal(fin.document?.branch, 'revise/R2')
+    assert.equal(fin.document?.hunks.length, 0)
+
+    // Verify main now has the merged R1 text and the archive tag exists
+    assert.ok(fs.readFileSync(path.join(repo, 'source', 'main.tex'), 'utf8').includes('Final R1 wording here.'))
+    const tagList = execFileSync('git', ['-C', repo, 'tag', '-l', 'revise-round/*'], { encoding: 'utf8' }).trim()
+    assert.equal(tagList, 'revise-round/revise-R1-final')
+  } finally {
+    await worker.deactivate()
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

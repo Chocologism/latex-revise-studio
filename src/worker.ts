@@ -26,6 +26,8 @@ import {
   collectAllChanges,
   collectProvenanceForDiff,
   computeWorktreeFingerprint,
+  createPassCheckpointTag,
+  createRoundArchiveTag,
   createWorktreeForBranch,
   detectMainTexInDir,
   initGitBaselineRepo,
@@ -33,8 +35,10 @@ import {
   inspectRepoBranches,
   isIgnoredArtifact,
   isLikelyLatexDir,
+  listBranchCheckpoints,
   resolveBaseCommit,
-  runGit
+  runGit,
+  suggestNextRoundBranchName
 } from './lib/git-repo'
 import {
   createWorktreeSnapshot,
@@ -97,6 +101,7 @@ import type {
   AvailableBot,
   BaseRefMode,
   BoundLocalFolder,
+  BranchCheckpoint,
   ChangelogBindingRecord,
   ChangelogSourceSummary,
   CommentPdfMark,
@@ -634,13 +639,16 @@ async function buildReviewDocument(
     headCommit = ''
   }
 
+  const checkpoints = await listBranchCheckpoints(gitCwd, targetBranch || defaultBranch)
+
   const resolvedBase = await resolveBaseCommit({
     cwd: gitCwd,
     defaultBranch,
     targetRef: isReadOnly ? targetBranch : 'HEAD',
     baseMode: desiredBaseMode,
     customBaseRef: desiredCustomBase,
-    changelogBaseCommit: parsed.baseCommit
+    changelogBaseCommit: parsed.baseCommit,
+    latestCheckpoint: checkpoints[0] ?? null
   })
   const baseCommit = resolvedBase.baseCommit
   const sameBaseAsPrev = Boolean(existing && sameComparisonTarget && existing.doc.baseCommit === baseCommit)
@@ -832,6 +840,7 @@ async function buildReviewDocument(
     verifyWithAdvisor: parsed.verifyWithAdvisor,
     lastCompileSummary: sameComparisonTarget ? existing?.doc.lastCompileSummary : undefined,
     recentSnapshots: sameComparisonTarget ? existing?.doc.recentSnapshots : undefined,
+    checkpoints,
     remoteBinding: existing?.doc.remoteBinding,
     ...(carriedHunkLedger ? { savedHunkStates: carriedHunkLedger } : {}),
     ...(carriedImageLedger ? { savedImageStates: carriedImageLedger } : {})
@@ -3162,6 +3171,275 @@ export default function activate(orca: OrcaWorkerApi): void {
       return toCleanJson({ ...res, document: cleanDoc })
     })
   })
+
+  orca.panels.handle('studio.checkpointPass', async ({ worktreePath, label, switchBaseToCheckpoint = true }) => {
+    const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+    if (remoteEnv) {
+      const res = await relay.request<{
+        ok: boolean
+        checkpoint?: BranchCheckpoint
+        commit?: string
+        committedChanges?: boolean
+        document?: ReviewDocument
+        summary?: string
+        error?: string
+      }>(
+        remoteEnv,
+        'studio.checkpointPass',
+        {
+          worktreePath,
+          ...(label?.trim() ? { label: label.trim() } : {}),
+          switchBaseToCheckpoint
+        },
+        35_000
+      )
+      if (res.document) {
+        try {
+          const mirrorPath = getReviewFilePath(res.document.repoRoot || res.document.worktreePath, res.document.branch, {
+            isReadOnly: res.document.isReadOnly
+          })
+          writeReviewFileAtomic(mirrorPath, res.document)
+        } catch {
+          // Non-fatal mirror write
+        }
+        orca.panels.post(
+          'studio.sessionUpdated',
+          toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
+        )
+      }
+      return toCleanJson(res)
+    }
+
+    const existing = readSessionFile(worktreePath)
+    if (!existing) return { ok: false, error: '未找到审阅会话文件，请先刷新工作树' }
+    if (existing.doc.isReadOnly) {
+      return { ok: false, error: '只读分支无法敲定小轮，请先创建 Worktree' }
+    }
+
+    return await withWriteLock(existing.doc.worktreePath, async () => {
+      try {
+        const cleanLabel = (label || '').replace(/[\r\n]+/g, ' ').trim()
+        const commitMsg = cleanLabel
+          ? `Revise pass checkpoint (${existing.doc.branch}): ${cleanLabel}`
+          : `Revise pass checkpoint (${existing.doc.branch})`
+        const commitRes = await commitWorktreeChanges(existing.doc.worktreePath, commitMsg)
+        let committedChanges = false
+        if (commitRes.ok) {
+          committedChanges = true
+        } else if (commitRes.error !== 'No uncommitted changes in this worktree') {
+          return { ok: false, error: commitRes.error || '提交当前小轮改动失败' }
+        }
+
+        const checkpoint = await createPassCheckpointTag(
+          existing.doc.worktreePath,
+          existing.doc.branch,
+          'HEAD',
+          cleanLabel || undefined
+        )
+        const nextBaseMode: BaseRefMode = switchBaseToCheckpoint ? 'last-pass' : existing.doc.baseMode
+        const rebuilt = await buildReviewDocument(existing.doc.worktreePath, {
+          preserveExisting: true,
+          targetBranch: existing.doc.branch,
+          baseMode: nextBaseMode,
+          customBaseRef: nextBaseMode === 'custom' ? existing.doc.customBaseRef : undefined,
+          reviewFilePathOverride: existing.path
+        })
+        const cleanDoc = toCleanJson(rebuilt.document)
+        orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+        const summary = committedChanges
+          ? `已敲定小轮 #${checkpoint.passNumber}（提交并标记 ${checkpoint.shortCommit}）`
+          : `已敲定小轮 #${checkpoint.passNumber}（标记当前提交 ${checkpoint.shortCommit}）`
+        return toCleanJson({
+          ok: true,
+          checkpoint,
+          commit: checkpoint.shortCommit,
+          committedChanges,
+          document: cleanDoc,
+          summary
+        })
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    })
+  })
+
+  orca.panels.handle(
+    'studio.finishRound',
+    async ({ worktreePath, createNextRound = true, nextBranchName, archiveLabel }) => {
+      const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+      if (remoteEnv) {
+        const res = await relay.request<{
+          ok: boolean
+          mergedCommit?: string
+          archiveTag?: string
+          nextBranch?: string
+          nextWorktreePath?: string
+          openedNext?: boolean
+          document?: ReviewDocument
+          summary?: string
+          error?: string
+        }>(
+          remoteEnv,
+          'studio.finishRound',
+          {
+            worktreePath,
+            createNextRound,
+            ...(nextBranchName?.trim() ? { nextBranchName: nextBranchName.trim() } : {}),
+            ...(archiveLabel?.trim() ? { archiveLabel: archiveLabel.trim() } : {})
+          },
+          45_000
+        )
+        if (res.ok && res.document) {
+          const mirrorPath = getReviewFilePath(
+            res.document.repoRoot || res.document.worktreePath,
+            res.document.branch,
+            { isReadOnly: res.document.isReadOnly }
+          )
+          try {
+            writeReviewFileAtomic(mirrorPath, res.document)
+          } catch {
+            // Non-fatal mirror write
+          }
+          relay.rememberWorktree(res.document.worktreePath, remoteEnv, [
+            res.document.cleanPdfPath,
+            res.document.diffPdfPath,
+            res.document.originalPdfPath,
+            mirrorPath
+          ])
+          let openedNext = res.openedNext
+          if (createNextRound && res.nextWorktreePath) {
+            openedNext = await openInWideEditor(res.document.worktreePath, mirrorPath)
+          }
+          orca.panels.post(
+            'studio.sessionUpdated',
+            toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
+          )
+          return toCleanJson({ ...res, ...(openedNext !== undefined ? { openedNext } : {}) })
+        }
+        return toCleanJson(res)
+      }
+
+      const existing = readSessionFile(worktreePath)
+      if (!existing) return { ok: false, error: '未找到审阅会话文件，请先刷新工作树' }
+      if (existing.doc.isReadOnly) {
+        return { ok: false, error: '只读分支无法结束大轮，请先创建 Worktree' }
+      }
+
+      const repoRoot = existing.doc.repoRoot || existing.doc.worktreePath
+      const defaultBranch = existing.doc.defaultBranch || 'main'
+      const sourceBranch = existing.doc.branch
+      const resolvedNextBranch = createNextRound
+        ? (nextBranchName || '').trim() || suggestNextRoundBranchName(sourceBranch)
+        : ''
+
+      if (createNextRound) {
+        if (!resolvedNextBranch || resolvedNextBranch === defaultBranch || resolvedNextBranch === sourceBranch) {
+          return {
+            ok: false,
+            error: `下一大轮分支名不能与当前分支（${sourceBranch}）或主分支（${defaultBranch}）重名`
+          }
+        }
+        try {
+          await runGit(repoRoot, ['check-ref-format', '--branch', resolvedNextBranch])
+        } catch {
+          return { ok: false, error: `分支名不合法：${resolvedNextBranch}` }
+        }
+        try {
+          await runGit(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${resolvedNextBranch}`])
+          return {
+            ok: false,
+            error: `分支 ${resolvedNextBranch} 已存在，请换一个新的轮次分支名（例如 ${suggestNextRoundBranchName(resolvedNextBranch)}）`
+          }
+        } catch {
+          // Good: next branch does not exist yet
+        }
+      }
+
+      return await withWriteLock(existing.doc.worktreePath, async () => {
+        try {
+          const cleanLabel = (archiveLabel || '').replace(/[\r\n]+/g, ' ').trim()
+          if (sourceBranch !== defaultBranch) {
+            const mergeRes = await mergeBranchIntoDefault({
+              repoRoot,
+              worktreePath: existing.doc.worktreePath,
+              sourceBranch,
+              defaultBranch,
+              commitDirtyFirst: true,
+              commitMessage: cleanLabel
+                ? `Finish round (${sourceBranch}): ${cleanLabel}`
+                : `Finish round (${sourceBranch})`
+            })
+            if (!mergeRes.ok) {
+              return { ok: false, error: mergeRes.error || `合并 ${sourceBranch} 到 ${defaultBranch} 失败` }
+            }
+          } else {
+            const commitRes = await commitWorktreeChanges(
+              existing.doc.worktreePath,
+              cleanLabel ? `Finish round (${sourceBranch}): ${cleanLabel}` : `Finish round (${sourceBranch})`
+            )
+            if (!commitRes.ok && commitRes.error !== 'No uncommitted changes in this worktree') {
+              return { ok: false, error: commitRes.error || '提交当前分支未保存改动失败' }
+            }
+          }
+
+          const archived = await createRoundArchiveTag(
+            repoRoot,
+            sourceBranch,
+            defaultBranch,
+            cleanLabel || undefined
+          )
+          const mergedShort = archived.commit.slice(0, 7)
+
+          if (createNextRound && resolvedNextBranch) {
+            const created = await createWorktreeForBranch(repoRoot, resolvedNextBranch, {
+              createBranchFrom: defaultBranch
+            })
+            const rebuiltNext = await buildReviewDocument(created.worktreePath, {
+              preserveExisting: true,
+              targetBranch: resolvedNextBranch,
+              baseMode: 'merge-base'
+            })
+            activeReviewFiles.set(path.resolve(rebuiltNext.document.worktreePath), rebuiltNext.reviewFilePath)
+            const cleanNextDoc = toCleanJson(rebuiltNext.document)
+            const openedNext = await openInWideEditor(rebuiltNext.document.worktreePath, rebuiltNext.reviewFilePath)
+            orca.panels.post('studio.sessionUpdated', {
+              worktreePath: cleanNextDoc.worktreePath,
+              document: cleanNextDoc
+            })
+            return toCleanJson({
+              ok: true,
+              mergedCommit: mergedShort,
+              archiveTag: archived.tag,
+              nextBranch: resolvedNextBranch,
+              nextWorktreePath: created.worktreePath,
+              openedNext,
+              document: cleanNextDoc,
+              summary: `已结束 ${sourceBranch}（合入 ${defaultBranch} ${mergedShort}，归档 ${archived.tag}），并开启新大轮 ${resolvedNextBranch}`
+            })
+          }
+
+          const rebuilt = await buildReviewDocument(existing.doc.worktreePath, {
+            preserveExisting: true,
+            targetBranch: existing.doc.branch,
+            baseMode: existing.doc.baseMode,
+            customBaseRef: existing.doc.customBaseRef,
+            reviewFilePathOverride: existing.path
+          })
+          const cleanDoc = toCleanJson(rebuilt.document)
+          orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+          return toCleanJson({
+            ok: true,
+            mergedCommit: mergedShort,
+            archiveTag: archived.tag,
+            document: cleanDoc,
+            summary: `已结束 ${sourceBranch}（合入 ${defaultBranch} ${mergedShort}，归档 ${archived.tag}）`
+          })
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
+      })
+    }
+  )
 
   orca.panels.handle('studio.getSyncConfig', async ({ worktreePath }) => {
     const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)

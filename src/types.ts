@@ -45,7 +45,16 @@ export type CacheStats = {
   fileCount: number
 }
 
-export type BaseRefMode = 'merge-base' | 'default-branch' | 'changelog' | 'custom'
+export type BaseRefMode = 'merge-base' | 'last-pass' | 'default-branch' | 'changelog' | 'custom'
+
+export type BranchCheckpoint = {
+  tag: string
+  passNumber: number
+  commit: string
+  shortCommit: string
+  label: string
+  createdAt: number
+}
 
 export type HunkSourceKind = 'changelog' | 'studio-ai' | 'git-commit' | 'free-edit' | 'untracked'
 
@@ -422,6 +431,8 @@ export type ReviewDocument = {
   remoteBinding?: RemoteProjectBinding | null
   /** Optional branch-bound or repo-standard changelog metadata summary */
   changelogSource?: ChangelogSourceSummary | null
+  /** Git-native pass checkpoints (`refs/tags/revise-pass/<branch>/<n>`) on this branch */
+  checkpoints?: BranchCheckpoint[]
   /** Append/upsert-only per-branch decision ledger preserved across comparison baseline switches */
   savedHunkStates?: Record<string, SavedHunkState>
   savedImageStates?: Record<string, SavedImageState>

@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import { promisify } from 'node:util'
 import type {
   BaseRefMode,
+  BranchCheckpoint,
   NonGitFolderHint,
   OtherFileChange,
   PaperBranchInfo,
@@ -496,6 +497,150 @@ export async function inspectRepoBranches(
   return { repoRoot, defaultBranch, worktrees, branches }
 }
 
+export function sanitizeCheckpointBranchSlug(branchName: string): string {
+  const cleaned = branchName
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+  return cleaned || 'branch'
+}
+
+export function suggestNextRoundBranchName(currentBranch: string): string {
+  const trimmed = currentBranch.trim()
+  if (!trimmed || trimmed === 'main' || trimmed === 'master' || trimmed === 'HEAD') {
+    return 'revise/R1'
+  }
+  const m = /^(.*?)(\d+)$/.exec(trimmed)
+  if (m) {
+    return `${m[1]}${Number(m[2]) + 1}`
+  }
+  return `${trimmed}-r2`
+}
+
+export async function listBranchCheckpoints(
+  cwd: string,
+  branchName: string
+): Promise<BranchCheckpoint[]> {
+  const slug = sanitizeCheckpointBranchSlug(branchName)
+  const prefix = `refs/tags/revise-pass/${slug}`
+  try {
+    const raw = await runGit(
+      cwd,
+      [
+        'for-each-ref',
+        '--format=%(refname:short)%09%(*objectname)%09%(objectname)%09%(creatordate:iso-strict)%09%(contents:subject)',
+        prefix
+      ],
+      8_000
+    )
+    const checkpoints: BranchCheckpoint[] = []
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue
+      const parts = line.split('\t')
+      const [tag, peeled, obj, createdAt = ''] = parts
+      const subject = parts.slice(4).join('\t')
+      const m = new RegExp(`^revise-pass/${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/(\\d+)$`).exec(
+        (tag || '').trim()
+      )
+      if (!m) continue
+      const passNumber = Number(m[1])
+      const commit = (peeled || obj || '').trim()
+      if (!commit) continue
+      checkpoints.push({
+        tag: tag.trim(),
+        passNumber,
+        commit,
+        shortCommit: commit.slice(0, 7),
+        label: subject.trim() || `Pass #${passNumber}`,
+        createdAt: createdAt.trim()
+      })
+    }
+    checkpoints.sort((a, b) => b.passNumber - a.passNumber)
+    return checkpoints
+  } catch {
+    return []
+  }
+}
+
+async function createAnnotatedTagSafe(
+  cwd: string,
+  tagName: string,
+  targetRef: string,
+  message: string
+): Promise<void> {
+  try {
+    await runGit(cwd, ['tag', '-a', tagName, targetRef, '-m', message], 10_000)
+  } catch {
+    await runGit(
+      cwd,
+      [
+        '-c',
+        'user.name=LaTeX Revise Studio',
+        '-c',
+        'user.email=studio@local',
+        'tag',
+        '-a',
+        tagName,
+        targetRef,
+        '-m',
+        message
+      ],
+      10_000
+    )
+  }
+}
+
+export async function createPassCheckpointTag(
+  cwd: string,
+  branchName: string,
+  targetRef = 'HEAD',
+  label?: string
+): Promise<BranchCheckpoint> {
+  const existing = await listBranchCheckpoints(cwd, branchName)
+  const slug = sanitizeCheckpointBranchSlug(branchName)
+  const passNumber =
+    existing.length > 0 ? Math.max(...existing.map((c) => c.passNumber)) + 1 : 1
+  const tag = `revise-pass/${slug}/${passNumber}`
+  const commit = (await runGit(cwd, ['rev-parse', '--verify', `${targetRef}^{commit}`])).trim()
+  const cleanLabel = (label || '').replace(/[\r\n]+/g, ' ').trim() || `Pass #${passNumber}`
+  await createAnnotatedTagSafe(cwd, tag, commit, cleanLabel)
+  return {
+    tag,
+    passNumber,
+    commit,
+    shortCommit: commit.slice(0, 7),
+    label: cleanLabel,
+    createdAt: new Date().toISOString()
+  }
+}
+
+export async function createRoundArchiveTag(
+  cwd: string,
+  branchName: string,
+  targetRef = 'HEAD',
+  label?: string
+): Promise<{ tag: string; commit: string }> {
+  const slug = sanitizeCheckpointBranchSlug(branchName)
+  const baseTag = `revise-round/${slug}-final`
+  let tag = baseTag
+  let suffix = 2
+  while (true) {
+    try {
+      await runGit(cwd, ['show-ref', '--verify', '--quiet', `refs/tags/${tag}`])
+      tag = `${baseTag}-${suffix}`
+      suffix += 1
+    } catch {
+      break
+    }
+  }
+  const commit = (await runGit(cwd, ['rev-parse', '--verify', `${targetRef}^{commit}`])).trim()
+  const cleanLabel =
+    (label || '').replace(/[\r\n]+/g, ' ').trim() || `Round archive: ${branchName}`
+  await createAnnotatedTagSafe(cwd, tag, commit, cleanLabel)
+  return { tag, commit }
+}
+
 export async function resolveBaseCommit(opts: {
   cwd: string
   defaultBranch: string
@@ -503,8 +648,9 @@ export async function resolveBaseCommit(opts: {
   baseMode: BaseRefMode
   customBaseRef?: string
   changelogBaseCommit?: string | null
+  latestCheckpoint?: BranchCheckpoint | null
 }): Promise<{ baseCommit: string; baseMode: BaseRefMode; baseLabel: string }> {
-  const { cwd, defaultBranch, targetRef, customBaseRef, changelogBaseCommit } = opts
+  const { cwd, defaultBranch, targetRef, customBaseRef, changelogBaseCommit, latestCheckpoint } = opts
   let mode: BaseRefMode = opts.baseMode || 'merge-base'
 
   const revParse = async (ref: string): Promise<string | null> => {
@@ -514,6 +660,26 @@ export async function resolveBaseCommit(opts: {
     } catch {
       return null
     }
+  }
+
+  if (mode === 'last-pass') {
+    const cpRef = latestCheckpoint?.commit || latestCheckpoint?.tag
+    if (cpRef) {
+      const sha = await revParse(cpRef)
+      if (sha && latestCheckpoint) {
+        const defaultLabel = `Pass #${latestCheckpoint.passNumber}`
+        const customSuffix =
+          latestCheckpoint.label && latestCheckpoint.label !== defaultLabel
+            ? ` · ${latestCheckpoint.label}`
+            : ''
+        return {
+          baseCommit: sha,
+          baseMode: 'last-pass',
+          baseLabel: `上次敲定 #${latestCheckpoint.passNumber}${customSuffix} (${sha.slice(0, 7)})`
+        }
+      }
+    }
+    mode = 'merge-base'
   }
 
   if (mode === 'custom' && customBaseRef?.trim()) {
@@ -1062,7 +1228,8 @@ export async function computeWorktreeFingerprint(opts: {
 
 export async function createWorktreeForBranch(
   repoRoot: string,
-  branchName: string
+  branchName: string,
+  opts?: { createBranchFrom?: string }
 ): Promise<{ worktreePath: string; alreadyExisted: boolean }> {
   const absRoot = path.resolve(repoRoot)
   const info = await inspectRepoBranches(absRoot)
@@ -1085,7 +1252,23 @@ export async function createWorktreeForBranch(
     suffix += 1
   }
 
-  await runGit(absRoot, ['worktree', 'add', candidate, branchName], 30_000)
+  let branchExists = false
+  try {
+    await runGit(absRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`])
+    branchExists = true
+  } catch {
+    branchExists = false
+  }
+
+  if (!branchExists && opts?.createBranchFrom) {
+    await runGit(
+      absRoot,
+      ['worktree', 'add', '-b', branchName, candidate, opts.createBranchFrom],
+      30_000
+    )
+  } else {
+    await runGit(absRoot, ['worktree', 'add', candidate, branchName], 30_000)
+  }
   return { worktreePath: path.resolve(candidate), alreadyExisted: false }
 }
 

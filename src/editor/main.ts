@@ -3,6 +3,7 @@ import { resolveLocale, t, type Locale } from '../i18n'
 import { computeWordDiff } from '../lib/diff-engine'
 import type {
   AvailableBot,
+  BaseRefMode,
   CommentPdfMark,
   ConcreteRunnerMode,
   FeedbackMeta,
@@ -174,6 +175,13 @@ let isGitClosing = false
 let showChangelogModal = false
 let changelogPathDraft = ''
 let changelogBusy = false
+let showRoundModal = false
+let roundPassLabelDraft = ''
+let roundSwitchToPassBase = true
+let roundCreateNext = true
+let roundNextBranchDraft = ''
+let roundArchiveLabelDraft = ''
+let roundBusy = false
 
 // Persistent shell nodes: the PDF.js page stack is mounted once and never rebuilt.
 let shellMounted = false
@@ -186,6 +194,7 @@ let reviewStreamHostEl: HTMLElement | null = null
 let globalBarHostEl: HTMLElement | null = null
 let syncModalHostEl: HTMLElement | null = null
 let changelogModalHostEl: HTMLElement | null = null
+let roundModalHostEl: HTMLElement | null = null
 let comparePopoverEl: HTMLElement | null = null
 let splitResizerEl: HTMLElement | null = null
 let dividerSyncBtnEl: HTMLButtonElement | null = null
@@ -1313,6 +1322,7 @@ function mountShell(root: HTMLElement): void {
     <div id="compare-popover" class="popover compare-popover" role="menu" aria-label="切换对比版本" hidden></div>
     <div id="sync-modal-host" class="sync-modal-backdrop" hidden></div>
     <div id="changelog-modal-host" class="sync-modal-backdrop" hidden></div>
+    <div id="round-modal-host" class="sync-modal-backdrop" hidden></div>
     <div id="shortcuts-popover" class="popover" role="dialog" aria-label="快捷键" hidden>
       <dl class="shortcut-list">
         <dt><span class="kbd">J</span><span class="kbd">K</span></dt><dd>下一处 / 上一处</dd>
@@ -1337,6 +1347,7 @@ function mountShell(root: HTMLElement): void {
   globalBarHostEl = document.getElementById('global-bar-host')
   syncModalHostEl = document.getElementById('sync-modal-host')
   changelogModalHostEl = document.getElementById('changelog-modal-host')
+  roundModalHostEl = document.getElementById('round-modal-host')
   comparePopoverEl = document.getElementById('compare-popover')
   splitResizerEl = document.getElementById('split-resizer')
   dividerSyncBtnEl = document.getElementById('divider-sync-btn') as HTMLButtonElement | null
@@ -2318,14 +2329,29 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
       (opts.meta ? `<span class="cm-sha">${escapeHtml(opts.meta)}</span>` : '') +
       `</div><div class="cm-desc">${escapeHtml(opts.desc)}</div></div></button>`
 
+    const checkpoints = doc.checkpoints ?? []
+    const latestCp = checkpoints[0] ?? null
     const otherBranches = branches.filter((b) => b.name !== defBr && b.name !== doc.branch)
     comparePopoverEl.innerHTML =
       `<div class="cm-head">对比基线（左端原稿）</div>` +
       `<div class="cm-list">` +
+      (latestCp
+        ? item({
+            mode: 'last-pass',
+            title: L(`本小轮新增（自 #${latestCp.passNumber} 起）`, `Current Pass (since #${latestCp.passNumber})`),
+            desc: L(
+              `只看敲定「${latestCp.label}」之后的新改动（历史采纳记录随时可切回分叉点查看）`,
+              `Only edits since "${latestCp.label}" (all prior accepted decisions stay safe on merge-base)`
+            ),
+            meta: latestCp.shortCommit,
+            badge: L('小轮焦点', 'Pass'),
+            active: baseMode === 'last-pass'
+          })
+        : '') +
       item({
         mode: 'merge-base',
         title: `分叉点 (${defBr})`,
-        desc: `从 ${defBr} 切出本分支时的原稿状态（推荐，不受 ${defBr} 后续提交干扰）`,
+        desc: `从 ${defBr} 切出本分支时的原稿状态（整轮完整对比，推荐）`,
         meta: baseMode === 'merge-base' ? doc.baseCommit.slice(0, 7) : undefined,
         badge: mbHasNewMain ? `${defBr} 有新提交` : undefined,
         active: baseMode === 'merge-base'
@@ -2344,6 +2370,22 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
             desc: '以当前轮次 changelog.md 记录的基线提交为准',
             active: baseMode === 'changelog'
           })
+        : '') +
+      (checkpoints.length > 0
+        ? `<div class="cm-sep">${L('历史小轮里程碑', 'Pass Checkpoints')}</div>` +
+          checkpoints
+            .slice(0, 5)
+            .map((cp) =>
+              item({
+                mode: 'custom',
+                customRef: cp.tag,
+                title: `#${cp.passNumber} · ${cp.label}`,
+                desc: cp.createdAt ? cp.createdAt.slice(0, 10) : cp.tag,
+                meta: cp.shortCommit,
+                active: baseMode === 'custom' && doc.customBaseRef === cp.tag
+              })
+            )
+            .join('')
         : '') +
       (otherBranches.length > 0
         ? `<div class="cm-sep">对比其他本地分支</div>` +
@@ -2417,7 +2459,7 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
 }
 
 async function switchBaseComparison(
-  nextBaseMode: 'merge-base' | 'default-branch' | 'changelog' | 'custom',
+  nextBaseMode: BaseRefMode,
   customBaseRef?: string
 ): Promise<void> {
   if (!currentDoc || isSwitchingBranch) return
@@ -2525,14 +2567,19 @@ function renderCompareBar(): void {
   const branches = doc.availableBranches ?? []
   const curBranchInfo = branches.find((b) => b.name === doc.branch)
 
+  const latestCp = (doc.checkpoints ?? [])[0] ?? null
   const baseShortLabel =
-    baseMode === 'default-branch'
-      ? `最新 ${defBr}`
-      : baseMode === 'changelog'
-        ? '台账基线'
-        : baseMode === 'custom' && doc.customBaseRef
-          ? doc.customBaseRef.slice(0, 14)
-          : `分叉点 (${defBr})`
+    baseMode === 'last-pass'
+      ? latestCp
+        ? L(`本小轮 #${latestCp.passNumber}`, `Pass #${latestCp.passNumber}`)
+        : L('本小轮', 'Last pass')
+      : baseMode === 'default-branch'
+        ? `最新 ${defBr}`
+        : baseMode === 'changelog'
+          ? '台账基线'
+          : baseMode === 'custom' && doc.customBaseRef
+            ? doc.customBaseRef.replace(/^revise-pass\/[^/]+\//, '#').slice(0, 16)
+            : `分叉点 (${defBr})`
 
   const targetRoleTag = doc.isReadOnly
     ? `<span class="picker-tag warn">只读</span>`
@@ -2541,7 +2588,6 @@ function renderCompareBar(): void {
       : `<span class="picker-tag ok">WT</span>`
 
   const loc = uiLocale()
-  const isDefaultBranch = doc.branch === defBr
   const clSource = doc.changelogSource
   const clFileCount = clSource?.loadedFiles?.length ?? 0
   const clHasLoaded = clFileCount > 0
@@ -2556,6 +2602,7 @@ function renderCompareBar(): void {
       ? `<button class="btn quiet sm${isGlobalBarShouldExpand() ? ' active' : ''}" data-action="toggle-global-bar" title="${L('唤出 / 收起 AI 整篇指令栏（快捷键 G）；勾选改动项时也会自动出现', 'Toggle global AI command bar (shortcut G); auto-opens on multi-select')}">${icon('sparkles', 12)}${L('AI 指令', 'AI Bar')}</button>`
       : ''
 
+  const roundBtnBadge = latestCp ? ` <span class="round-pass-badge">#${latestCp.passNumber}</span>` : ''
   const closeoutTools = doc.isReadOnly
     ? `<span class="ro-pill">${icon('alert', 12)}${L('只读对比', 'Read-only')}</span>` +
       clBtnHtml +
@@ -2564,10 +2611,7 @@ function renderCompareBar(): void {
     : `<span class="live-dot" title="${L('已开启工作树静默监听：外部修改会自动同步', 'Live worktree watcher active: external edits sync automatically')}">${icon('refresh', 11)}${L('实时同步', 'Live')}</span>` +
       `<span class="tool-sep"></span>` +
       aiSummonBtnHtml +
-      `<button class="btn quiet sm" data-action="git-commit-wt"${isGitClosing ? ' disabled' : ''} title="${t(loc, 'ed.syncCommitBtn')}">${icon('gitCommit', 12)}${L('提交', 'Commit')}</button>` +
-      (!isDefaultBranch
-        ? `<button class="btn quiet sm" data-action="git-merge-main"${isGitClosing ? ' disabled' : ''} title="${t(loc, 'ed.syncMergeBtn', { branch: defBr })}">${icon('gitMerge', 12)}${L(`合入 ${escapeHtml(defBr)}`, `Merge → ${escapeHtml(defBr)}`)}</button>`
-        : '') +
+      `<button class="btn quiet sm round-trigger" data-action="open-round-modal"${isGitClosing || roundBusy ? ' disabled' : ''} title="${L('敲定本小轮进入下一小轮，或结束本大轮合入主分支并开启下一大轮', 'Finalize pass checkpoint, or close out round into main & start next round')}">${icon('flag', 12)}${L('轮次敲定', 'Pass / Round')}${roundBtnBadge}</button>` +
       clBtnHtml +
       `<button class="btn sm sync-trigger" data-action="open-sync-modal" title="${L('可选：绑定 Overleaf 或任意自建 Overleaf CE 项目链接进行先拉后推安全同步', 'Optional: bind Overleaf or any self-hosted Overleaf CE project URL for pull-before-push sync')}">${icon('cloudUpload', 12)}${doc.remoteBinding ? L('同步线上', 'Cloud Sync') : L('线上同步', 'Overleaf Sync')}</button>`
 
@@ -2592,6 +2636,290 @@ function renderCompareBar(): void {
     `</div>` +
     `</div>` +
     `<div class="compare-right">${closeoutTools}</div>`
+}
+
+function suggestNextRoundBranchClient(currentBranch: string): string {
+  const trimmed = currentBranch.trim()
+  if (!trimmed || trimmed === 'main' || trimmed === 'master' || trimmed === 'HEAD') {
+    return 'revise/R1'
+  }
+  const m = /^(.*?)(\d+)$/.exec(trimmed)
+  if (m) return `${m[1]}${Number(m[2]) + 1}`
+  return `${trimmed}-r2`
+}
+
+function openRoundModal(): void {
+  if (!currentDoc || currentDoc.isReadOnly) return
+  showRoundModal = true
+  roundPassLabelDraft = ''
+  roundArchiveLabelDraft = ''
+  roundSwitchToPassBase = true
+  roundCreateNext = true
+  roundNextBranchDraft = suggestNextRoundBranchClient(currentDoc.branch)
+  renderRoundModal()
+}
+
+function renderRoundModal(): void {
+  if (!roundModalHostEl) return
+  if (!showRoundModal || !currentDoc) {
+    roundModalHostEl.hidden = true
+    roundModalHostEl.innerHTML = ''
+    return
+  }
+  const doc = currentDoc
+  const defBr = doc.defaultBranch || 'main'
+  const isDefaultBranch = doc.branch === defBr
+  const checkpoints = doc.checkpoints ?? []
+  const nextPassNum =
+    checkpoints.length > 0 ? Math.max(...checkpoints.map((c) => c.passNumber)) + 1 : 1
+  const pendingHunks = doc.hunks.filter((h) => h.status === 'pending').length
+  const acceptedHunks = doc.hunks.filter((h) => h.status === 'accepted').length
+  const pendingImgs = (doc.imageChanges ?? []).filter((im) => im.status === 'pending').length
+  const acceptedImgs = (doc.imageChanges ?? []).filter((im) => im.status === 'accepted').length
+  const pendingTotal = pendingHunks + pendingImgs
+  const acceptedTotal = acceptedHunks + acceptedImgs
+  const suggestedNext = suggestNextRoundBranchClient(doc.branch)
+  const resolvedNextPreview = roundNextBranchDraft.trim() || suggestedNext
+
+  const statusHtml =
+    `<div class="round-summary-strip">` +
+    `<span>${L(`当前视图已采纳 ${acceptedTotal} 项 · 待处理 ${pendingTotal} 项`, `Accepted ${acceptedTotal} · Pending ${pendingTotal}`)}` +
+    (checkpoints.length > 0
+      ? ` · ${L(`本分支已敲定 ${checkpoints.length} 个小轮`, `${checkpoints.length} pass checkpoint(s)`)}`
+      : '') +
+    `</span>` +
+    (pendingTotal > 0
+      ? `<div class="round-summary-note">${L(
+          '提示：仍有待处理条目时也可随时敲定小轮；所有已采纳记录都会保留在分支台账中，切回整轮分叉点随时可见。',
+          'Note: You can checkpoint even with pending items; all accepted decisions remain preserved when switching back to merge-base.'
+        )}</div>`
+      : '') +
+    `</div>`
+
+  const passCardHtml =
+    `<section class="round-card primary">` +
+    `<div class="round-card-head">` +
+    `<div class="round-card-title">${icon('flag', 14)}${L(`敲定本小轮 · 进入下一小轮`, `Checkpoint Pass · Start Next Pass`)}<span class="tag-pill info">#${nextPassNum}</span></div>` +
+    `<p class="round-card-desc">${L(
+      `将当前工作树改动提交并打上里程碑标签，继续留在 <code>${escapeHtml(doc.branch)}</code> 上进行下一小轮精修（例如从本轮图片/文字调整进入下一批精修）。`,
+      `Commit current worktree edits and tag pass #${nextPassNum} while staying on <code>${escapeHtml(doc.branch)}</code> for the next refinement pass.`
+    )}</p>` +
+    `</div>` +
+    `<input type="text" class="sync-input" data-round-pass-label value="${escapeHtml(roundPassLabelDraft)}" placeholder="${escapeHtml(
+      L('本小轮备注（可选，如：图 4 配色与摘要润色定稿）', 'Optional pass label (e.g., Fig. 4 colors & abstract polish)')
+    )}"${roundBusy ? ' disabled' : ''} />` +
+    `<label class="round-check-row">` +
+    `<input type="checkbox" data-round-switch-base${roundSwitchToPassBase ? ' checked' : ''}${roundBusy ? ' disabled' : ''} />` +
+    `<span>${L(
+      '敲定后自动切换为「本小轮新增」视角（只显示此后新改动，随时可切回整轮分叉点）',
+      'Switch baseline to "Current Pass" after checkpointing (switch back to merge-base anytime)'
+    )}</span>` +
+    `</label>` +
+    `<div class="round-card-actions">` +
+    `<button type="button" class="btn primary sm" data-action="submit-checkpoint-pass"${roundBusy ? ' disabled' : ''}>` +
+    `${roundBusy ? `${icon('loader', 12, 'spin')}${L('处理中…', 'Working…')}` : `${icon('flag', 12)}${L(`敲定小轮 #${nextPassNum}`, `Checkpoint Pass #${nextPassNum}`)}`}</button>` +
+    `<button type="button" class="btn quiet sm" data-action="round-plain-commit"${roundBusy || isGitClosing ? ' disabled' : ''}>` +
+    `${icon('gitCommit', 12)}${L('仅普通提交（不打小轮标签）', 'Plain Commit Only')}</button>` +
+    `</div>` +
+    `</section>`
+
+  const finishCardHtml =
+    `<section class="round-card">` +
+    `<div class="round-card-head">` +
+    `<div class="round-card-title">${icon('gitMerge', 14)}${L(
+      isDefaultBranch ? `归档当前大轮并切出新轮次分支` : `结束本大轮 · 合入 ${escapeHtml(defBr)}`,
+      isDefaultBranch ? `Archive Round & Start Revision Branch` : `Finish Round · Merge into ${escapeHtml(defBr)}`
+    )}</div>` +
+    `<p class="round-card-desc">${L(
+      isDefaultBranch
+        ? `为当前 <code>${escapeHtml(defBr)}</code> 打上大轮归档标签，并可选基于它切出新的修订分支工作树。`
+        : `将 <code>${escapeHtml(doc.branch)}</code> 的全部改动安全合入本地 <code>${escapeHtml(defBr)}</code> 并打归档标签（遇冲突会自动中止保护现场）。`,
+      isDefaultBranch
+        ? `Tag <code>${escapeHtml(defBr)}</code> as a round archive and optionally create a fresh revision worktree.`
+        : `Safely merge <code>${escapeHtml(doc.branch)}</code> into <code>${escapeHtml(defBr)}</code> with an archive tag (auto-aborts on conflict).`
+    )}</p>` +
+    `</div>` +
+    `<label class="round-check-row">` +
+    `<input type="checkbox" data-round-create-next${roundCreateNext ? ' checked' : ''}${roundBusy ? ' disabled' : ''} />` +
+    `<span>${L(
+      `合入后自动基于最新 ${escapeHtml(defBr)} 创建下一大轮独立工作树并打开`,
+      `Create and open next round worktree from updated ${escapeHtml(defBr)}`
+    )}</span>` +
+    `</label>` +
+    (roundCreateNext
+      ? `<div class="round-inline-grid">` +
+        `<div class="sync-field"><label>${L('下一大轮分支名', 'Next Round Branch')}</label>` +
+        `<input type="text" class="sync-input mono" data-round-next-branch value="${escapeHtml(roundNextBranchDraft)}" placeholder="${escapeHtml(suggestedNext)}"${roundBusy ? ' disabled' : ''} /></div>` +
+        `<div class="sync-field"><label>${L('大轮归档备注（可选）', 'Archive Note (Optional)')}</label>` +
+        `<input type="text" class="sync-input" data-round-archive-label value="${escapeHtml(roundArchiveLabelDraft)}" placeholder="${escapeHtml(L('如：一轮审稿修改全部定稿', 'e.g., R1 reviewer response final'))}"${roundBusy ? ' disabled' : ''} /></div>` +
+        `</div>`
+      : `<input type="text" class="sync-input" data-round-archive-label value="${escapeHtml(roundArchiveLabelDraft)}" placeholder="${escapeHtml(L('大轮归档备注（可选）', 'Archive note (optional)'))}"${roundBusy ? ' disabled' : ''} />`) +
+    `<div class="round-card-actions">` +
+    `<button type="button" class="btn sm" data-action="submit-finish-round"${roundBusy ? ' disabled' : ''}>` +
+    `${icon('gitMerge', 12)}${
+      roundCreateNext
+        ? L(
+            isDefaultBranch
+              ? `归档并开启 <span data-round-next-preview>${escapeHtml(resolvedNextPreview)}</span>`
+              : `合入 ${escapeHtml(defBr)} 并开启 <span data-round-next-preview>${escapeHtml(resolvedNextPreview)}</span>`,
+            isDefaultBranch
+              ? `Archive & Start <span data-round-next-preview>${escapeHtml(resolvedNextPreview)}</span>`
+              : `Merge → ${escapeHtml(defBr)} & Start <span data-round-next-preview>${escapeHtml(resolvedNextPreview)}</span>`
+          )
+        : L(
+            isDefaultBranch ? '打大轮归档标签' : `结束大轮并合入 ${escapeHtml(defBr)}`,
+            isDefaultBranch ? 'Tag Round Archive' : `Finish & Merge → ${escapeHtml(defBr)}`
+          )
+    }</button>` +
+    `</div>` +
+    `</section>`
+
+  const historyHtml =
+    checkpoints.length > 0
+      ? `<div class="round-history">` +
+        `<div class="round-history-head">${L('本分支已敲定的小轮里程碑', 'Pass Checkpoints on This Branch')}</div>` +
+        `<ul class="round-history-list">` +
+        checkpoints
+          .slice(0, 6)
+          .map(
+            (cp) =>
+              `<li>` +
+              `<span class="tag-pill neutral">#${cp.passNumber}</span>` +
+              `<span class="rh-label" title="${escapeHtml(cp.tag)}">${escapeHtml(cp.label)}</span>` +
+              `<span class="rh-meta">${escapeHtml(cp.shortCommit)}${cp.createdAt ? ` · ${escapeHtml(cp.createdAt.slice(0, 10))}` : ''}</span>` +
+              `<button type="button" class="btn quiet xs" data-action="pick-checkpoint-base" data-tag="${escapeHtml(cp.tag)}"${roundBusy ? ' disabled' : ''}>${L('以此为基线', 'Compare from here')}</button>` +
+              `</li>`
+          )
+          .join('') +
+        `</ul></div>`
+      : ''
+
+  roundModalHostEl.hidden = false
+  roundModalHostEl.innerHTML =
+    `<div class="sync-modal round-modal" role="dialog" aria-label="${escapeHtml(L('轮次与小轮敲定', 'Pass & Round Closeout'))}">` +
+    `<div class="sync-modal-head"><strong>${icon('flag', 15)}${L('轮次与小轮敲定', 'Pass & Round Closeout')} · <code>${escapeHtml(doc.branch)}</code></strong>${iconBtn('x', L('关闭', 'Close'), 'data-action="close-round-modal"')}</div>` +
+    `<div class="sync-modal-body">` +
+    statusHtml +
+    passCardHtml +
+    finishCardHtml +
+    historyHtml +
+    `</div>` +
+    `<div class="sync-modal-foot"><span class="inline-edit-hint">${L('提示：Bot 仅编辑当前工作树，小轮与大轮切换完全由你掌控。', 'Tip: Bots only edit this worktree; you control pass and round boundaries.')}</span><button class="btn quiet" data-action="close-round-modal">${L('关闭', 'Close')}</button></div>` +
+    `</div>`
+}
+
+async function submitCheckpointPass(): Promise<void> {
+  if (!currentDoc || roundBusy) return
+  roundBusy = true
+  renderRoundModal()
+  renderCompareBar()
+  try {
+    const cleanLabel = roundPassLabelDraft.trim()
+    const res = await orca.plugin.request('studio.checkpointPass', {
+      worktreePath: currentDoc.worktreePath,
+      ...(cleanLabel ? { label: cleanLabel } : {}),
+      switchBaseToCheckpoint: roundSwitchToPassBase
+    })
+    if (!res.ok) {
+      showToast(`${L('敲定小轮失败：', 'Checkpoint failed: ')}${res.error || ''}`, 'error')
+      return
+    }
+    if (res.document) {
+      applyCommentDrafts(res.document)
+      currentDoc = res.document
+      imageAssetsCache.clear()
+      pdfMatchCache.clear()
+      focusedHunkId = currentDoc.hunks[0]?.hunkId ?? null
+    }
+    showRoundModal = false
+    renderRoundModal()
+    render()
+    showToast(res.summary || L('已敲定本小轮里程碑。', 'Pass checkpoint created.'))
+  } catch (err) {
+    showToast(
+      `${L('敲定小轮失败：', 'Checkpoint failed: ')}${err instanceof Error ? err.message : String(err)}`,
+      'error'
+    )
+  } finally {
+    roundBusy = false
+    renderRoundModal()
+    renderCompareBar()
+  }
+}
+
+async function submitFinishRound(): Promise<void> {
+  if (!currentDoc || roundBusy) return
+  const doc = currentDoc
+  const defBr = doc.defaultBranch || 'main'
+  const nextBranch = roundCreateNext
+    ? roundNextBranchDraft.trim() || suggestNextRoundBranchClient(doc.branch)
+    : ''
+  const confirmMsg = roundCreateNext
+    ? L(
+        `确定结束「${doc.branch}」吗？\n\n将执行：\n1. 提交未保存改动并合入本地 ${defBr}（遇冲突自动中止）\n2. 打大轮归档标签\n3. 基于最新 ${defBr} 创建并打开新大轮工作树「${nextBranch}」`,
+        `Finish round "${doc.branch}"?\n\nThis will:\n1. Commit & merge into local ${defBr} (aborts safely on conflict)\n2. Create a round archive tag\n3. Create & open next round worktree "${nextBranch}"`
+      )
+    : L(
+        `确定结束「${doc.branch}」并合入本地 ${defBr} 吗？\n\n若遇冲突会自动中止以保护现场。`,
+        `Finish round "${doc.branch}" and merge into local ${defBr}?\n\nAborts safely on conflict.`
+      )
+  if (!window.confirm(confirmMsg)) return
+
+  roundBusy = true
+  renderRoundModal()
+  renderCompareBar()
+  try {
+    const archiveLabel = roundArchiveLabelDraft.trim()
+    const res = await orca.plugin.request('studio.finishRound', {
+      worktreePath: doc.worktreePath,
+      createNextRound: roundCreateNext,
+      ...(roundCreateNext && nextBranch ? { nextBranchName: nextBranch } : {}),
+      ...(archiveLabel ? { archiveLabel } : {})
+    })
+    if (!res.ok) {
+      showToast(`${L('结束大轮失败：', 'Finish round failed: ')}${res.error || ''}`, 'error')
+      return
+    }
+    showRoundModal = false
+    renderRoundModal()
+    if (res.document && (!res.nextWorktreePath || !res.openedNext)) {
+      applyCommentDrafts(res.document)
+      currentDoc = res.document
+      editingHunkIds.clear()
+      inlineEditDrafts.clear()
+      openComposerIds.clear()
+      selectedHunkIds.clear()
+      selectedImageIds.clear()
+      imageAssetsCache.clear()
+      pdfMatchCache.clear()
+      focusedHunkId =
+        (currentDoc.hunks.find((h) => h.status === 'pending') ?? currentDoc.hunks[0])?.hunkId ?? null
+      syncWorktreeWatcher(currentDoc.worktreePath, Boolean(currentDoc.isReadOnly))
+      render()
+    } else if (res.nextWorktreePath && res.openedNext) {
+      // New tab opened cleanly for the next round; refresh the current tab in the background
+      void orca.plugin
+        .request('studio.refreshSession', { worktreePath: doc.worktreePath, preserveDecisions: true })
+        .then((refreshed) => {
+          if (refreshed.document && currentDoc?.worktreePath === doc.worktreePath) {
+            applyCommentDrafts(refreshed.document)
+            currentDoc = refreshed.document
+            render()
+          }
+        })
+        .catch(() => {})
+    }
+    showToast(res.summary || L('本大轮已合入并归档。', 'Round closed out and archived.'))
+  } catch (err) {
+    showToast(
+      `${L('结束大轮失败：', 'Finish round failed: ')}${err instanceof Error ? err.message : String(err)}`,
+      'error'
+    )
+  } finally {
+    roundBusy = false
+    renderRoundModal()
+    renderCompareBar()
+  }
 }
 
 function openChangelogModal(): void {
@@ -3097,8 +3425,15 @@ function render(): void {
   const visibleImages = (doc.imageChanges ?? []).filter((im) => matchesImageFilter(im, filter))
   const otherHtml = filter === 'all' || filter === 'pending' ? renderOtherFilesSection(doc) : ''
   if (visible.length === 0 && visibleImages.length === 0 && !otherHtml) {
+    const latestCp = (doc.checkpoints ?? [])[0] ?? null
+    const isLastPassClean = filter === 'all' && doc.baseMode === 'last-pass' && latestCp
     const copy: Record<FilterKind, string> = {
-      all: `当前分支（${escapeHtml(doc.branch)}）与基线（${escapeHtml(doc.baseLabel || doc.baseCommit.slice(0, 7))}）之间没有改动。`,
+      all: isLastPassClean
+        ? L(
+            `已敲定小轮 #${latestCp.passNumber}（${escapeHtml(latestCp.label)}），此后尚未产生新改动。`,
+            `Pass #${latestCp.passNumber} (${escapeHtml(latestCp.label)}) is finalized with no newer edits yet.`
+          )
+        : `当前分支（${escapeHtml(doc.branch)}）与基线（${escapeHtml(doc.baseLabel || doc.baseCommit.slice(0, 7))}）之间没有改动。`,
       pending: '每一处都已经处理过了。',
       images: '没有检测到图片文件变化。',
       decision: '没有需要你拍板或复核的地方了。',
@@ -3106,6 +3441,10 @@ function render(): void {
     }
     reviewStreamHostEl.innerHTML =
       `<div class="empty-state"><h3>${copy[filter]}</h3>` +
+      (isLastPassClean
+        ? `<p class="empty-sub">${L('接下来在工作树或通过 Bot 做的新改动都会单独出现在这里；历史已采纳记录随时可切回整轮分叉点查看。', 'New edits made from now on will appear here; switch back to merge-base anytime to inspect all prior accepted changes.')}</p>` +
+          `<button class="btn sm" data-action="pick-base" data-base-mode="merge-base">${L(`切回整轮分叉点（${escapeHtml(doc.defaultBranch || 'main')}）`, `Switch to Full Round (${escapeHtml(doc.defaultBranch || 'main')})`)}</button>`
+        : '') +
       (filter !== 'all' ? `<button class="btn" data-filter="all">查看全部</button>` : '') +
       `</div>`
   } else {
@@ -3707,8 +4046,60 @@ async function handleAction(el: HTMLElement): Promise<void> {
       openCompareDropdown('target', el)
       return
     case 'pick-base': {
-      const mode = (el.dataset.baseMode as 'merge-base' | 'default-branch' | 'changelog' | 'custom') || 'merge-base'
+      const mode = (el.dataset.baseMode as BaseRefMode) || 'merge-base'
       await switchBaseComparison(mode, el.dataset.customRef)
+      return
+    }
+    case 'open-round-modal':
+      openRoundModal()
+      return
+    case 'close-round-modal':
+      if (roundBusy) return
+      showRoundModal = false
+      renderRoundModal()
+      return
+    case 'submit-checkpoint-pass':
+      await submitCheckpointPass()
+      return
+    case 'submit-finish-round':
+      await submitFinishRound()
+      return
+    case 'pick-checkpoint-base': {
+      const tag = el.dataset.tag
+      showRoundModal = false
+      renderRoundModal()
+      if (tag) await switchBaseComparison('custom', tag)
+      return
+    }
+    case 'round-plain-commit': {
+      if (roundBusy || isGitClosing) return
+      showRoundModal = false
+      renderRoundModal()
+      const acceptedCount = currentDoc.hunks.filter((h) => h.status === 'accepted').length
+      const defaultMsg = `Revise ${currentDoc.paperSlug} (${currentDoc.branch}): ${acceptedCount}/${currentDoc.hunks.length} reviewed`
+      const msg = window.prompt(`在工作树分支 ${currentDoc.branch} 创建本地整理提交（不影响 main）：`, defaultMsg)
+      if (!msg || !msg.trim()) return
+      isGitClosing = true
+      renderCompareBar()
+      try {
+        const res = await orca.plugin.request('studio.gitCommitWorktree', {
+          worktreePath: currentDoc.worktreePath,
+          message: msg.trim()
+        })
+        if (!res.ok) {
+          showToast(`提交未完成：${res.error || '未知错误'}`, 'error')
+          return
+        }
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        render()
+        showToast(res.summary || '本地整理提交已完成。')
+      } finally {
+        isGitClosing = false
+        renderCompareBar()
+      }
       return
     }
     case 'apply-custom-base': {
@@ -4281,6 +4672,13 @@ async function boot(): Promise<void> {
     ) {
       closeCompareMenu()
     }
+    if (showRoundModal && target === roundModalHostEl) {
+      if (!roundBusy) {
+        showRoundModal = false
+        renderRoundModal()
+      }
+      return
+    }
     if (showChangelogModal && target === changelogModalHostEl) {
       showChangelogModal = false
       renderChangelogModal()
@@ -4371,6 +4769,22 @@ async function boot(): Promise<void> {
       changelogPathDraft = target.value
       return
     }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-round-pass-label')) {
+      roundPassLabelDraft = target.value
+      return
+    }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-round-next-branch')) {
+      roundNextBranchDraft = target.value
+      const previewEl = roundModalHostEl?.querySelector('[data-round-next-preview]')
+      if (previewEl && currentDoc) {
+        previewEl.textContent = roundNextBranchDraft.trim() || suggestNextRoundBranchClient(currentDoc.branch)
+      }
+      return
+    }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-round-archive-label')) {
+      roundArchiveLabelDraft = target.value
+      return
+    }
     if (target instanceof HTMLInputElement && target.hasAttribute('data-sync-project-url')) {
       syncProjectUrlDraft = target.value
       return
@@ -4452,6 +4866,15 @@ async function boot(): Promise<void> {
       syncMergeAfter = target.checked
       return
     }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-round-switch-base')) {
+      roundSwitchToPassBase = target.checked
+      return
+    }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-round-create-next')) {
+      roundCreateNext = target.checked
+      renderRoundModal()
+      return
+    }
     if (target instanceof HTMLInputElement && target.dataset.selectHunk) {
       if (target.checked) selectedHunkIds.add(target.dataset.selectHunk)
       else selectedHunkIds.delete(target.dataset.selectHunk)
@@ -4511,6 +4934,15 @@ async function boot(): Promise<void> {
         ev.preventDefault()
         const p = changelogPathDraft.trim()
         if (p) void submitChangelogBinding({ path: p })
+      }
+      return
+    }
+
+    if (ev.key === 'Escape' && showRoundModal) {
+      ev.preventDefault()
+      if (!roundBusy) {
+        showRoundModal = false
+        renderRoundModal()
       }
       return
     }

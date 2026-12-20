@@ -2,6 +2,7 @@ import type {
   AvailableBot,
   BaseRefMode,
   BoundLocalFolder,
+  BranchCheckpoint,
   CacheStats,
   ChangelogSourceSummary,
   CommentPdfMark,
@@ -420,6 +421,41 @@ declare module 'orca' {
         ok: boolean
         document?: ReviewDocument
         changelogSource?: ChangelogSourceSummary | null
+        error?: string
+      }
+    }
+    'studio.checkpointPass': {
+      input: {
+        worktreePath: string
+        label?: string
+        switchBaseToCheckpoint?: boolean
+      }
+      output: {
+        ok: boolean
+        checkpoint?: BranchCheckpoint
+        commit?: string
+        committedChanges?: boolean
+        document?: ReviewDocument
+        summary?: string
+        error?: string
+      }
+    }
+    'studio.finishRound': {
+      input: {
+        worktreePath: string
+        createNextRound?: boolean
+        nextBranchName?: string
+        archiveLabel?: string
+      }
+      output: {
+        ok: boolean
+        mergedCommit?: string
+        archiveTag?: string
+        nextBranch?: string
+        nextWorktreePath?: string
+        openedNext?: boolean
+        document?: ReviewDocument
+        summary?: string
         error?: string
       }
     }

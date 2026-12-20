@@ -779,8 +779,23 @@ export async function mergeBranchIntoDefault(opts: {
     }
   }
 
+  let identityPrefix: string[] = []
   try {
-    await runGit(absRoot, ['merge', '--no-ff', '-m', `Merge branch '${sourceBranch}' into ${defaultBranch}`, sourceBranch], 30_000)
+    const userName = (await runGit(absRoot, ['config', 'user.name'])).trim()
+    const userEmail = (await runGit(absRoot, ['config', 'user.email'])).trim()
+    if (!userName || !userEmail) {
+      identityPrefix = ['-c', 'user.name=LaTeX Revise Studio', '-c', 'user.email=author@local']
+    }
+  } catch {
+    identityPrefix = ['-c', 'user.name=LaTeX Revise Studio', '-c', 'user.email=author@local']
+  }
+
+  try {
+    await runGit(
+      absRoot,
+      [...identityPrefix, 'merge', '--no-ff', '-m', `Merge branch '${sourceBranch}' into ${defaultBranch}`, sourceBranch],
+      30_000
+    )
     const newSha = (await runGit(absRoot, ['rev-parse', '--short', 'HEAD'])).trim()
     return { ok: true, summary: `Merged ${sourceBranch} into ${defaultBranch} (${newSha})` }
   } catch (err) {
