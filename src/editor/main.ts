@@ -195,6 +195,130 @@ let globalBarHostEl: HTMLElement | null = null
 let syncModalHostEl: HTMLElement | null = null
 let changelogModalHostEl: HTMLElement | null = null
 let roundModalHostEl: HTMLElement | null = null
+let dialogModalHostEl: HTMLElement | null = null
+
+type ActiveDialogState =
+  | {
+      kind: 'confirm'
+      title: string
+      message: string
+      confirmLabel: string
+      cancelLabel: string
+      danger?: boolean
+      resolve: (ok: boolean) => void
+    }
+  | {
+      kind: 'prompt'
+      title: string
+      message: string
+      value: string
+      placeholder?: string
+      confirmLabel: string
+      cancelLabel: string
+      resolve: (val: string | null) => void
+    }
+
+let activeDialog: ActiveDialogState | null = null
+
+function closeActiveDialog(confirmed: boolean): void {
+  const dlg = activeDialog
+  if (!dlg) return
+  activeDialog = null
+  if (dialogModalHostEl) {
+    dialogModalHostEl.hidden = true
+    dialogModalHostEl.innerHTML = ''
+  }
+  if (dlg.kind === 'confirm') {
+    dlg.resolve(confirmed)
+  } else {
+    dlg.resolve(confirmed ? dlg.value : null)
+  }
+}
+
+function renderActiveDialog(): void {
+  if (!dialogModalHostEl) return
+  if (!activeDialog) {
+    dialogModalHostEl.hidden = true
+    dialogModalHostEl.innerHTML = ''
+    return
+  }
+  const dlg = activeDialog
+  const msgHtml = escapeHtml(dlg.message).replace(/\n/g, '<br>')
+  const inputHtml =
+    dlg.kind === 'prompt'
+      ? `<input type="text" class="sync-input" data-dialog-prompt-input value="${escapeHtml(dlg.value)}" placeholder="${escapeHtml(dlg.placeholder || '')}" />`
+      : ''
+  const confirmCls = dlg.kind === 'confirm' && dlg.danger ? 'btn danger' : 'btn primary'
+  dialogModalHostEl.hidden = false
+  dialogModalHostEl.innerHTML =
+    `<div class="sync-modal dialog-modal" role="alertdialog" aria-modal="true" aria-label="${escapeHtml(dlg.title)}">` +
+    `<div class="sync-modal-head"><strong>${escapeHtml(dlg.title)}</strong>${iconBtn('x', dlg.cancelLabel, 'data-dialog-cancel')}</div>` +
+    `<div class="sync-modal-body">` +
+    `<p class="dialog-msg">${msgHtml}</p>` +
+    inputHtml +
+    `</div>` +
+    `<div class="sync-modal-foot"><span></span><div class="action-group">` +
+    `<button type="button" class="btn quiet" data-dialog-cancel>${escapeHtml(dlg.cancelLabel)}</button>` +
+    `<button type="button" class="${confirmCls}" data-dialog-confirm>${escapeHtml(dlg.confirmLabel)}</button>` +
+    `</div></div></div>`
+
+  requestAnimationFrame(() => {
+    if (dlg.kind === 'prompt') {
+      const inp = dialogModalHostEl?.querySelector('input[data-dialog-prompt-input]') as HTMLInputElement | null
+      inp?.focus()
+      inp?.select()
+    } else {
+      const btn = dialogModalHostEl?.querySelector('button[data-dialog-confirm]') as HTMLButtonElement | null
+      btn?.focus()
+    }
+  })
+}
+
+function showConfirmDialog(opts: {
+  title: string
+  message: string
+  confirmLabel?: string
+  cancelLabel?: string
+  danger?: boolean
+}): Promise<boolean> {
+  if (activeDialog) closeActiveDialog(false)
+  return new Promise<boolean>((resolve) => {
+    activeDialog = {
+      kind: 'confirm',
+      title: opts.title,
+      message: opts.message,
+      confirmLabel: opts.confirmLabel || L('确定', 'Confirm'),
+      cancelLabel: opts.cancelLabel || L('取消', 'Cancel'),
+      danger: opts.danger,
+      resolve
+    }
+    renderActiveDialog()
+  })
+}
+
+function showPromptDialog(opts: {
+  title: string
+  message: string
+  defaultValue?: string
+  placeholder?: string
+  confirmLabel?: string
+  cancelLabel?: string
+}): Promise<string | null> {
+  if (activeDialog) closeActiveDialog(false)
+  return new Promise<string | null>((resolve) => {
+    activeDialog = {
+      kind: 'prompt',
+      title: opts.title,
+      message: opts.message,
+      value: opts.defaultValue ?? '',
+      placeholder: opts.placeholder,
+      confirmLabel: opts.confirmLabel || L('确定', 'Confirm'),
+      cancelLabel: opts.cancelLabel || L('取消', 'Cancel'),
+      resolve
+    }
+    renderActiveDialog()
+  })
+}
 let comparePopoverEl: HTMLElement | null = null
 let splitResizerEl: HTMLElement | null = null
 let dividerSyncBtnEl: HTMLButtonElement | null = null
@@ -1323,6 +1447,7 @@ function mountShell(root: HTMLElement): void {
     <div id="sync-modal-host" class="sync-modal-backdrop" hidden></div>
     <div id="changelog-modal-host" class="sync-modal-backdrop" hidden></div>
     <div id="round-modal-host" class="sync-modal-backdrop" hidden></div>
+    <div id="dialog-modal-host" class="sync-modal-backdrop dialog-modal-backdrop" hidden></div>
     <div id="shortcuts-popover" class="popover" role="dialog" aria-label="快捷键" hidden>
       <dl class="shortcut-list">
         <dt><span class="kbd">J</span><span class="kbd">K</span></dt><dd>下一处 / 上一处</dd>
@@ -1348,6 +1473,26 @@ function mountShell(root: HTMLElement): void {
   syncModalHostEl = document.getElementById('sync-modal-host')
   changelogModalHostEl = document.getElementById('changelog-modal-host')
   roundModalHostEl = document.getElementById('round-modal-host')
+  dialogModalHostEl = document.getElementById('dialog-modal-host')
+
+  dialogModalHostEl?.addEventListener('click', (ev) => {
+    ev.stopPropagation()
+    const target = ev.target as HTMLElement | null
+    if (!target) return
+    if (target === dialogModalHostEl || target.closest('[data-dialog-cancel]')) {
+      closeActiveDialog(false)
+      return
+    }
+    if (target.closest('[data-dialog-confirm]')) {
+      closeActiveDialog(true)
+    }
+  })
+  dialogModalHostEl?.addEventListener('input', (ev) => {
+    const target = ev.target as HTMLInputElement | null
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-dialog-prompt-input') && activeDialog?.kind === 'prompt') {
+      activeDialog.value = target.value
+    }
+  })
   comparePopoverEl = document.getElementById('compare-popover')
   splitResizerEl = document.getElementById('split-resizer')
   dividerSyncBtnEl = document.getElementById('divider-sync-btn') as HTMLButtonElement | null
@@ -2863,7 +3008,12 @@ async function submitFinishRound(): Promise<void> {
         `确定结束「${doc.branch}」并合入本地 ${defBr} 吗？\n\n若遇冲突会自动中止以保护现场。`,
         `Finish round "${doc.branch}" and merge into local ${defBr}?\n\nAborts safely on conflict.`
       )
-  if (!window.confirm(confirmMsg)) return
+  const confirmed = await showConfirmDialog({
+    title: L('确认结束本大轮', 'Confirm Finish Round'),
+    message: confirmMsg,
+    confirmLabel: L('确认执行', 'Proceed')
+  })
+  if (!confirmed) return
 
   roundBusy = true
   renderRoundModal()
@@ -4014,9 +4164,12 @@ async function handleAction(el: HTMLElement): Promise<void> {
       const snapId = el.dataset.snap
       if (!snapId || isRestoringSnapshot) return
       const snap = (currentDoc.recentSnapshots ?? []).find((s) => s.snapshotId === snapId)
-      const ok = window.confirm(
-        `确定要将当前工作树（${currentDoc.branch}）一键回退到快照「${snap?.label || snapId}」吗？\n\n这会撤销该次 Bot 指令之后的所有文本与图片改动（不会影响主分支 main）。`
-      )
+      const ok = await showConfirmDialog({
+        title: L('确认回退安全快照', 'Restore Safety Snapshot'),
+        message: `确定要将当前工作树（${currentDoc.branch}）一键回退到快照「${snap?.label || snapId}」吗？\n\n这会撤销该次 Bot 指令之后的所有文本与图片改动（不会影响主分支 main）。`,
+        confirmLabel: L('确认回退', 'Restore'),
+        danger: true
+      })
       if (!ok) return
       isRestoringSnapshot = true
       renderGlobalBar()
@@ -4081,7 +4234,12 @@ async function handleAction(el: HTMLElement): Promise<void> {
       renderRoundModal()
       const acceptedCount = currentDoc.hunks.filter((h) => h.status === 'accepted').length
       const defaultMsg = `Revise ${currentDoc.paperSlug} (${currentDoc.branch}): ${acceptedCount}/${currentDoc.hunks.length} reviewed`
-      const msg = window.prompt(`在工作树分支 ${currentDoc.branch} 创建本地整理提交（不影响 main）：`, defaultMsg)
+      const msg = await showPromptDialog({
+        title: L('本地整理提交', 'Local Commit'),
+        message: `在工作树分支 ${currentDoc.branch} 创建本地整理提交（不影响 main）：`,
+        defaultValue: defaultMsg,
+        confirmLabel: L('提交', 'Commit')
+      })
       if (!msg || !msg.trim()) return
       isGitClosing = true
       renderCompareBar()
@@ -4126,7 +4284,12 @@ async function handleAction(el: HTMLElement): Promise<void> {
       if (isGitClosing) return
       const acceptedCount = currentDoc.hunks.filter((h) => h.status === 'accepted').length
       const defaultMsg = `Revise ${currentDoc.paperSlug} (${currentDoc.branch}): ${acceptedCount}/${currentDoc.hunks.length} reviewed`
-      const msg = window.prompt(`在工作树分支 ${currentDoc.branch} 创建本地整理提交（不影响 main）：`, defaultMsg)
+      const msg = await showPromptDialog({
+        title: L('本地整理提交', 'Local Commit'),
+        message: `在工作树分支 ${currentDoc.branch} 创建本地整理提交（不影响 main）：`,
+        defaultValue: defaultMsg,
+        confirmLabel: L('提交', 'Commit')
+      })
       if (!msg || !msg.trim()) return
       isGitClosing = true
       renderCompareBar()
@@ -4154,9 +4317,11 @@ async function handleAction(el: HTMLElement): Promise<void> {
     case 'git-merge-main': {
       if (isGitClosing) return
       const defBr = currentDoc.defaultBranch || 'main'
-      const ok = window.confirm(
-        `确定要将分支「${currentDoc.branch}」合并到本地主分支「${defBr}」吗？\n\n如果当前工作树还有未提交改动，将自动先整理提交再合并；若合并遇到冲突会自动中止以保护现场。`
-      )
+      const ok = await showConfirmDialog({
+        title: L(`合并到 ${defBr}`, `Merge into ${defBr}`),
+        message: `确定要将分支「${currentDoc.branch}」合并到本地主分支「${defBr}」吗？\n\n如果当前工作树还有未提交改动，将自动先整理提交再合并；若合并遇到冲突会自动中止以保护现场。`,
+        confirmLabel: L('确认合并', 'Merge')
+      })
       if (!ok) return
       isGitClosing = true
       renderCompareBar()
@@ -4420,9 +4585,14 @@ async function handleAction(el: HTMLElement): Promise<void> {
     case 'confirm-sync-push': {
       if (syncPushBusy || syncSelectedFiles.size === 0) return
       const files = [...syncSelectedFiles]
-      const ok = window.confirm(
-        `确定将选中的 ${files.length} 个文件增量同步到 ${syncBinding?.platformLabel || '线上平台'}（${syncBinding?.projectUrl || ''}）吗？`
-      )
+      const ok = await showConfirmDialog({
+        title: L('确认同步到线上', 'Confirm Online Sync'),
+        message: L(
+          `确定将选中的 ${files.length} 个文件增量同步到 ${syncBinding?.platformLabel || '线上平台'}（${syncBinding?.projectUrl || ''}）吗？`,
+          `Push ${files.length} selected file(s) to ${syncBinding?.platformLabel || 'remote platform'} (${syncBinding?.projectUrl || ''})?`
+        ),
+        confirmLabel: L('立即推送', 'Push Now')
+      })
       if (!ok) return
       syncPushBusy = true
       renderSyncModal()
@@ -4445,6 +4615,8 @@ async function handleAction(el: HTMLElement): Promise<void> {
         } else {
           showToast(`部分或全部同步失败：${res.error || res.summary}`, 'error')
         }
+      } catch (err) {
+        showToast(`线上同步异常：${err instanceof Error ? err.message : String(err)}`, 'error')
       } finally {
         syncPushBusy = false
         renderSyncModal()
@@ -4907,6 +5079,17 @@ async function boot(): Promise<void> {
 
   window.addEventListener('keydown', (ev) => {
     const target = ev.target as HTMLElement | null
+
+    if (activeDialog) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        closeActiveDialog(false)
+      } else if (ev.key === 'Enter') {
+        ev.preventDefault()
+        closeActiveDialog(true)
+      }
+      return
+    }
 
     if (target instanceof HTMLInputElement && target.hasAttribute('data-custom-base-input')) {
       if (ev.key === 'Enter') {

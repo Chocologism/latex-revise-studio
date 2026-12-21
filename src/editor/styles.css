@@ -3551,6 +3551,32 @@ html.light {
   color: var(--fg-3);
 }
 
+.dialog-modal-backdrop {
+  z-index: 80;
+}
+
+.dialog-modal {
+  max-width: 440px;
+}
+
+.dialog-msg {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--fg);
+  word-break: break-word;
+}
+
+.btn.danger {
+  background: var(--del-fg);
+  color: #fff;
+  border-color: transparent;
+}
+
+.btn.danger:hover {
+  opacity: 0.92;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
