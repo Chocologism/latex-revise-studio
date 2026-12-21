@@ -413,8 +413,43 @@ def cmd_pull_check(req: dict) -> dict:
     return {"ok": True, "committed": committed}
 
 
-def _index_entities(entities_json: dict | None) -> tuple[dict[str, str], dict[str, tuple[str, str]], str]:
-    """Build folder path -> id and file path -> (type, id) lookup from /project/<id>/entities."""
+def _walk_root_folder(folder: dict) -> tuple[dict[str, str], dict[str, tuple[str, str]], str]:
+    """Index folders and files relative to a given Overleaf folder node."""
+    folders: dict[str, str] = {}
+    files: dict[str, tuple[str, str]] = {}
+    root_id = str(folder.get("_id") or folder.get("id") or "")
+    folders[""] = root_id
+
+    def walk(cur: dict, prefix: str) -> None:
+        for d in cur.get("docs") or []:
+            name = d.get("name")
+            did = d.get("_id") or d.get("id")
+            if name and did:
+                p = f"{prefix}/{name}" if prefix else str(name)
+                files[p] = ("doc", str(did))
+        for f in cur.get("fileRefs") or []:
+            name = f.get("name")
+            fid = f.get("_id") or f.get("id")
+            if name and fid:
+                p = f"{prefix}/{name}" if prefix else str(name)
+                files[p] = ("file", str(fid))
+        for sub in cur.get("folders") or []:
+            sname = sub.get("name")
+            sid = sub.get("_id") or sub.get("id")
+            if sname and sid:
+                sub_p = f"{prefix}/{sname}" if prefix else str(sname)
+                folders[sub_p] = str(sid)
+                walk(sub, sub_p)
+
+    walk(folder, "")
+    return folders, files, root_id
+
+
+def _index_entities(
+    entities_json: dict | None,
+    expected_paths: list[str] | None = None,
+) -> tuple[dict[str, str], dict[str, tuple[str, str]], str]:
+    """Build folder path -> id and file path -> (type, id) lookup from /project/<id>/entities or joinProject."""
     folders: dict[str, str] = {}
     files: dict[str, tuple[str, str]] = {}
     root_id = ""
@@ -439,28 +474,69 @@ def _index_entities(entities_json: dict | None) -> tuple[dict[str, str], dict[st
     if isinstance(rf, list) and rf:
         rf = rf[0]
     if isinstance(rf, dict):
-        root_id = str(rf.get("_id") or "")
-        folders[""] = root_id
+        def _folder_has_entries(fld: dict) -> bool:
+            if fld.get("docs") or fld.get("fileRefs"):
+                return True
+            return any(isinstance(c, dict) and _folder_has_entries(c) for c in (fld.get("folders") or []))
 
-        def walk(folder: dict, prefix: str) -> None:
-            for d in folder.get("docs") or []:
-                name, did = d.get("name"), d.get("_id")
-                if name and did:
-                    p = f"{prefix}/{name}" if prefix else str(name)
-                    files[p] = ("doc", str(did))
-            for f in folder.get("fileRefs") or []:
-                name, fid = f.get("name"), f.get("_id")
-                if name and fid:
-                    p = f"{prefix}/{name}" if prefix else str(name)
-                    files[p] = ("file", str(fid))
-            for sub in folder.get("folders") or []:
-                sname, sid = sub.get("name"), sub.get("_id")
-                if sname and sid:
-                    sub_p = f"{prefix}/{sname}" if prefix else str(sname)
-                    folders[sub_p] = str(sid)
-                    walk(sub, sub_p)
+        def _folder_has_docs(fld: dict) -> bool:
+            if fld.get("docs"):
+                return True
+            return any(isinstance(c, dict) and _folder_has_docs(c) for c in (fld.get("folders") or []))
 
-        walk(rf, "")
+        def _score_candidate(
+            cand_folders: dict[str, str], cand_files: dict[str, tuple[str, str]]
+        ) -> tuple[int, int, int]:
+            if not expected_paths:
+                return (0, 0, 0)
+            doc_hits = 0
+            file_hits = 0
+            dir_hits = 0
+            for raw_p in expected_paths:
+                rp = raw_p.lstrip("/")
+                ent = cand_files.get(rp)
+                if ent is not None:
+                    if ent[0] == "doc":
+                        doc_hits += 1
+                    else:
+                        file_hits += 1
+                parent = str(Path(rp).parent).replace("\\", "/")
+                if parent and parent != "." and parent in cand_folders:
+                    dir_hits += 1
+            return (doc_hits, file_hits, dir_hits)
+
+        base_indexed = _walk_root_folder(rf)
+        top_docs = rf.get("docs") or []
+        top_file_refs = rf.get("fileRefs") or []
+        top_folders = [
+            c for c in (rf.get("folders") or []) if isinstance(c, dict) and str(c.get("name") or "") != "__MACOSX"
+        ]
+        if top_docs:
+            return base_indexed
+
+        populated_top_folders = [c for c in top_folders if _folder_has_entries(c)]
+        base_score = _score_candidate(base_indexed[0], base_indexed[1])
+
+        # Case 1: Clean single wrapper folder (mirrors `_extract_zip_safely`)
+        if not top_file_refs and len(populated_top_folders) == 1:
+            cand_indexed = _walk_root_folder(populated_top_folders[0])
+            cand_score = _score_candidate(cand_indexed[0], cand_indexed[1])
+            # Respect explicit wrapper-prefixed local repos if base matches better
+            if expected_paths and base_score > cand_score:
+                return base_indexed
+            return cand_indexed
+
+        # Case 2: Wrapper folder alongside a stray non-doc folder at root (e.g. prior upload)
+        doc_folders = [c for c in top_folders if _folder_has_docs(c)]
+        if len(doc_folders) == 1 and expected_paths:
+            cand_indexed = _walk_root_folder(doc_folders[0])
+            cand_score = _score_candidate(cand_indexed[0], cand_indexed[1])
+            # Unwrap only when the unique doc folder matches at least as well as root
+            # and actually matches at least one expected file or parent directory.
+            if cand_score >= base_score and any(cand_score):
+                return cand_indexed
+
+        return base_indexed
     return folders, files, root_id
 
 
@@ -604,6 +680,39 @@ class _SimpleWebSocket:
 
 
 _OT_TOKEN_RE = re.compile(r"\\[A-Za-z@]+\*?|[^\W_]+|\s+|.", re.DOTALL)
+
+
+def _decode_overleaf_str(s: str) -> str:
+    """Decode Overleaf Socket.IO 0.9 latin1-wrapped UTF-8 wire strings into real Unicode."""
+    try:
+        return s.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return s
+
+
+def _encode_overleaf_str(s: str) -> str:
+    """Encode real Unicode into Overleaf Socket.IO 0.9 latin1-wrapped UTF-8 wire strings."""
+    return s.encode("utf-8").decode("latin-1")
+
+
+def _detect_overleaf_latin1_wire(lines: list[str]) -> bool:
+    """Detect whether joinDoc returned Overleaf 0.9 latin1-wrapped UTF-8 strings."""
+    saw_wrapped = False
+    for ln in lines:
+        if ln.isascii():
+            continue
+        # Latin1-wrapped UTF-8 can only ever contain codepoints <= 0xFF;
+        # any codepoint > 0xFF proves the server is already sending real Unicode.
+        if any(ord(ch) > 0xFF for ch in ln):
+            return False
+        try:
+            decoded = ln.encode("latin-1").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            # Real Unicode Latin-1 text (e.g. 'ü', '±', '°') fails raw UTF-8 decode
+            return False
+        if decoded != ln:
+            saw_wrapped = True
+    return saw_wrapped
 
 
 def _utf16_len(text: str) -> int:
@@ -885,13 +994,30 @@ class OverleafRealtimeSession:
                 return lines, version, ranges
         raise RuntimeError(f"Timed out waiting for joinDoc({doc_id})")
 
-    def apply_ot_chunks(self, doc_id: str, start_version: int, chunks: list[list[dict]]) -> int:
+    def apply_ot_chunks(
+        self,
+        doc_id: str,
+        start_version: int,
+        chunks: list[list[dict]],
+        wire_latin1: bool = False,
+    ) -> int:
         assert self.ws is not None
         cur_v = start_version
         for idx, chunk in enumerate(chunks):
             aid = self._next_ack()
             ack_prefix = f"6:::{aid}+"
-            payload = {"doc": doc_id, "op": chunk, "v": cur_v}
+            wire_chunk = (
+                [
+                    {
+                        k: (_encode_overleaf_str(v) if k in ("d", "i") and isinstance(v, str) else v)
+                        for k, v in op.items()
+                    }
+                    for op in chunk
+                ]
+                if wire_latin1
+                else chunk
+            )
+            payload = {"doc": doc_id, "op": wire_chunk, "v": cur_v}
             self.ws.send_text(
                 f"5:{aid}+::"
                 + json.dumps(
@@ -901,7 +1027,6 @@ class OverleafRealtimeSession:
                 )
             )
 
-            ack_ok = False
             applied_v: int | None = None
             for _ in range(80):
                 msg = self._recv_non_heartbeat()
@@ -910,11 +1035,12 @@ class OverleafRealtimeSession:
                 if msg.startswith("7::"):
                     raise RuntimeError(f"Socket.IO error during applyOtUpdate: {msg[:200]}")
                 if msg.startswith(ack_prefix):
+                    # Classic Overleaf Socket.IO 0.9 confirms via `otUpdateApplied` without
+                    # requiring a `6:::` ack, but still surface explicit rejection acks immediately.
                     raw_ack = msg[len(ack_prefix) :]
                     ack_args = json.loads(raw_ack) if raw_ack else []
                     if isinstance(ack_args, list) and ack_args and ack_args[0]:
                         raise RuntimeError(f"applyOtUpdate rejected (chunk {idx + 1}/{len(chunks)}): {ack_args[0]}")
-                    ack_ok = True
                 elif msg.startswith("5:::"):
                     ev = json.loads(msg[4:])
                     ev_name = ev.get("name")
@@ -932,10 +1058,10 @@ class OverleafRealtimeSession:
                                 "检测到合作者正在同时在线编辑该文档，已安全中止 OT 推送以防冲突，请先重新拉取检查。"
                             )
                         applied_v = int(applied.get("v", cur_v))
-                if ack_ok and applied_v is not None:
+                if applied_v is not None:
                     break
 
-            if not ack_ok or applied_v is None:
+            if applied_v is None:
                 raise RuntimeError(
                     f"Timed out waiting for otUpdateApplied confirmation (chunk {idx + 1}/{len(chunks)})"
                 )
@@ -982,9 +1108,15 @@ def cmd_push(req: dict) -> dict:
     actions = req.get("actions") or []
     allow_delete = bool(req.get("allowDelete"))
 
+    expected_remote_paths = [
+        str(a.get("remotePath") or a.get("file") or "").lstrip("/")
+        for a in actions
+        if str(a.get("remotePath") or a.get("file") or "").strip()
+    ]
+
     client = OverleafHttpClient(base_url, cookie)
     csrf, entities = client.fetch_csrf_and_entities(project_id)
-    folders, files_map, root_folder_id = _index_entities(entities)
+    folders, files_map, root_folder_id = _index_entities(entities, expected_paths=expected_remote_paths)
 
     has_text_updates = any(
         str(a.get("action") or "update") == "update" and str(a.get("kind") or "") == "text"
@@ -1001,7 +1133,7 @@ def cmd_push(req: dict) -> dict:
             proj_meta = candidate.connect()
             rt_session = candidate
             if proj_meta:
-                sf, sfiles, sroot = _index_entities(proj_meta)
+                sf, sfiles, sroot = _index_entities(proj_meta, expected_paths=expected_remote_paths)
                 if sroot:
                     folders, files_map, root_folder_id = sf, sfiles, sroot
         except AuthError:
@@ -1092,6 +1224,17 @@ def cmd_push(req: dict) -> dict:
                         continue
 
                     target_ent = files_map.get(remote_rel)
+                    if target_ent is None and op == "update" and kind == "text":
+                        # Unambiguous suffix fallback (e.g. remote project wrapped in a top-level folder)
+                        suffix = f"/{remote_rel}"
+                        doc_hits = [
+                            (k, v)
+                            for k, v in files_map.items()
+                            if v[0] == "doc" and (k == remote_rel or k.endswith(suffix))
+                        ]
+                        if len(doc_hits) == 1:
+                            target_ent = doc_hits[0][1]
+
                     is_text_update = op == "update" and kind == "text" and not (
                         target_ent is not None and target_ent[0] == "file"
                     )
@@ -1109,17 +1252,21 @@ def cmd_push(req: dict) -> dict:
                             )
                             continue
                         if target_ent is None or target_ent[0] != "doc":
+                            known_docs = sorted(k for k, v in files_map.items() if v[0] == "doc")[:8]
+                            hint = f"；已索引文档：{', '.join(known_docs)}" if known_docs else "（目录树未索引到任何 doc）"
                             failed.append(
                                 {
                                     "file": local_rel,
-                                    "error": f"未在线上项目目录树中找到文本文档 {remote_rel}（已安全中止以防覆盖异常）",
+                                    "error": f"未在线上项目目录树中找到文本文档 {remote_rel}{hint}（已安全中止以防覆盖异常）",
                                 }
                             )
                             continue
                         doc_id = target_ent[1]
                         doc_lines, version, ranges = rt_session.join_doc(doc_id)
                         try:
-                            remote_text = "\n".join(doc_lines)
+                            wire_latin1 = _detect_overleaf_latin1_wire(doc_lines)
+                            decoded_lines = [_decode_overleaf_str(ln) for ln in doc_lines] if wire_latin1 else doc_lines
+                            remote_text = "\n".join(decoded_lines)
                             local_text = abs_local.read_text(encoding="utf-8")
                             ops = compute_surgical_ot_ops(remote_text, local_text)
                             if ops:
@@ -1131,7 +1278,7 @@ def cmd_push(req: dict) -> dict:
                                 expected_local = local_text.replace("\r\n", "\n").replace("\r", "\n") if "\r" not in remote_text else local_text
                                 if sim_chunked != expected_local:
                                     raise RuntimeError("OT chunked replay verification failed; aborted with zero remote writes")
-                                rt_session.apply_ot_chunks(doc_id, version, chunks)
+                                rt_session.apply_ot_chunks(doc_id, version, chunks, wire_latin1=wire_latin1)
                                 ot_ops_total += len(ops)
                             ot_docs_count += 1
                             preserved_comments_total += len((ranges or {}).get("comments") or [])

@@ -3020,12 +3020,16 @@ async function submitFinishRound(): Promise<void> {
   renderCompareBar()
   try {
     const archiveLabel = roundArchiveLabelDraft.trim()
-    const res = await orca.plugin.request('studio.finishRound', {
-      worktreePath: doc.worktreePath,
-      createNextRound: roundCreateNext,
-      ...(roundCreateNext && nextBranch ? { nextBranchName: nextBranch } : {}),
-      ...(archiveLabel ? { archiveLabel } : {})
-    })
+    const res = await orca.plugin.request(
+      'studio.finishRound',
+      {
+        worktreePath: doc.worktreePath,
+        createNextRound: roundCreateNext,
+        ...(roundCreateNext && nextBranch ? { nextBranchName: nextBranch } : {}),
+        ...(archiveLabel ? { archiveLabel } : {})
+      },
+      { timeoutMs: 60_000 }
+    )
     if (!res.ok) {
       showToast(`${L('结束大轮失败：', 'Finish round failed: ')}${res.error || ''}`, 'error')
       return
@@ -4527,9 +4531,11 @@ async function handleAction(el: HTMLElement): Promise<void> {
       syncSelectedFiles.clear()
       renderSyncModal()
       try {
-        const res = await orca.plugin.request('studio.remoteSyncPreflight', {
-          worktreePath: currentDoc.worktreePath
-        })
+        const res = await orca.plugin.request(
+          'studio.remoteSyncPreflight',
+          { worktreePath: currentDoc.worktreePath },
+          { timeoutMs: 120_000 }
+        )
         syncPreflight = res
         if (res.binding) syncBinding = res.binding
         if (res.ok && !res.blocked) {
@@ -4597,12 +4603,16 @@ async function handleAction(el: HTMLElement): Promise<void> {
       syncPushBusy = true
       renderSyncModal()
       try {
-        const res = await orca.plugin.request('studio.remoteSyncPush', {
-          worktreePath: currentDoc.worktreePath,
-          selectedFiles: files,
-          allowDelete: syncAllowDelete,
-          mergeToMainAfter: syncMergeAfter
-        })
+        const res = await orca.plugin.request(
+          'studio.remoteSyncPush',
+          {
+            worktreePath: currentDoc.worktreePath,
+            selectedFiles: files,
+            allowDelete: syncAllowDelete,
+            mergeToMainAfter: syncMergeAfter
+          },
+          { timeoutMs: 120_000 }
+        )
         if (res.document) {
           applyCommentDrafts(res.document)
           currentDoc = res.document
@@ -4696,9 +4706,11 @@ async function handleAction(el: HTMLElement): Promise<void> {
       isCompiling = true
       renderTopbar()
       try {
-        const res = await orca.plugin.request('studio.recompilePdf', {
-          worktreePath: currentDoc.worktreePath
-        })
+        const res = await orca.plugin.request(
+          'studio.recompilePdf',
+          { worktreePath: currentDoc.worktreePath },
+          { timeoutMs: 120_000 }
+        )
         if (res.document) {
           applyCommentDrafts(res.document)
           currentDoc = res.document

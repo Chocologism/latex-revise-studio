@@ -33,6 +33,17 @@ interface MockOverleafServerOpts {
   entitiesFormat?: 'rootFolder' | 'flat-no-ids'
   disableSocketIo?: boolean
   injectCollaboratorOpOnUpdate?: boolean
+  latin1WireEncoding?: boolean
+  omitOtAck?: boolean
+  wrapperFolderName?: string
+  extraRootFolders?: Array<{
+    _id: string
+    name: string
+    docs?: Array<{ _id: string; name: string }>
+    fileRefs?: Array<{ _id: string; name: string }>
+    folders?: unknown[]
+  }>
+  initialBinaryFiles?: Record<string, Buffer>
   initialDocText: string
   initialDocVersion?: number
   initialComments?: MockCommentRange[]
@@ -104,19 +115,59 @@ function createMockOverleafServer(opts: MockOverleafServerOpts) {
   let remoteDocText = opts.initialDocText
   let remoteDocVersion = opts.initialDocVersion ?? 10
   let commentRanges: MockCommentRange[] = (opts.initialComments ?? []).map((c) => ({ ...c }))
-  let remoteZip = createZipBuffer({ 'main.tex': remoteDocText })
+  const zipPrefix = opts.wrapperFolderName ? `${opts.wrapperFolderName}/` : ''
+  const buildZipEntries = (docText: string): Record<string, Buffer | string> => {
+    const entries: Record<string, Buffer | string> = {
+      [`${zipPrefix}main.tex`]: docText
+    }
+    for (const [rel, buf] of Object.entries(opts.initialBinaryFiles ?? {})) {
+      entries[`${zipPrefix}${rel}`] = buf
+    }
+    return entries
+  }
+  let remoteZip = createZipBuffer(buildZipEntries(remoteDocText))
 
   const createdFolders: string[] = []
   const uploadedFiles: { folderId: string; filename: string; csrf: string; cookie: string; bytes: number }[] = []
   const appliedOtChunks: { v: number; opCount: number }[] = []
   const sockets = new Set<Duplex>()
 
-  const rootFolderObj = {
-    _id: 'root00000000000000000001',
-    docs: [{ _id: 'doc1', name: 'main.tex' }],
-    fileRefs: [],
-    folders: []
-  }
+  const innerFolders = Object.keys(opts.initialBinaryFiles ?? {}).some((k) => k.startsWith('figs/'))
+    ? [
+        {
+          _id: 'fld_wrapper_figs',
+          name: 'figs',
+          docs: [],
+          fileRefs: Object.keys(opts.initialBinaryFiles ?? {})
+            .filter((k) => k.startsWith('figs/'))
+            .map((k, idx) => ({ _id: `f_init_${idx}`, name: k.slice('figs/'.length) })),
+          folders: []
+        }
+      ]
+    : []
+
+  const rootFolderObj = opts.wrapperFolderName
+    ? {
+        _id: 'root00000000000000000001',
+        docs: [],
+        fileRefs: [],
+        folders: [
+          {
+            _id: 'fld_wrapper_001',
+            name: opts.wrapperFolderName,
+            docs: [{ _id: 'doc1', name: 'main.tex' }],
+            fileRefs: [],
+            folders: innerFolders
+          },
+          ...(opts.extraRootFolders ?? [])
+        ]
+      }
+    : {
+        _id: 'root00000000000000000001',
+        docs: [{ _id: 'doc1', name: 'main.tex' }],
+        fileRefs: [],
+        folders: innerFolders
+      }
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1')
@@ -290,7 +341,10 @@ function createMockOverleafServer(opts: MockOverleafServerOpts) {
         if (ev.name === 'joinProject') {
           sendSio(`6:::${ackId}+${JSON.stringify([null, { _id: opts.projectId, rootFolder: [rootFolderObj] }, 'owner', 2])}`)
         } else if (ev.name === 'joinDoc') {
-          const lines = remoteDocText.split('\n')
+          const rawLines = remoteDocText.split('\n')
+          const lines = opts.latin1WireEncoding
+            ? rawLines.map((ln) => Buffer.from(ln, 'utf8').toString('latin1'))
+            : rawLines
           const ranges = {
             comments: commentRanges.map((c) => ({ id: c.id, op: { p: c.p, c: c.text, t: c.id } })),
             changes: []
@@ -300,7 +354,7 @@ function createMockOverleafServer(opts: MockOverleafServerOpts) {
           const docId = String(ev.args?.[0] ?? '')
           const upd = ev.args?.[1] as { doc: string; v: number; op: MockOtOp[] }
           if (opts.injectCollaboratorOpOnUpdate) {
-            sendSio(`6:::${ackId}+[null]`)
+            if (!opts.omitOtAck) sendSio(`6:::${ackId}+[null]`)
             sendSio(
               `5:::${JSON.stringify({
                 name: 'otUpdateApplied',
@@ -310,22 +364,38 @@ function createMockOverleafServer(opts: MockOverleafServerOpts) {
             continue
           }
           if (upd.v !== remoteDocVersion) {
-            sendSio(`6:::${ackId}+${JSON.stringify(['version mismatch'])}`)
+            if (!opts.omitOtAck) sendSio(`6:::${ackId}+${JSON.stringify(['version mismatch'])}`)
             sendSio(`5:::${JSON.stringify({ name: 'otUpdateError', args: ['version mismatch'] })}`)
             continue
           }
           try {
-            const res = applyMockShareJsUpdate(remoteDocText, commentRanges, upd.op)
+            const decodedOps: MockOtOp[] = opts.latin1WireEncoding
+              ? upd.op.map((comp) => {
+                  const decodeLatin1Wire = (s: string): string => {
+                    for (let i = 0; i < s.length; i++) {
+                      if (s.charCodeAt(i) > 0xff) {
+                        throw new Error(`Expected latin1-wrapped UTF-8 wire string, got raw codepoint U+${s.charCodeAt(i).toString(16)}`)
+                      }
+                    }
+                    return Buffer.from(s, 'latin1').toString('utf8')
+                  }
+                  const out: MockOtOp = { p: comp.p }
+                  if (typeof comp.d === 'string') out.d = decodeLatin1Wire(comp.d)
+                  if (typeof comp.i === 'string') out.i = decodeLatin1Wire(comp.i)
+                  return out
+                })
+              : upd.op
+            const res = applyMockShareJsUpdate(remoteDocText, commentRanges, decodedOps)
             const appliedBaseV = remoteDocVersion
             remoteDocText = res.nextText
             commentRanges = res.nextComments
             remoteDocVersion += 1
-            remoteZip = createZipBuffer({ 'main.tex': remoteDocText })
+            remoteZip = createZipBuffer(buildZipEntries(remoteDocText))
             appliedOtChunks.push({ v: appliedBaseV, opCount: upd.op.length })
-            sendSio(`6:::${ackId}+[null]`)
+            if (!opts.omitOtAck) sendSio(`6:::${ackId}+[null]`)
             sendSio(`5:::${JSON.stringify({ name: 'otUpdateApplied', args: [{ v: appliedBaseV, doc: docId }] })}`)
           } catch (err) {
-            sendSio(`6:::${ackId}+${JSON.stringify([String(err)])}`)
+            if (!opts.omitOtAck) sendSio(`6:::${ackId}+${JSON.stringify([String(err)])}`)
             sendSio(`5:::${JSON.stringify({ name: 'otUpdateError', args: [String(err)] })}`)
           }
         }
@@ -996,4 +1066,230 @@ test('online sync preflight & push stay anchored to merge-base/main even when UI
     else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('Overleaf 0.9 latin1-wrapped UTF-8 OT wire, no-ACK otUpdateApplied, and wrapped top-level folder sync losslessly', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-sync-ol09-'))
+  const repo = path.join(root, 'wrapped_paper')
+  const wt = path.join(root, 'wrapped_paper-wt-R1')
+  fs.mkdirSync(path.join(repo, 'source', 'figs'), { recursive: true })
+
+  const baseTex =
+    '\\documentclass{article}\n' +
+    '\\begin{document}\n' +
+    '% 批注保留测试：中文注释与符号 — α ≤ β\n' +
+    'Initial sentence before the wrapped figure.\n' +
+    'Untouched tail anchor with 中文批注 intact.\n' +
+    '\\end{document}\n'
+  const revisedTex =
+    '\\documentclass{article}\n' +
+    '\\begin{document}\n' +
+    '% 批注保留测试：中文注释与符号 — α ≤ β\n' +
+    'Updated sentence — adding 中文术语 & σ ≤ 0.1 precision.\n' +
+    'Untouched tail anchor with 中文批注 intact.\n' +
+    '\\end{document}\n'
+
+  const basePdf = Buffer.from('%PDF-1.4\n% old figure\n', 'utf8')
+  const newPdf = Buffer.from('%PDF-1.4\n% revised figure with new curves\n', 'utf8')
+  fs.writeFileSync(path.join(repo, 'source', 'main.tex'), baseTex, 'utf8')
+  fs.writeFileSync(path.join(repo, 'source', 'figs', 'plot.pdf'), basePdf)
+
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
+
+  fs.writeFileSync(path.join(wt, 'source', 'main.tex'), revisedTex, 'utf8')
+  fs.writeFileSync(path.join(wt, 'source', 'figs', 'plot.pdf'), newPdf)
+
+  const cookiePath = path.join(root, 'mock.cookie')
+  fs.writeFileSync(cookiePath, 'overleaf.sid=ol09-token-789\n', { mode: 0o600 })
+  fs.chmodSync(cookiePath, 0o600)
+
+  const projectId = '6af1234567890abcdef77777'
+  const anchor1 = '中文注释与符号'
+  const anchor2 = '中文批注 intact'
+  const mockSrv = createMockOverleafServer({
+    projectId,
+    cookieToken: 'ol09-token-789',
+    dialect: 'classic-joinProjectResponse',
+    latin1WireEncoding: true,
+    omitOtAck: true,
+    wrapperFolderName: 'Wrapped_Paper_Root',
+    extraRootFolders: [
+      {
+        _id: 'fld_stray_root_figs',
+        name: 'figs',
+        docs: [],
+        fileRefs: [{ _id: 'f_stray', name: 'old_stray.pdf' }],
+        folders: []
+      }
+    ],
+    initialBinaryFiles: { 'figs/plot.pdf': basePdf },
+    initialDocText: baseTex,
+    initialDocVersion: 19,
+    initialComments: [
+      { id: 'c_head', p: baseTex.indexOf(anchor1), text: anchor1 },
+      { id: 'c_tail', p: baseTex.indexOf(anchor2), text: anchor2 }
+    ]
+  })
+
+  await new Promise<void>((resolve) => mockSrv.server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = mockSrv.server.address() as { port: number }
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    },
+    settings: { botNameOrId: 'Revision Bot', runnerMode: 'orca-bot', maxConcurrency: 3 }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('studio.openReview', { worktreePath: wt })
+    await worker.request('studio.saveSyncConfig', {
+      worktreePath: wt,
+      projectUrl: `${baseUrl}/project/${projectId}`,
+      platformUpdate: {
+        id: 'mock-ol09',
+        kind: 'custom',
+        label: 'Mock Overleaf CE 0.9',
+        baseUrl,
+        cookieMode: 'file',
+        cookieFilePath: cookiePath
+      }
+    })
+
+    const pre = await worker.request('studio.remoteSyncPreflight', { worktreePath: wt })
+    assert.equal(pre.ok, true)
+    assert.equal(pre.blocked, false)
+    assert.equal(pre.pulledFresh, true)
+    assert.deepEqual(
+      pre.actions.map((a) => `${a.action}:${a.remotePath}`).sort(),
+      ['update:figs/plot.pdf', 'update:main.tex']
+    )
+
+    const pushRes = await worker.request('studio.remoteSyncPush', {
+      worktreePath: wt,
+      selectedFiles: ['source/main.tex', 'source/figs/plot.pdf'],
+      mergeToMainAfter: false
+    })
+    assert.equal(pushRes.ok, true)
+    assert.equal(pushRes.pushedCount, 2)
+    assert.equal(pushRes.otDocsCount, 1)
+    assert.equal(pushRes.preservedCommentsCount, 2)
+    assert.equal(pushRes.uploadedCount, 1)
+
+    const st = mockSrv.getState()
+    assert.equal(st.remoteDocText, revisedTex)
+    assert.equal(st.remoteDocVersion, 20)
+    // Binary upload MUST land inside the wrapped project's real figs folder, NOT the stray root folder!
+    assert.deepEqual(st.createdFolders, [])
+    assert.equal(st.uploadedFiles.length, 1)
+    assert.equal(st.uploadedFiles[0].folderId, 'fld_wrapper_figs')
+    assert.equal(st.uploadedFiles[0].filename, 'plot.pdf')
+
+    // Both Unicode comment anchors must survive at exact shifted UTF-16 offsets
+    const cHead = st.commentRanges.find((c) => c.id === 'c_head')!
+    const cTail = st.commentRanges.find((c) => c.id === 'c_tail')!
+    assert.equal(cHead.text, anchor1)
+    assert.equal(cHead.p, revisedTex.indexOf(anchor1))
+    assert.equal(cTail.text, anchor2)
+    assert.equal(cTail.p, revisedTex.indexOf(anchor2))
+  } finally {
+    await worker.deactivate()
+    mockSrv.closeAll()
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Python bridge latin1 wire detector and entity unwrapper guard against false positives', () => {
+  const py = resolvePythonBin()
+  const out = execFileSync(
+    py,
+    [
+      '-c',
+      `import json, sys
+sys.path.insert(0, sys.argv[1])
+import overleaf_sync_bridge as b
+
+# 1. Wire detection edge cases
+assert b._detect_overleaf_latin1_wire(["plain ascii", "line 2"]) is False
+assert b._detect_overleaf_latin1_wire(["Real Unicode 中文 — 🔭"]) is False
+assert b._detect_overleaf_latin1_wire(["Müller et al. ± 0.5°"]) is False
+wrapped = [b._encode_overleaf_str("% 中文注释 — α ≤ β"), "ascii line"]
+assert b._detect_overleaf_latin1_wire(wrapped) is True
+assert b._decode_overleaf_str(wrapped[0]) == "% 中文注释 — α ≤ β"
+
+# 2. Split non-wrapper project (src/main.tex + figs/plot.pdf) MUST NOT unwrap src/
+split_tree = {
+    "rootFolder": [{
+        "_id": "root_id",
+        "docs": [],
+        "fileRefs": [],
+        "folders": [
+            {"_id": "fld_src", "name": "src", "docs": [{"_id": "d1", "name": "main.tex"}], "fileRefs": [], "folders": []},
+            {"_id": "fld_figs", "name": "figs", "docs": [], "fileRefs": [{"_id": "f1", "name": "plot.pdf"}], "folders": []},
+        ],
+    }]
+}
+f_split, files_split, rid_split = b._index_entities(split_tree, expected_paths=["src/main.tex", "figs/plot.pdf"])
+assert rid_split == "root_id", f"wrongly unwrapped split project: {rid_split}"
+assert files_split["src/main.tex"] == ("doc", "d1")
+assert f_split["figs"] == "fld_figs"
+
+# Binary-only push on split project MUST ALSO stay at root
+f_split2, _, rid_split2 = b._index_entities(split_tree, expected_paths=["figs/plot.pdf"])
+assert rid_split2 == "root_id"
+assert f_split2["figs"] == "fld_figs"
+
+# 3. Single wrapper folder + __MACOSX + empty folder unwraps when local paths are unwrapped,
+#    but stays at root if local paths explicitly include the wrapper folder prefix.
+wrapped_tree = {
+    "rootFolder": [{
+        "_id": "root_id",
+        "docs": [],
+        "fileRefs": [],
+        "folders": [
+            {
+                "id": "wrapper_id",
+                "name": "PaperZip",
+                "docs": [{"id": "d_main", "name": "main.tex"}],
+                "fileRefs": [],
+                "folders": [{"id": "inner_figs", "name": "figs", "docs": [], "fileRefs": [], "folders": []}],
+            },
+            {"_id": "mac_id", "name": "__MACOSX", "docs": [], "fileRefs": [{"_id": "m1", "name": "._main.tex"}], "folders": []},
+            {"_id": "empty_id", "name": "empty", "docs": [], "fileRefs": [], "folders": []},
+        ],
+    }]
+}
+fw, filesw, ridw = b._index_entities(wrapped_tree, expected_paths=["main.tex", "figs/new.pdf"])
+assert ridw == "wrapper_id"
+assert filesw["main.tex"] == ("doc", "d_main")
+assert fw["figs"] == "inner_figs"
+
+_, files_prefixed, rid_prefixed = b._index_entities(wrapped_tree, expected_paths=["PaperZip/main.tex"])
+assert rid_prefixed == "root_id"
+assert files_prefixed["PaperZip/main.tex"] == ("doc", "d_main")
+
+print(json.dumps({"ok": True}))`,
+      BRIDGE_SCRIPT_DIR
+    ],
+    { encoding: 'utf8' }
+  )
+  assert.equal(JSON.parse(out.trim()).ok, true)
 })
