@@ -2162,10 +2162,17 @@ function renderDiffHtml(h: ReviewHunk): string {
   const showCtx = typoMode === 'code'
   const before = showCtx && h.contextBefore.trim() ? `<div class="diff-context before">${escapeHtml(h.contextBefore.trim())}</div>` : ''
   const after = showCtx && h.contextAfter.trim() ? `<div class="diff-context after">${escapeHtml(h.contextAfter.trim())}</div>` : ''
+  const inlineDiff =
+    h.liveDirection === 'cloud-to-local' && scope === 'full'
+      ? computeWordDiff(
+          hideComments ? foldLatexCommentLines(h.newText).visibleText : h.newText,
+          activeLeftText
+        )
+      : activeDiff
   return (
     scopeBar +
     commentFoldBanner +
-    `<div>${before}<div class="diff-text ${modeCls}">${renderDiffInlineHtml(activeDiff, {
+    `<div>${before}<div class="diff-text ${modeCls}">${renderDiffInlineHtml(inlineDiff, {
       hunkId: h.hunkId,
       mode: typoMode,
       allowFold: true,
@@ -2341,10 +2348,11 @@ function renderCardHtml(h: ReviewHunk, multiFile: boolean): string {
 
   let primaryLiveBtns = ''
   if (!ro && h.liveDirection === 'cloud-to-local') {
+    const autoOn = Boolean(currentDoc?.liveCloud?.autoAbsorbEnabled)
     primaryLiveBtns =
       `<button class="btn primary cloud-absorb-btn" data-action="absorb-cloud-hunk" data-hunk="${id}"${isPushingThis ? ' disabled' : ''}>` +
-      `${isPushingThis ? `${icon('loader', 13, 'spin')}${L('同步中…', 'Syncing…')}` : `${icon('download', 13)}${L('立即同步到本地', 'Sync to Local')}`}</button>` +
-      `<span class="inline-edit-hint">${L('空闲 5s 自动同步', 'Auto-syncs in 5s')}</span>`
+      `${isPushingThis ? `${icon('loader', 13, 'spin')}${L('同步中…', 'Syncing…')}` : `${icon('download', 13)}${L('同步到本地', 'Sync to Local')}`}</button>` +
+      `<span class="inline-edit-hint">${autoOn ? L('空闲 5s 自动同步', 'Auto-syncs in 5s') : L('本地文件尚未改动', 'Local file untouched')}</span>`
   } else if (!ro && h.liveDirection === 'bidirectional-conflict') {
     primaryLiveBtns =
       `<button class="btn primary" data-action="push-hunk-cloud" data-hunk="${id}" data-conflict-res="use-local"${isPushingThis ? ' disabled' : ''}>` +
@@ -3426,8 +3434,10 @@ function renderStudioBanners(): void {
     )
   }
 
+  const isLiveCloudActive = Boolean(doc.isLiveCloudBaseline || doc.liveCloud?.connected)
   if (
     mirror?.hasUpdates &&
+    !isLiveCloudActive &&
     !previewingOnline &&
     dismissedOnlineMirrorCommit !== mirror.commit
   ) {
@@ -3571,6 +3581,15 @@ function renderCompareBar(): void {
     } else {
       livePresenceHtml = `<span class="live-presence-idle" title="${L('已与云端保持实时 Socket.IO 连接，协作者上线或编辑时会立即显示光标与内容', 'Connected to Overleaf via live Socket.IO')}">🟢 ${L('云端在线（无他人同时编辑）', 'Cloud Live (solo)')}</span>`
     }
+    if (!doc.isReadOnly && !doc.customTargetRef) {
+      const autoOn = Boolean(liveState.autoAbsorbEnabled)
+      livePresenceHtml +=
+        `<button type="button" class="btn quiet sm live-auto-toggle${autoOn ? ' active' : ''}" data-action="toggle-live-auto-absorb" aria-pressed="${autoOn}" title="${escapeHtml(
+          autoOn
+            ? L('当前已开启：协作者停笔 5s 后自动将未冲突云端改动写入本地（点击可切换为手动同步）', 'Auto-sync ON: untouched cloud edits write to local disk after 5s idle')
+            : L('当前为手动审阅（推荐）：云端新改动保持紫色高亮显示，由你点击「同步到本地」后再落盘，不打乱本地编译', 'Manual cloud sync (recommended): incoming cloud edits stay highlighted in purple until you click Sync to Local')
+        )}">${autoOn ? L('⚡ 自动落盘: 开', '⚡ Auto-Sync: ON') : L('自动落盘: 关', 'Auto-Sync: OFF')}</button>`
+    }
   } else if (doc.remoteBinding?.cookieConfigured && !doc.isReadOnly && !doc.customTargetRef) {
     livePresenceHtml =
       `<button type="button" class="btn quiet sm live-connect-btn" data-action="connect-live-cloud"${isConnectingLive ? ' disabled' : ''} title="${escapeHtml(liveState?.error || L('连接 Overleaf 实时协同通道，查看协作者光标并支持单块推送', 'Connect live Overleaf channel for collaborator cursors & per-hunk push'))}">` +
@@ -3589,6 +3608,13 @@ function renderCompareBar(): void {
   const acceptedUnpushedHunks = doc.isLiveCloudBaseline
     ? doc.hunks.filter((h) => h.status === 'accepted' && h.liveDirection === 'local-to-cloud')
     : []
+  const cloudIncomingHunks = doc.isLiveCloudBaseline
+    ? doc.hunks.filter((h) => h.liveDirection === 'cloud-to-local')
+    : []
+  const absorbIncomingBtnHtml =
+    cloudIncomingHunks.length > 0 && !doc.isReadOnly
+      ? `<button type="button" class="btn primary sm cloud-absorb-top-btn" data-action="absorb-all-cloud" title="${L('一键将所有无冲突的云端新修改同步到本地工作稿', 'Sync all untouched incoming cloud edits into local draft')}">${icon('download', 12)}${L(`同步云端新改 (${cloudIncomingHunks.length})`, `Sync Cloud (${cloudIncomingHunks.length})`)}</button>`
+      : ''
   const pushAcceptedBtnHtml =
     acceptedUnpushedHunks.length > 0 && !doc.isReadOnly
       ? `<button type="button" class="btn primary sm" data-action="push-accepted-cloud"${isBatchPushingCloud ? ' disabled' : ''} title="${L('一键将所有已标记保留的改动块无损推上云端', 'Push all locally accepted hunks to Overleaf')}">${icon('cloudUpload', 12)}${L(`推已审上云 (${acceptedUnpushedHunks.length})`, `Push Kept (${acceptedUnpushedHunks.length})`)}</button>`
@@ -3609,6 +3635,7 @@ function renderCompareBar(): void {
         `${isCreatingWorktree ? `${icon('loader', 12, 'spin')}${t(loc, 'app.loading')}` : `${icon('branch', 12)}${t(loc, 'ed.createWorktreeBtn')}`}</button>`
       : livePresenceHtml +
         `<span class="tool-sep"></span>` +
+        absorbIncomingBtnHtml +
         pushAcceptedBtnHtml +
         aiSummonBtnHtml +
         timelineToggleBtn +
@@ -4531,35 +4558,111 @@ function renderNotesDrawer(): void {
     `</ul></div>`
 }
 
+function snapToSafeProseOffset(lineText: string, col: number): number {
+  const clamped = Math.max(0, Math.min(lineText.length, col))
+  const atomicRe =
+    /(\$(?:\\.|[^$\\])+\$|\\[a-zA-Z@]+\*?(?:\[[^\]]*\])*(?:\{[^{}]*\})+)/g
+  let m: RegExpExecArray | null
+  while ((m = atomicRe.exec(lineText)) !== null) {
+    const start = m.index
+    const end = start + m[0].length
+    if (clamped > start && clamped < end) {
+      return end
+    }
+  }
+  return clamped
+}
+
 function renderBlockWithLiveCursors(
   rawText: string,
   startLine: number,
-  collabsInBlock: LiveCollaboratorCursor[]
+  collabsInBlock: LiveCollaboratorCursor[],
+  mode: 'prose' | 'code' = 'code',
+  recentSyncedEdit?: ProvenanceEntry
 ): string {
-  const lines = rawText.split('\n')
+  const hasMultiLineMath =
+    mode === 'prose' &&
+    /\\begin\{(?:equation|align|eqnarray|gather|multline)\*?\}|\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]/.test(
+      rawText
+    )
+
   if (collabsInBlock.length === 0) {
-    return escapeHtml(rawText)
+    const snippet = recentSyncedEdit?.newSnippet?.trim() || ''
+    if (!snippet || hasMultiLineMath) {
+      return `<span class="tok-eq">${renderProseWithMath(rawText, mode)}</span>`
+    }
+    const lines = rawText.split('\n')
+    const hintIdx =
+      recentSyncedEdit?.lineHint !== undefined
+        ? Math.max(0, Math.min(lines.length - 1, recentSyncedEdit.lineHint - startLine))
+        : -1
+    let highlighted = false
+    const firstSnippetLine = snippet.split('\n')[0].trim()
+    const out = lines.map((ln, idx) => {
+      if (
+        !highlighted &&
+        firstSnippetLine.length > 0 &&
+        (hintIdx < 0 || Math.abs(idx - hintIdx) <= 3) &&
+        ln.includes(firstSnippetLine)
+      ) {
+        highlighted = true
+        if (mode === 'code') {
+          const at = ln.indexOf(firstSnippetLine)
+          return (
+            escapeHtml(ln.slice(0, at)) +
+            `<span class="tok-cloud-synced" title="${escapeHtml(`☁️ ${recentSyncedEdit?.actorName || '云端'} 刚同步的修改`)}">${escapeHtml(firstSnippetLine)}</span>` +
+            escapeHtml(ln.slice(at + firstSnippetLine.length))
+          )
+        }
+        return `<span class="tok-cloud-synced" title="${escapeHtml(`☁️ ${recentSyncedEdit?.actorName || '云端'} 刚同步的修改`)}">${renderProseWithMath(ln, 'prose')}</span>`
+      }
+      return renderProseWithMath(ln, mode)
+    })
+    return `<span class="tok-eq">${out.join('\n')}</span>`
   }
+
+  if (hasMultiLineMath) {
+    const pills = collabsInBlock
+      .map(
+        (c) =>
+          `<span class="live-cursor-pill" style="--collab-color:${escapeHtml(c.color)}">● ${escapeHtml(c.name)}${c.row ? ` L${c.row}` : ''}${c.column !== undefined ? `:${c.column}` : ''}</span>`
+      )
+      .join(' ')
+    return `<div class="full-cursor-banner">${pills}</div><span class="tok-eq">${renderProseWithMath(rawText, 'prose')}</span>`
+  }
+
+  const lines = rawText.split('\n')
   return lines
     .map((ln, idx) => {
       const lineNo = startLine + idx
       const here = collabsInBlock.filter((c) => c.row === lineNo)
-      if (here.length === 0) return escapeHtml(ln)
-      // Sort cursors left-to-right on this line
+      if (here.length === 0) {
+        return `<span class="tok-eq">${renderProseWithMath(ln, mode)}</span>`
+      }
       const sorted = [...here].sort((a, b) => (a.column ?? 0) - (b.column ?? 0))
       let cursorPos = 0
       let html = ''
       for (const c of sorted) {
-        const col = Math.max(cursorPos, Math.min(ln.length, c.column ?? 0))
-        html += escapeHtml(ln.slice(cursorPos, col))
-        html +=
-          `<span class="live-cursor-caret" style="--collab-color:${escapeHtml(c.color)}">` +
-          `<span class="live-cursor-flag">${escapeHtml(c.name)}</span>` +
-          `</span>`
+        const rawCol = Math.max(cursorPos, Math.min(ln.length, c.column ?? 0))
+        const col = mode === 'prose' ? Math.max(cursorPos, snapToSafeProseOffset(ln, rawCol)) : rawCol
+        const chunk = ln.slice(cursorPos, col)
+        if (chunk) {
+          html += renderProseWithMath(chunk, mode)
+        }
+        html += `<span class="live-cursor-caret" style="--collab-color:${escapeHtml(c.color)}" title="${escapeHtml(`${c.name} · L${lineNo}:${rawCol}`)}"></span>`
         cursorPos = col
       }
-      html += escapeHtml(ln.slice(cursorPos))
-      return `<span class="live-cursor-line">${html}</span>`
+      const tail = ln.slice(cursorPos)
+      if (tail) {
+        html += renderProseWithMath(tail, mode)
+      }
+      const linePills = sorted
+        .map(
+          (c) =>
+            `<span class="live-cursor-pill" style="--collab-color:${escapeHtml(c.color)}">● ${escapeHtml(c.name)}</span>`
+        )
+        .join('')
+      return `<span class="live-cursor-line">${html}${linePills}</span>`
     })
     .join('\n')
 }
@@ -4715,23 +4818,42 @@ function renderFullManuscriptView(doc: ReviewDocument): string {
       let leftInner = ''
       let rightInner = ''
       if (!row.changed || (hideComments && leftSource === rightSource)) {
-        leftInner =
-          collabsHere.length > 0
-            ? `<div class="diff-text code-mode full-cell-body">${renderBlockWithLiveCursors(row.leftText, row.leftStartLine, collabsHere)}</div>`
-            : `<div class="diff-text ${modeCls} full-cell-body"><span class="tok-eq">${escapeHtml(leftSource)}</span></div>`
-        rightInner = `<div class="diff-text ${modeCls} full-cell-body"><span class="tok-eq">${escapeHtml(rightSource)}</span></div>`
+        if (hideComments && collabsHere.length > 0) {
+          const pills = collabsHere
+            .map(
+              (c) =>
+                `<span class="live-cursor-pill" style="--collab-color:${escapeHtml(c.color)}">● ${escapeHtml(c.name)}${c.row ? ` L${c.row}` : ''}</span>`
+            )
+            .join(' ')
+          leftInner =
+            `<div class="full-cursor-banner">${pills}</div>` +
+            `<div class="diff-text ${modeCls} full-cell-body"><span class="tok-eq">${renderProseWithMath(leftSource, typoMode)}</span></div>`
+        } else {
+          leftInner = `<div class="diff-text ${modeCls} full-cell-body">${renderBlockWithLiveCursors(row.leftText, row.leftStartLine, collabsHere, typoMode, recentCloudHere)}</div>`
+        }
+        rightInner = `<div class="diff-text ${modeCls} full-cell-body"><span class="tok-eq">${renderProseWithMath(rightSource, typoMode)}</span></div>`
       } else {
         const segs = computeWordDiff(leftSource, rightSource)
-        const cursorBanner =
-          collabsHere.length > 0
-            ? `<div class="full-cursor-banner">${collabsHere
-                .map(
-                  (c) =>
-                    `<span class="collab-inline-badge" style="--collab-color:${escapeHtml(c.color)}">● ${escapeHtml(c.name)} ${L('正在编辑此段', 'editing here')} L${c.row}${c.column !== undefined ? `:${c.column}` : ''}</span>`
-                )
-                .join('')}</div>` +
-              `<div class="diff-text code-mode full-live-raw-preview">${renderBlockWithLiveCursors(row.leftText, row.leftStartLine, collabsHere)}</div>`
-            : ''
+        let cursorBanner = ''
+        if (collabsHere.length > 0) {
+          const rawLines = row.leftText.split('\n')
+          const activeLinePreviews = collabsHere
+            .map((c) => {
+              const r = c.row ?? row.leftStartLine
+              const idx = r - row.leftStartLine
+              if (idx < 0 || idx >= rawLines.length) return ''
+              return `<div class="diff-text ${modeCls} full-live-raw-preview"><span class="live-line-no">L${r}</span>${renderBlockWithLiveCursors(rawLines[idx], r, [c], typoMode)}</div>`
+            })
+            .filter(Boolean)
+            .join('')
+          cursorBanner =
+            `<div class="full-cursor-banner">${collabsHere
+              .map(
+                (c) =>
+                  `<span class="collab-inline-badge" style="--collab-color:${escapeHtml(c.color)}">● ${escapeHtml(c.name)} ${L('正在编辑此段', 'editing here')} L${c.row}${c.column !== undefined ? `:${c.column}` : ''}</span>`
+              )
+              .join('')}</div>` + activeLinePreviews
+        }
         leftInner =
           cursorBanner +
           `<div class="diff-text ${modeCls} full-cell-body">${renderDiffSideHtml(segs, 'old', typoMode)}</div>`
@@ -4893,11 +5015,35 @@ function render(): void {
         decision: '没有需要你拍板或复核的地方了。',
         active: '目前没有 Bot 在做二次修改。'
       }
+      const recentCloudList = (doc.liveCloud?.recentCloudEdits ?? []).slice(0, 4)
+      const recentCloudHtml =
+        doc.isLiveCloudBaseline && filter === 'all' && actorFilter === 'all' && recentCloudList.length > 0
+          ? `<div class="recent-cloud-activity">` +
+            `<div class="recent-cloud-head">☁️ ${L('近期已同步的云端修改动态', 'Recently Synced Cloud Activity')}</div>` +
+            `<ul class="recent-cloud-list">` +
+            recentCloudList
+              .map((ev) => {
+                const shortF = ev.file.split('/').pop() || ev.file
+                const snip = (ev.newSnippet || ev.oldSnippet || '').replace(/\s+/g, ' ').trim().slice(0, 56)
+                return (
+                  `<li>` +
+                  `<span class="cloud-recent-tag" style="--collab-color:${escapeHtml(ev.actorColor || '#8b5cf6')}">☁️ ${escapeHtml(ev.actorName)}</span>` +
+                  `<code>${escapeHtml(shortF)}${ev.lineHint ? `:L${ev.lineHint}` : ''}</code>` +
+                  (snip ? `<span class="recent-cloud-snip">“${escapeHtml(snip)}”</span>` : '') +
+                  `<button type="button" class="btn quiet sm" data-action="jump-collaborator" data-file="${escapeHtml(ev.file)}" data-row="${ev.lineHint ?? 1}">${L('定位查看', 'Locate')}</button>` +
+                  `</li>`
+                )
+              })
+              .join('') +
+            `</ul></div>`
+          : ''
+
       reviewStreamHostEl.innerHTML =
         `<div class="empty-state"><h3>${copy[filter]}</h3>` +
         (doc.isLiveCloudBaseline && filter === 'all' && actorFilter === 'all'
-          ? `<p class="empty-sub">${L('你可以切到「全文双栏」实时观看协作者的在线光标与编辑，或随时让 Bot 修改工作稿。', 'Switch to Full Dual-Column View anytime to watch collaborator cursors & edits live.')}</p>` +
-            `<button class="btn sm" data-stream-view="full">${icon('bookOpen', 13)}${L('打开全文双栏实时视图', 'Open Full Dual-Column Live View')}</button>`
+          ? `<p class="empty-sub">${L('协作者在云端的新输入会以紫色「🟣 云端新改」实时出现在此处与全文双栏中；你也可以随时让 Bot 修改本地工作稿。', 'Incoming collaborator edits appear here live in purple; you can also switch to Full Dual-Column View anytime.')}</p>` +
+            `<button class="btn sm" data-stream-view="full">${icon('bookOpen', 13)}${L('打开全文双栏实时视图', 'Open Full Dual-Column Live View')}</button>` +
+            recentCloudHtml
           : '') +
         (isLastPassClean
           ? `<p class="empty-sub">${L('接下来在工作树或通过 Bot 做的新改动都会单独出现在这里；历史已采纳记录随时可点击上方时间线节点查看。', 'New edits made from now on will appear here; click any milestone on the timeline above to inspect prior history.')}</p>` +
@@ -5142,6 +5288,27 @@ async function handleAction(el: HTMLElement): Promise<void> {
         isConnectingLive = false
         renderCompareBar()
       }
+      return
+    }
+    case 'toggle-live-auto-absorb': {
+      const nextAuto = !Boolean(currentDoc.liveCloud?.autoAbsorbEnabled)
+      const res = await orca.plugin.request('studio.connectLiveCloud', {
+        worktreePath: currentDoc.liveWorktreePath || currentDoc.worktreePath,
+        enabled: true,
+        autoAbsorb: nextAuto
+      })
+      if (res.document) {
+        applyCommentDrafts(res.document)
+        currentDoc = res.document
+      } else if (res.liveCloud) {
+        currentDoc.liveCloud = res.liveCloud
+      }
+      render()
+      showToast(
+        nextAuto
+          ? L('已开启自动落盘：协作者停笔 5s 后自动将未冲突改动写入本地', 'Auto-sync ON: untouched cloud edits auto-write after 5s idle')
+          : L('已切换为手动同步：云端新改保持紫色高亮，点击「同步到本地」后再落盘', 'Manual sync ON: incoming cloud edits stay highlighted in purple')
+      )
       return
     }
     case 'jump-collaborator': {

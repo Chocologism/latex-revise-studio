@@ -54,6 +54,7 @@ type ActiveDaemonEntry = {
   proc: ChildProcessWithoutNullStreams
   connected: boolean
   connecting: boolean
+  autoAbsorbEnabled: boolean
   error?: string
   lastEventAt: number
   collaborators: LiveCollaboratorCursor[]
@@ -114,6 +115,20 @@ export class LiveCollabManager {
     entry.recentCloudEdits = [prov, ...entry.recentCloudEdits].slice(0, 25)
   }
 
+  public isAutoAbsorbEnabled(repoRoot: string): boolean {
+    const entry = this.daemons.get(this.normalizeKey(repoRoot))
+    return Boolean(entry?.autoAbsorbEnabled)
+  }
+
+  public setAutoAbsorb(repoRoot: string, enabled: boolean): LiveCloudState | null {
+    const entry = this.daemons.get(this.normalizeKey(repoRoot))
+    if (!entry) return null
+    entry.autoAbsorbEnabled = enabled
+    const st = this.serializeState(entry)
+    this.onStateChanged?.(entry.repoKey, st)
+    return st
+  }
+
   private serializeState(entry: ActiveDaemonEntry): LiveCloudState {
     const docs: LiveCloudDocSummary[] = [...entry.docsByFile.values()].map((d) => ({
       file: d.file,
@@ -131,6 +146,7 @@ export class LiveCollabManager {
       projectUrl: entry.projectUrl,
       platformLabel: entry.platformLabel,
       lastEventAt: entry.lastEventAt,
+      autoAbsorbEnabled: entry.autoAbsorbEnabled,
       ...(entry.error ? { error: entry.error } : {}),
       collaborators: entry.collaborators,
       docs,
@@ -146,10 +162,14 @@ export class LiveCollabManager {
     platformLabel: string
     cookie: string
     expectedPaths?: string[]
+    autoAbsorb?: boolean
   }): LiveCloudState {
     const repoKey = this.normalizeKey(opts.repoRoot)
     const existing = this.daemons.get(repoKey)
     if (existing && existing.projectId === opts.projectId && !existing.proc.killed) {
+      if (typeof opts.autoAbsorb === 'boolean') {
+        existing.autoAbsorbEnabled = opts.autoAbsorb
+      }
       return this.serializeState(existing)
     }
     if (existing) {
@@ -170,6 +190,10 @@ export class LiveCollabManager {
       proc,
       connected: false,
       connecting: true,
+      autoAbsorbEnabled:
+        typeof opts.autoAbsorb === 'boolean'
+          ? opts.autoAbsorb
+          : process.env.LATEX_REVISE_STUDIO_AUTO_ABSORB_DEFAULT === '1',
       lastEventAt: Date.now(),
       collaborators: [],
       docsByFile: new Map(),

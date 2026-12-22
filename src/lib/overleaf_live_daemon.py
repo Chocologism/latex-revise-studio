@@ -227,6 +227,7 @@ class OverleafLiveDaemon:
         self.has_source_subdir = bool(cfg.get("hasSourceSubdir", False))
         self.expected_paths: list[str] = list(cfg.get("expectedPaths") or [])
         self.self_user_id: str = ""
+        self.self_client_id: str = ""
 
         self.roster: dict[str, tuple[str, str, str]] = {}  # user_id -> (name, email, color)
         self.color_by_key: dict[str, str] = {}
@@ -349,6 +350,7 @@ class OverleafLiveDaemon:
         now_ms = int(time.time() * 1000)
         # Our own fresh Socket.IO connection appears with smallest client_age (~0-2s)
         youngest_self_cid: str | None = None
+        youngest_self_uid: str = ""
         youngest_age = 999999.0
         for u in users:
             if not isinstance(u, dict) or not u.get("connected", True):
@@ -358,6 +360,12 @@ class OverleafLiveDaemon:
             if cid and age < youngest_age and u.get("cursorData") is None and u.get("row") is None:
                 youngest_age = age
                 youngest_self_cid = cid
+                youngest_self_uid = str(u.get("user_id") or "")
+
+        if youngest_self_cid and youngest_age < 60.0:
+            self.self_client_id = youngest_self_cid
+            if youngest_self_uid:
+                self.self_user_id = youngest_self_uid
 
         for u in users:
             if not isinstance(u, dict) or not u.get("connected", True):
@@ -379,9 +387,16 @@ class OverleafLiveDaemon:
             row = int(row_raw) + 1 if isinstance(row_raw, int) and row_raw >= 0 else None
             col = int(col_raw) if isinstance(col_raw, int) and col_raw >= 0 else None
             doc_buf = self.docs_by_id.get(doc_id) if doc_id else None
-            is_self = cid == youngest_self_cid and youngest_age < 3.0
-            if is_self and uid:
-                self.self_user_id = uid
+            is_self = cid == youngest_self_cid and youngest_age < 60.0
+            if is_self:
+                self.self_client_id = cid
+                if uid:
+                    self.self_user_id = uid
+            display_name = (
+                f"{name} (网页端)"
+                if (not is_self and uid and self.self_user_id and uid == self.self_user_id and "(网页端)" not in name)
+                else name
+            )
             ts_raw = u.get("last_updated_at")
             try:
                 last_ts = int(ts_raw) if ts_raw is not None else now_ms
@@ -390,7 +405,7 @@ class OverleafLiveDaemon:
             self.presences[cid] = CollaboratorPresence(
                 client_id=cid,
                 user_id=uid,
-                name=name,
+                name=display_name,
                 email=email,
                 color=color,
                 doc_id=doc_id,
@@ -428,6 +443,8 @@ class OverleafLiveDaemon:
             uid = str(meta.get("user_id") or meta.get("userId") or "")
             if uid:
                 name, _, color = self._resolve_user_identity(uid)
+                if self.self_user_id and uid == self.self_user_id and "(网页端)" not in name:
+                    name = f"{name} (网页端)"
                 return uid, name, color
 
         now_ms = int(time.time() * 1000)
@@ -483,7 +500,7 @@ class OverleafLiveDaemon:
             if not cid:
                 return
             existing = self.presences.get(cid)
-            if existing and existing.is_self:
+            if cid == self.self_client_id or (existing and existing.is_self):
                 return
             uid = str(u.get("user_id") or (existing.user_id if existing else ""))
             uname, email, color = self._resolve_user_identity(
@@ -492,6 +509,8 @@ class OverleafLiveDaemon:
                 str(u.get("last_name") or ""),
                 str(u.get("email") or ""),
             )
+            if uid and self.self_user_id and uid == self.self_user_id and "(网页端)" not in uname:
+                uname = f"{uname} (网页端)"
             doc_id = str(u.get("doc_id") or (existing.doc_id if existing else "") or "") or None
             doc_buf = self.docs_by_id.get(doc_id) if doc_id else None
             row_raw = u.get("row")

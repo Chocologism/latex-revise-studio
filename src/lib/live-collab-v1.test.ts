@@ -220,6 +220,17 @@ function createLiveOverleafMockServer(opts: {
               null,
               [
                 {
+                  client_id: 'cid_self_browser_00',
+                  user_id: 'user_self_01',
+                  first_name: 'Local',
+                  last_name: 'Author',
+                  email: 'author@example.edu',
+                  connected: true,
+                  client_age: 62.0,
+                  cursorData: { doc_id: docId, row: 3, column: 2 },
+                  last_updated_at: Date.now()
+                },
+                {
                   client_id: 'cid_self_01',
                   user_id: 'user_self_01',
                   first_name: 'Local',
@@ -371,13 +382,15 @@ test('v1.0 sentence-level LaTeX word diff aligns 1800-char single-line paragraph
   )
 
   const alignedRows = alignFullManuscriptParagraphs(
-    '\\section{Intro}\nPara A.\n\nPara B old.\n',
-    '\\section{Intro}\nPara A.\n\nPara B new.\n'
+    '\\section*{Main}\nPara A.\n\nPara B old.\n',
+    '\\section*{Main}\nPara A.\n\nPara B new.\n'
   )
-  assert.equal(alignedRows.length, 2)
+  assert.equal(alignedRows.length, 3)
+  assert.equal(alignedRows[0].leftText, '\\section*{Main}')
   assert.equal(alignedRows[0].changed, false)
-  assert.equal(alignedRows[1].changed, true)
-  assert.equal(alignedRows[1].leftStartLine, 4)
+  assert.equal(alignedRows[1].changed, false)
+  assert.equal(alignedRows[2].changed, true)
+  assert.equal(alignedRows[2].leftStartLine, 4)
 })
 
 test('v1.0 three-way paragraph reconciliation auto-absorbs untouched cloud edits while preserving local edits and flagging conflicts', () => {
@@ -535,6 +548,7 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
     })
     assert.equal(liveConn.ok, true)
     assert.equal(liveConn.liveCloud?.connected, true)
+    assert.equal(liveConn.liveCloud?.autoAbsorbEnabled, false)
     assert.equal(liveConn.document?.isLiveCloudBaseline, true)
 
     // Verify Prof. Smith's live presence and 1-based cursor coordinates (row 5 -> line 6)
@@ -543,6 +557,12 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
     assert.equal(smith?.file, 'main.tex')
     assert.equal(smith?.row, 6)
     assert.equal(smith?.column, 8)
+
+    // Same-account browser session (`cid_self_browser_00`) is labeled `(网页端)`, while daemon socket `cid_self_01` is excluded
+    const selfBrowser = liveConn.liveCloud?.collaborators.find((c) => c.clientId === 'cid_self_browser_00')
+    assert.ok(selfBrowser, 'Expected user web-browser tab cursor to remain visible')
+    assert.equal(selfBrowser?.name, 'Local Author (网页端)')
+    assert.ok(!liveConn.liveCloud?.collaborators.some((c) => c.clientId === 'cid_self_01'))
 
     // Both local edits are classified as 'local-to-cloud'
     const hunksBeforePush = liveConn.document!.hunks
@@ -569,6 +589,7 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
     assert.equal(pushRes.document?.hunks[0].liveDirection, 'local-to-cloud')
 
     // 2. Collaborator streams an online edit with CJK text on Section 2 (Observations, untouched locally)
+    // Default (`autoAbsorbEnabled === false`): must NOT silently mutate local disk, and MUST surface `cloud-to-local` hunk live!
     mockOl.simulateCollaboratorEdit({
       oldSubstring: 'Observations untouched sentence（原始观测描述）.',
       newSubstring: 'Observations updated live by collaborator（协作者实时补充观测细节）.',
@@ -576,17 +597,50 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
       cursorCol0: 22
     })
 
-    // Wait for 220ms idle auto-absorb timer to patch untouched Section 2 into local disk
+    await new Promise((r) => setTimeout(r, 380))
+    const diskBeforeSync = fs.readFileSync(path.join(repo, 'main.tex'), 'utf8')
+    assert.ok(
+      !diskBeforeSync.includes('协作者实时补充观测细节'),
+      'Default manual mode must NOT silently overwrite local .tex after idle timeout'
+    )
+    const refreshedLive = await worker.request('studio.openReview', { worktreePath: repo })
+    const cloudIncoming = refreshedLive.document.hunks.find((h) => h.liveDirection === 'cloud-to-local')
+    assert.ok(cloudIncoming, 'Expected incoming online edit to remain visible as a cloud-to-local diff hunk')
+    assert.equal(cloudIncoming?.actorName, 'Prof. Smith')
+
+    // Manual 1-click sync (`studio.absorbCloudHunk`) pulls untouched cloud edit into local disk while preserving local edits
+    const manualAbsorb = await worker.request('studio.absorbCloudHunk', {
+      worktreePath: repo,
+      hunkId: cloudIncoming!.hunkId
+    })
+    assert.equal(manualAbsorb.ok, true)
+    assert.equal(manualAbsorb.absorbedCount, 1)
+
+    // Also verify opt-in auto-absorb toggle (`autoAbsorb: true`) works when explicitly enabled
+    const enableAuto = await worker.request('studio.connectLiveCloud', {
+      worktreePath: repo,
+      enabled: true,
+      autoAbsorb: true
+    })
+    assert.equal(enableAuto.liveCloud?.autoAbsorbEnabled, true)
+
+    mockOl.simulateCollaboratorEdit({
+      oldSubstring: 'Observations updated live by collaborator（协作者实时补充观测细节）.',
+      newSubstring: 'Observations updated live v2 by collaborator（协作者实时补充观测细节二版）.',
+      cursorRow0: 6,
+      cursorCol0: 25
+    })
+
     const deadline = Date.now() + 4_000
     let diskText = ''
     while (Date.now() < deadline) {
       diskText = fs.readFileSync(path.join(repo, 'main.tex'), 'utf8')
-      if (diskText.includes('协作者实时补充观测细节')) break
+      if (diskText.includes('协作者实时补充观测细节二版')) break
       await new Promise((r) => setTimeout(r, 80))
     }
     assert.ok(
-      diskText.includes('Observations updated live by collaborator（协作者实时补充观测细节）.'),
-      'Expected untouched local paragraph to auto-absorb live collaborator edit'
+      diskText.includes('Observations updated live v2 by collaborator（协作者实时补充观测细节二版）.'),
+      'Expected opt-in auto-absorb mode to patch untouched local paragraph after idle window'
     )
     // Unpushed local edit in Discussion must still be 100% intact on disk!
     assert.ok(diskText.includes('Discussion draft still being edited locally (keep unpushed).'))

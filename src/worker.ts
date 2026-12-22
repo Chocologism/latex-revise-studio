@@ -159,6 +159,8 @@ let activeLiveCollab: LiveCollabManager | null = null
 const liveDisabledRepos = new Set<string>()
 const activeWorktreeByRepo = new Map<string, string>()
 const liveAutoAbsorbTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const liveCloudDiffRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const liveAutoAbsorbPrefs = new Map<string, boolean>()
 
 async function ensureSyncedAnchorForFile(opts: {
   repoRoot: string
@@ -1036,7 +1038,7 @@ async function buildReviewDocument(
       h.actorKind = 'cloud-collaborator'
       h.actorName = cloudProv?.actorName || cDoc?.lastEditedBy || '线上协作者'
       h.actorColor = cloudProv?.actorColor || cDoc?.lastEditedColor || '#8b5cf6'
-      h.actorSummary = cloudProv?.summary || '云端新修改（空闲自动同步到本地）'
+      h.actorSummary = cloudProv?.summary || '云端新修改（可一键同步到本地）'
       h.actorTimestamp = cloudProv?.timestamp || cDoc?.lastEditedAt
     } else if (matchedProv) {
       h.actorKind = matchedProv.actorKind
@@ -1189,7 +1191,48 @@ export default function activate(orca: OrcaWorkerApi): void {
   activePdfBridge = pdfBridge
   const relay = new PairedServerRelay()
 
+  const scheduleLiveCloudDiffRefresh = (repoKey: string) => {
+    const prev = liveCloudDiffRefreshTimers.get(repoKey)
+    if (prev) {
+      clearTimeout(prev)
+      activeDebounceTimers.delete(prev)
+    }
+    const timer = setTimeout(() => {
+      liveCloudDiffRefreshTimers.delete(repoKey)
+      activeDebounceTimers.delete(timer)
+      const worktreePath = activeWorktreeByRepo.get(repoKey) || repoKey
+      if (!fs.existsSync(worktreePath)) return
+      const curSession = readExistingReviewFile(
+        worktreePath,
+        activeReviewFiles.get(path.resolve(worktreePath))
+      )
+      if (curSession?.doc.isReadOnly || curSession?.doc.customTargetRef) return
+
+      void buildReviewDocument(worktreePath, {
+        preserveExisting: true,
+        targetBranch: curSession?.doc.branch,
+        baseMode: curSession?.doc.baseMode,
+        customBaseRef: curSession?.doc.customBaseRef,
+        reviewFilePathOverride: curSession?.path
+      })
+        .then((rebuilt) => {
+          activeReviewFiles.set(path.resolve(rebuilt.document.worktreePath), rebuilt.reviewFilePath)
+          const cleanDoc = toCleanJson(rebuilt.document)
+          orca.panels.post('studio.sessionUpdated', {
+            worktreePath: cleanDoc.worktreePath,
+            document: cleanDoc,
+            autoSynced: false,
+            liveCloudDiffUpdated: true
+          })
+        })
+        .catch(() => {})
+    }, 180)
+    liveCloudDiffRefreshTimers.set(repoKey, timer)
+    activeDebounceTimers.add(timer)
+  }
+
   const scheduleCloudAutoAbsorb = (repoKey: string, relFile: string) => {
+    if (!activeLiveCollab?.isAutoAbsorbEnabled(repoKey)) return
     const idleMs = Math.max(
       150,
       Number(process.env.LATEX_REVISE_STUDIO_AUTO_ABSORB_MS ?? 5_000) || 5_000
@@ -1321,7 +1364,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         lineHint: ev.lineHint
       })
       liveCollab.recordRecentCloudEdit(repoKey, prov)
-      scheduleCloudAutoAbsorb(repoKey, ev.file)
+      scheduleLiveCloudDiffRefresh(repoKey)
+      if (liveCollab.isAutoAbsorbEnabled(repoKey)) {
+        scheduleCloudAutoAbsorb(repoKey, ev.file)
+      }
     }
   })
   activeLiveCollab = liveCollab
@@ -1342,7 +1388,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       projectId: binding.projectId,
       projectUrl: binding.projectUrl,
       platformLabel: binding.platformLabel,
-      cookie
+      cookie,
+      ...(liveAutoAbsorbPrefs.has(repoKey) ? { autoAbsorb: liveAutoAbsorbPrefs.get(repoKey) } : {})
     })
   }
   // Quietly prune cache entries belonging to deleted repos or expired temp blobs
@@ -4484,18 +4531,38 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
 
-  orca.panels.handle('studio.connectLiveCloud', async ({ worktreePath, enabled = true }) => {
-    const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
-    if (remoteEnv) {
-      return toCleanJson(
-        await relay.request(remoteEnv, 'studio.connectLiveCloud', { worktreePath, enabled }, 30_000)
-      )
-    }
+  orca.panels.handle(
+    'studio.connectLiveCloud',
+    async ({ worktreePath, enabled = true, autoAbsorb }) => {
+      const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+      if (remoteEnv) {
+        return toCleanJson(
+          await relay.request(
+            remoteEnv,
+            'studio.connectLiveCloud',
+            { worktreePath, enabled, ...(typeof autoAbsorb === 'boolean' ? { autoAbsorb } : {}) },
+            30_000
+          )
+        )
+      }
 
-    const existing = readSessionFile(worktreePath)
-    const repoRoot = existing?.doc.repoRoot || path.resolve(worktreePath)
-    const repoKey = canonicalPath(repoRoot)
-    const paperSlug = existing?.doc.paperSlug || detectPaperInfo(repoRoot, repoRoot).paperSlug
+      const existing = readSessionFile(worktreePath)
+      const repoRoot = existing?.doc.repoRoot || path.resolve(worktreePath)
+      const repoKey = canonicalPath(repoRoot)
+      const paperSlug = existing?.doc.paperSlug || detectPaperInfo(repoRoot, repoRoot).paperSlug
+
+      if (typeof autoAbsorb === 'boolean') {
+        liveAutoAbsorbPrefs.set(repoKey, autoAbsorb)
+        if (!autoAbsorb) {
+          for (const [tk, tv] of liveAutoAbsorbTimers.entries()) {
+            if (tk.startsWith(`${repoKey}::`)) {
+              clearTimeout(tv)
+              activeDebounceTimers.delete(tv)
+              liveAutoAbsorbTimers.delete(tk)
+            }
+          }
+        }
+      }
 
     if (!enabled) {
       liveDisabledRepos.add(repoKey)
@@ -4537,13 +4604,46 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
+    const curLive = liveCollab.getState(repoRoot)
+    if (curLive?.connected && typeof autoAbsorb === 'boolean') {
+      const updatedState = liveCollab.setAutoAbsorb(repoRoot, autoAbsorb)
+      if (autoAbsorb) {
+        const docs = liveCollab.getAllCloudDocs(repoRoot)
+        if (docs) {
+          for (const relFile of docs.keys()) {
+            scheduleCloudAutoAbsorb(repoKey, relFile)
+          }
+        }
+      }
+      const rebuiltNow = existing
+        ? await buildReviewDocument(existing.doc.worktreePath, {
+            preserveExisting: true,
+            targetBranch: existing.doc.branch,
+            baseMode: existing.doc.baseMode,
+            customBaseRef: existing.doc.customBaseRef,
+            reviewFilePathOverride: existing.path
+          })
+        : null
+      const cleanNow = rebuiltNow ? toCleanJson(rebuiltNow.document) : undefined
+      return toCleanJson({
+        ok: true,
+        liveCloud: updatedState,
+        ...(cleanNow ? { document: cleanNow } : {})
+      })
+    }
+
     liveCollab.ensureStarted({
       repoRoot,
       baseUrl: binding.baseUrl,
       projectId: binding.projectId,
       projectUrl: binding.projectUrl,
       platformLabel: binding.platformLabel,
-      cookie
+      cookie,
+      ...(typeof autoAbsorb === 'boolean'
+        ? { autoAbsorb }
+        : liveAutoAbsorbPrefs.has(repoKey)
+          ? { autoAbsorb: liveAutoAbsorbPrefs.get(repoKey) }
+          : {})
     })
 
     // Wait up to 12s for initial joinProject + joinDoc snapshot so caller receives live state right away
@@ -5103,6 +5203,9 @@ export function deactivate(): void {
   activeFsWatchers.clear()
   for (const t of liveAutoAbsorbTimers.values()) clearTimeout(t)
   liveAutoAbsorbTimers.clear()
+  for (const t of liveCloudDiffRefreshTimers.values()) clearTimeout(t)
+  liveCloudDiffRefreshTimers.clear()
+  liveAutoAbsorbPrefs.clear()
   for (const t of activeDebounceTimers) clearTimeout(t)
   activeDebounceTimers.clear()
   for (const t of activeRemoteTimers) clearInterval(t)

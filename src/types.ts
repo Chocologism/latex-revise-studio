@@ -116,6 +116,8 @@ export type LiveCloudState = {
   platformLabel?: string
   lastEventAt?: number
   error?: string
+  /** When false (default), incoming cloud edits remain visible as purple `🟣 云端新改` diffs until synced manually */
+  autoAbsorbEnabled?: boolean
   collaborators: LiveCollaboratorCursor[]
   docs: LiveCloudDocSummary[]
   recentCloudEdits: ProvenanceEntry[]

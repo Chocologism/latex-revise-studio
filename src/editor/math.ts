@@ -156,6 +156,12 @@ function formatProseInline(raw: string): string {
         const keys = cite[1].split(',').map((k) => k.trim()).filter(Boolean).join(', ')
         return `<span class="tex-cite" title="${escapeHtml(part)}">[${escapeHtml(keys)}]</span>`
       }
+      const sec = part.match(
+        /^\\(chapter|section|subsection|subsubsection|paragraph|subparagraph)\*?(?:\[[^\]]*\])*\{([^{}]*)\}$/
+      )
+      if (sec) {
+        return `<strong class="tex-sec-heading lvl-${sec[1]}" title="${escapeHtml(part)}"><span class="tex-sec-mark">§</span>${escapeHtml(sec[2].trim())}</strong>`
+      }
       if (part.startsWith('\\')) {
         return `<span class="tex-cmd">${escapeHtml(part)}</span>`
       }

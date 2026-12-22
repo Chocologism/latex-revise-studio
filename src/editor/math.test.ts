@@ -89,4 +89,9 @@ test('renders citations as readable keys and hides bare grouping braces in prose
   assert.ok(!html.replace(/<[^>]+>/g, '').includes('}'))
   const unclosed = renderProseWithMath('ring \\citep{evans2003fitting,paugnat2025elliptical', 'prose')
   assert.ok(unclosed.includes('[evans2003fitting, paugnat2025elliptical]'))
+
+  const secStar = renderProseWithMath('\\section*{Main}', 'prose')
+  assert.ok(secStar.includes('tex-sec-heading'))
+  assert.ok(secStar.includes('Main'))
+  assert.equal(renderProseWithMath('\\section*{Main}', 'code'), '\\section*{Main}')
 })

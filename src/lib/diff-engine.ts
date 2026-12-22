@@ -542,7 +542,7 @@ export type AlignedManuscriptRow = {
 }
 
 const PURE_PARA_BOUNDARY_RE =
-  /^\s*\\(?:section|subsection|subsubsection|paragraph|begin\{(?:figure|table|equation|align|abstract)\*?\}|end\{(?:figure|table|equation|align|abstract)\*?\})\b/
+  /^\s*\\(?:chapter|section|subsection|subsubsection|paragraph|subparagraph|item(?![a-zA-Z@])|(?:begin|end)\{(?:figure|table|equation|align|eqnarray|gather|multline|abstract|itemize|enumerate)\*?\})(?![a-zA-Z@])/
 
 function splitManuscriptParagraphs(text: string): string[] {
   if (!text) return []
@@ -554,7 +554,16 @@ function splitManuscriptParagraphs(text: string): string[] {
   for (const ln of lines) {
     const isBlank = ln.trim().length === 0
     const isStruct = !isBlank && PURE_PARA_BOUNDARY_RE.test(ln)
-    if (cur.length > 0 && ((prevBlank && !isBlank) || isStruct)) {
+    if (isStruct) {
+      if (cur.length > 0) {
+        blocks.push(cur)
+        cur = ''
+      }
+      blocks.push(ln)
+      prevBlank = false
+      continue
+    }
+    if (cur.length > 0 && prevBlank && !isBlank) {
       blocks.push(cur)
       cur = ln
     } else {

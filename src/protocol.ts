@@ -490,6 +490,7 @@ declare module 'orca' {
       input: {
         worktreePath: string
         enabled?: boolean
+        autoAbsorb?: boolean
       }
       output: {
         ok: boolean
@@ -549,7 +550,12 @@ declare module 'orca' {
 
   interface PluginPanelEvents {
     'studio.jobsUpdated': { worktreePath: string; jobs: RefinementJob[] }
-    'studio.sessionUpdated': { worktreePath: string; document: ReviewDocument; autoSynced?: boolean }
+    'studio.sessionUpdated': {
+      worktreePath: string
+      document: ReviewDocument
+      autoSynced?: boolean
+      liveCloudDiffUpdated?: boolean
+    }
     'studio.liveCloudUpdated': { worktreePath: string; liveCloud: LiveCloudState }
     'studio.pdfUpdated': {
       worktreePath: string

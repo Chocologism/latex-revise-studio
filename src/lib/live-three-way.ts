@@ -6,7 +6,7 @@ import { hashText, type RawDiffHunk } from './diff-engine'
 import { getRepoLiveAnchorDir } from './storage-paths'
 
 const STRUCTURAL_BOUNDARY_RE =
-  /^\s*\\(?:section|subsection|subsubsection|paragraph|begin\{(?:figure|table|equation|align|abstract)\*?\}|end\{(?:figure|table|equation|align|abstract)\*?\})\b/
+  /^\s*\\(?:chapter|section|subsection|subsubsection|paragraph|subparagraph|item(?![a-zA-Z@])|(?:begin|end)\{(?:figure|table|equation|align|eqnarray|gather|multline|abstract|itemize|enumerate)\*?\})(?![a-zA-Z@])/
 
 /**
  * Split a LaTeX / BibTeX file into paragraph-sized blocks while guaranteeing
