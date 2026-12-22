@@ -173,6 +173,20 @@ class OverleafHttpClient:
             raise RuntimeError(f"线上返回的不是有效 ZIP（Content-Type={ct}）")
         return raw
 
+    def fetch_file_bytes(self, project_id: str, file_id: str) -> bytes:
+        st, ct, raw = self.request(
+            "GET",
+            f"/project/{project_id}/file/{file_id}",
+            headers={"Accept": "*/*"},
+            referer=f"{self.base_url}/project/{project_id}",
+            timeout=60,
+        )
+        if st != 200:
+            raise RuntimeError(f"下载线上文件 {file_id} 失败（HTTP {st}）")
+        if "text/html" in ct.lower() and b"<html" in raw[:300].lower():
+            raise AuthError("下载线上文件返回登录页 HTML，Cookie 可能已过期")
+        return raw
+
     def fetch_threads(self, project_id: str) -> dict | None:
         st, ct, raw = self.request(
             "GET",
@@ -341,6 +355,300 @@ def _detect_source_subdir(repo_root: Path) -> bool:
 
 
 REMOTE_MIRROR_REF = "refs/revise-studio/remote-sync"
+MIRROR_MANIFEST_FILENAME = "revise-studio-mirror-manifest.json"
+
+
+def _is_safe_rel_path(rel: str) -> bool:
+    clean = rel.replace("\\", "/").lstrip("/")
+    if not clean or "\x00" in clean:
+        return False
+    parts = [p for p in clean.split("/") if p]
+    return bool(parts) and all(p not in (".", "..") for p in parts)
+
+
+def _load_mirror_manifest(git_dir: str) -> dict | None:
+    p = Path(git_dir) / MIRROR_MANIFEST_FILENAME
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _save_mirror_manifest(git_dir: str, manifest: dict) -> None:
+    p = Path(git_dir) / MIRROR_MANIFEST_FILENAME
+    try:
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _collect_remote_file_revs(proj_meta: dict, indexed_files: dict[str, tuple[str, str]]) -> dict[str, str]:
+    """Build {remote_rel_path: '<fileId>:<rev>'} for binary fileRefs matching `_index_entities`."""
+    rev_by_id: dict[str, str] = {}
+
+    def walk_revs(node: dict) -> None:
+        for f in node.get("fileRefs") or []:
+            fid = str(f.get("_id") or f.get("id") or "")
+            if fid:
+                rev = str(f.get("rev") if f.get("rev") is not None else "")
+                rev_by_id[fid] = f"{fid}:{rev}"
+        for sub in node.get("folders") or []:
+            if isinstance(sub, dict):
+                walk_revs(sub)
+
+    rf = proj_meta.get("rootFolder")
+    if isinstance(rf, list) and rf and isinstance(rf[0], dict):
+        walk_revs(rf[0])
+    elif isinstance(rf, dict):
+        walk_revs(rf)
+
+    out: dict[str, str] = {}
+    for rel, (kind, eid) in indexed_files.items():
+        if kind == "file":
+            out[rel] = rev_by_id.get(eid, f"{eid}:")
+    return out
+
+
+def _list_repo_expected_paths(repo_root: Path, parent_sha: str, use_source_dir: bool) -> list[str]:
+    prefix = "source/" if use_source_dir else ""
+    args = ["ls-tree", "-r", "--name-only", parent_sha]
+    if use_source_dir:
+        args.append("source")
+    res = _run_git(str(repo_root), args, check=False)
+    if res.returncode != 0:
+        return []
+    out: list[str] = []
+    for ln in res.stdout.splitlines():
+        p = ln.strip()
+        if not p:
+            continue
+        if prefix and p.startswith(prefix):
+            out.append(p[len(prefix) :])
+        elif not prefix and not p.startswith("review_history/") and p != ".gitignore":
+            out.append(p)
+    return out
+
+
+def _probe_socketio_manifest(
+    client: OverleafHttpClient,
+    project_id: str,
+    expected_paths: list[str],
+    *,
+    fetch_doc_contents: bool = False,
+) -> tuple[dict[str, str], dict[str, list], dict[str, str]] | None:
+    """Connect once over Socket.IO and gather remote fileRef signatures + doc versions (and optionally contents)."""
+    sess = OverleafRealtimeSession(client, project_id, timeout=15)
+    try:
+        proj = sess.connect()
+        if not proj:
+            return None
+        _, files_map, root_id = _index_entities(proj, expected_paths=expected_paths)
+        if not root_id or not files_map:
+            return None
+        docs = [(p, eid) for p, (k, eid) in files_map.items() if k == "doc" and _is_safe_rel_path(p)]
+        if len(docs) > 40:
+            return None
+        file_revs = {
+            p: sig
+            for p, sig in _collect_remote_file_revs(proj, files_map).items()
+            if _is_safe_rel_path(p)
+        }
+        doc_meta: dict[str, list] = {}
+        doc_contents: dict[str, str] = {}
+        for p, did in docs:
+            raw_lines, ver, _ = sess.join_doc(did)
+            try:
+                doc_meta[p] = [did, int(ver)]
+                if fetch_doc_contents:
+                    wire_l1 = _detect_overleaf_latin1_wire(raw_lines)
+                    dec_lines = [_decode_overleaf_str(ln) for ln in raw_lines] if wire_l1 else raw_lines
+                    doc_contents[p] = "\n".join(dec_lines)
+            finally:
+                sess.leave_doc(did)
+        return file_revs, doc_meta, doc_contents
+    except AuthError:
+        raise
+    except Exception:
+        return None
+    finally:
+        sess.close()
+
+
+def _try_fast_incremental_pull(
+    *,
+    client: OverleafHttpClient,
+    project_id: str,
+    repo_root: Path,
+    git_dir: str,
+    parent_sha: str,
+    sync_live_branch: str | None,
+    use_source_dir: bool,
+) -> tuple[bool, str] | None:
+    """Fast incremental mirror update via Socket.IO + per-file binary download.
+
+    Returns (committed, mirror_sha) on success, or None to fall back to full ZIP download.
+    """
+    manifest = _load_mirror_manifest(git_dir)
+    if (
+        not manifest
+        or manifest.get("projectId") != project_id
+        or manifest.get("mirrorCommit") != parent_sha
+        or bool(manifest.get("useSourceDir")) != use_source_dir
+    ):
+        return None
+
+    prev_files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+    prev_docs = manifest.get("docs") if isinstance(manifest.get("docs"), dict) else {}
+    expected = list(prev_files.keys()) + list(prev_docs.keys())
+    probed = _probe_socketio_manifest(client, project_id, expected, fetch_doc_contents=True)
+    if probed is None:
+        return None
+
+    cur_files, cur_docs, doc_contents = probed
+    changed_bins = [
+        (rel, sig.split(":", 1)[0])
+        for rel, sig in cur_files.items()
+        if prev_files.get(rel) != sig
+    ]
+    changed_docs = [
+        rel
+        for rel, meta in cur_docs.items()
+        if prev_docs.get(rel) != meta
+    ]
+    deleted_rels = [
+        rel
+        for rel in (set(prev_files.keys()) | set(prev_docs.keys()))
+        if rel not in cur_files and rel not in cur_docs
+    ]
+
+    # If many binary files changed simultaneously, fall back to single ZIP download
+    if len(changed_bins) > 8:
+        return None
+
+    if not changed_bins and not changed_docs and not deleted_rels:
+        _run_git(str(repo_root), ["update-ref", REMOTE_MIRROR_REF, parent_sha])
+        return False, parent_sha
+
+    # Fetch only changed binary files (fall back to ZIP if any endpoint fails)
+    bin_payloads: dict[str, bytes] = {}
+    for rel, fid in changed_bins:
+        try:
+            bin_payloads[rel] = client.fetch_file_bytes(project_id, fid)
+        except AuthError:
+            raise
+        except Exception:
+            return None
+
+    prefix = "source/" if use_source_dir else ""
+    stage_root = Path(tempfile.mkdtemp(prefix="lrs-fast-mirror-"))
+    idx_fd, idx_path = tempfile.mkstemp(prefix="lrs-fast-idx-")
+    os.close(idx_fd)
+    os.unlink(idx_path)
+    try:
+        plumb_env = {
+            "GIT_DIR": git_dir,
+            "GIT_WORK_TREE": str(stage_root),
+            "GIT_INDEX_FILE": idx_path,
+        }
+        _run_git(str(repo_root), ["read-tree", parent_sha], env_extra=plumb_env)
+
+        if deleted_rels:
+            del_repo_paths = [f"{prefix}{r}" for r in deleted_rels]
+            _run_git(
+                str(repo_root),
+                ["rm", "--cached", "--ignore-unmatch", "-q", "--", *del_repo_paths],
+                env_extra=plumb_env,
+                check=False,
+            )
+
+        written_repo_paths: list[str] = []
+        for rel in changed_docs:
+            repo_rel = f"{prefix}{rel}"
+            dest = stage_root / repo_rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(doc_contents[rel], encoding="utf-8")
+            written_repo_paths.append(repo_rel)
+        for rel, raw_bytes in bin_payloads.items():
+            repo_rel = f"{prefix}{rel}"
+            dest = stage_root / repo_rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw_bytes)
+            written_repo_paths.append(repo_rel)
+
+        if written_repo_paths:
+            _run_git(str(repo_root), ["add", "-f", "--", *written_repo_paths], env_extra=plumb_env)
+
+        tree_sha = _run_git(str(repo_root), ["write-tree"], env_extra=plumb_env).stdout.strip()
+        parent_tree = _run_git(str(repo_root), ["rev-parse", f"{parent_sha}^{{tree}}"], check=False).stdout.strip()
+
+        committed = False
+        mirror_sha = parent_sha
+        if tree_sha != parent_tree:
+            now_label = datetime.now().strftime("%Y-%m-%d %H:%M")
+            commit_env = dict(plumb_env)
+            commit_env.setdefault("GIT_AUTHOR_NAME", "Online Sync Mirror")
+            commit_env.setdefault("GIT_AUTHOR_EMAIL", "online-sync@local")
+            commit_env.setdefault("GIT_COMMITTER_NAME", "Online Sync Mirror")
+            commit_env.setdefault("GIT_COMMITTER_EMAIL", "online-sync@local")
+            mirror_sha = _run_git(
+                str(repo_root),
+                ["commit-tree", tree_sha, "-p", parent_sha, "-m", f"Online sync {now_label} ({project_id[:8]})"],
+                env_extra=commit_env,
+            ).stdout.strip()
+            committed = True
+
+        _run_git(str(repo_root), ["update-ref", REMOTE_MIRROR_REF, mirror_sha])
+        if sync_live_branch and committed:
+            _run_git(str(repo_root), ["update-ref", sync_live_branch, mirror_sha], check=False)
+
+        _save_mirror_manifest(
+            git_dir,
+            {
+                "projectId": project_id,
+                "mirrorCommit": mirror_sha,
+                "useSourceDir": use_source_dir,
+                "files": cur_files,
+                "docs": cur_docs,
+                "updatedAt": int(time.time()),
+            },
+        )
+        return committed, mirror_sha
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
+        if os.path.exists(idx_path):
+            os.unlink(idx_path)
+
+
+def _write_threads_cache(repo_root: Path, threads: dict | None, comments_cache: str) -> None:
+    if threads is None:
+        return
+    if comments_cache:
+        existing_path = Path(comments_cache)
+        existing_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        rh = repo_root / "review_history"
+        rh.mkdir(parents=True, exist_ok=True)
+        existing_path = rh / "comments.json"
+    existing_obj = {}
+    if existing_path.is_file():
+        try:
+            existing_obj = json.loads(existing_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing_obj = {}
+    merged = {}
+    for tid, th in threads.items():
+        if isinstance(th, dict):
+            prev = existing_obj.get(tid) if isinstance(existing_obj, dict) else None
+            entry = dict(th)
+            if isinstance(prev, dict) and "anchor" in prev and "anchor" not in entry:
+                entry["anchor"] = prev["anchor"]
+            merged[tid] = entry
+    existing_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def _resolve_mirror_parent(repo_root: Path, default_branch: str) -> tuple[str | None, str | None]:
@@ -365,25 +673,50 @@ def _resolve_mirror_parent(repo_root: Path, default_branch: str) -> tuple[str | 
 
 
 def cmd_pull_check(req: dict) -> dict:
-    """Pull remote ZIP + threads into read-only `refs/revise-studio/remote-sync` via Git plumbing.
+    """Pull remote snapshot + threads into read-only `refs/revise-studio/remote-sync` via Git plumbing.
 
-    Never modifies `main` or its checked-out working tree, so pulls are safe even when
-    `main` has local edits or another branch is checked out.
+    Uses fast incremental Socket.IO + single-file delta sync when a prior mirror manifest exists,
+    falling back transparently to full `/download/zip` whenever needed.
+    Never modifies `main` or its checked-out working tree.
     """
     base_url = str(req["baseUrl"])
     project_id = str(req["projectId"])
     cookie = str(req["cookie"])
     repo_root = Path(req["repoRoot"])
     default_branch = str(req.get("defaultBranch") or "main")
+    comments_cache = str(req.get("commentsCachePath") or "").strip()
 
     client = OverleafHttpClient(base_url, cookie)
-    zip_bytes = client.fetch_project_zip(project_id)
-    threads = client.fetch_threads(project_id)
-
     parent_sha, sync_live_branch = _resolve_mirror_parent(repo_root, default_branch)
     git_dir_res = _run_git(str(repo_root), ["rev-parse", "--absolute-git-dir"], check=True)
     git_dir = git_dir_res.stdout.strip()
     use_source_dir = _detect_source_subdir(repo_root)
+
+    # Fast incremental path: avoids re-downloading unchanged PDF figures (~15x faster on slow ZIP hosts)
+    if parent_sha:
+        fast_res = _try_fast_incremental_pull(
+            client=client,
+            project_id=project_id,
+            repo_root=repo_root,
+            git_dir=git_dir,
+            parent_sha=parent_sha,
+            sync_live_branch=sync_live_branch,
+            use_source_dir=use_source_dir,
+        )
+        if fast_res is not None:
+            committed, mirror_sha = fast_res
+            threads = client.fetch_threads(project_id)
+            _write_threads_cache(repo_root, threads, comments_cache)
+            return {
+                "ok": True,
+                "committed": committed,
+                "mirrorCommit": mirror_sha,
+                "mirrorRef": REMOTE_MIRROR_REF,
+                "fastPath": True,
+            }
+
+    zip_bytes = client.fetch_project_zip(project_id)
+    threads = client.fetch_threads(project_id)
 
     stage_root = Path(tempfile.mkdtemp(prefix="lrs-remote-mirror-"))
     idx_fd, idx_path = tempfile.mkstemp(prefix="lrs-remote-idx-")
@@ -457,31 +790,28 @@ def cmd_pull_check(req: dict) -> dict:
         if os.path.exists(idx_path):
             os.unlink(idx_path)
 
-    if threads is not None:
-        comments_cache = str(req.get("commentsCachePath") or "").strip()
-        if comments_cache:
-            existing_path = Path(comments_cache)
-            existing_path.parent.mkdir(parents=True, exist_ok=True)
-        else:
-            rh = repo_root / "review_history"
-            rh.mkdir(parents=True, exist_ok=True)
-            existing_path = rh / "comments.json"
-        # Preserve existing anchors when pulling generic thread JSON
-        existing_obj = {}
-        if existing_path.is_file():
-            try:
-                existing_obj = json.loads(existing_path.read_text(encoding="utf-8"))
-            except Exception:
-                existing_obj = {}
-        merged = {}
-        for tid, th in threads.items():
-            if isinstance(th, dict):
-                prev = existing_obj.get(tid) if isinstance(existing_obj, dict) else None
-                entry = dict(th)
-                if isinstance(prev, dict) and "anchor" in prev and "anchor" not in entry:
-                    entry["anchor"] = prev["anchor"]
-                merged[tid] = entry
-        existing_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _write_threads_cache(repo_root, threads, comments_cache)
+
+    # Best-effort seed of incremental manifest so subsequent pulls skip full ZIP download
+    if mirror_sha:
+        try:
+            expected_after = _list_repo_expected_paths(repo_root, mirror_sha, use_source_dir)
+            seeded = _probe_socketio_manifest(client, project_id, expected_after, fetch_doc_contents=False)
+            if seeded is not None:
+                cur_files, cur_docs, _ = seeded
+                _save_mirror_manifest(
+                    git_dir,
+                    {
+                        "projectId": project_id,
+                        "mirrorCommit": mirror_sha,
+                        "useSourceDir": use_source_dir,
+                        "files": cur_files,
+                        "docs": cur_docs,
+                        "updatedAt": int(time.time()),
+                    },
+                )
+        except Exception:
+            pass
 
     return {
         "ok": True,
@@ -1356,7 +1686,9 @@ def cmd_push(req: dict) -> dict:
                                 expected_local = local_text.replace("\r\n", "\n").replace("\r", "\n") if "\r" not in remote_text else local_text
                                 if sim_chunked != expected_local:
                                     raise RuntimeError("OT chunked replay verification failed; aborted with zero remote writes")
-                                rt_session.apply_ot_chunks(doc_id, version, chunks, wire_latin1=wire_latin1)
+                                # Overleaf 0.9 wraps inbound `joinDoc` lines in latin1-UTF8,
+                                # but outbound `applyOtUpdate` parses standard UTF-8 JSON directly.
+                                rt_session.apply_ot_chunks(doc_id, version, chunks, wire_latin1=False)
                                 ot_ops_total += len(ops)
                             ot_docs_count += 1
                             preserved_comments_total += len((ranges or {}).get("comments") or [])

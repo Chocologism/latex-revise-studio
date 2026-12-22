@@ -172,6 +172,8 @@ let syncInlineCookieDraft = ''
 let syncPreflight: RemoteSyncPreflightResult | null = null
 let syncPreflightBusy = false
 let syncPushBusy = false
+let syncPushError: string | null = null
+let syncPushFailedFiles: Array<{ file: string; error: string }> = []
 let syncSavingConfig = false
 let syncAllowDelete = false
 let syncMergeAfter = false
@@ -1446,7 +1448,6 @@ function mountShell(root: HTMLElement): void {
         ${icon('chevronLeft', 14)}<span class="tab-label">PDF</span>
       </button>
       <div id="snap-hint-pill" class="snap-hint-pill"></div>
-      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
     </div>
     <div id="comment-popover" class="popover cmt-popover" role="dialog" aria-label="批注" hidden></div>
     <div id="mention-popover" class="popover mention-popover" role="listbox" aria-label="选择要联系的 Bot" hidden></div>
@@ -1455,6 +1456,7 @@ function mountShell(root: HTMLElement): void {
     <div id="changelog-modal-host" class="sync-modal-backdrop" hidden></div>
     <div id="round-modal-host" class="sync-modal-backdrop" hidden></div>
     <div id="dialog-modal-host" class="sync-modal-backdrop dialog-modal-backdrop" hidden></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
     <div id="shortcuts-popover" class="popover" role="dialog" aria-label="快捷键" hidden>
       <dl class="shortcut-list">
         <dt><span class="kbd">J</span><span class="kbd">K</span></dt><dd>下一处 / 上一处</dd>
@@ -3803,6 +3805,8 @@ async function openSyncModal(): Promise<void> {
   if (!currentDoc) return
   showSyncModal = true
   syncPreflight = null
+  syncPushError = null
+  syncPushFailedFiles = []
   syncMergeAfter = false
   syncSelectedFiles.clear()
   renderSyncModal()
@@ -3889,9 +3893,14 @@ function renderSyncModal(): void {
     preflightHtml = `<div class="sync-loading">${icon('loader', 15, 'spin')}${L('正在只读拉取线上最新版本与批注到独立镜像（不改动主分支）…', 'Pulling latest remote snapshot & comments into read-only mirror (main untouched)...')}</div>`
   } else if (syncPreflight) {
     if (syncPreflight.blocked) {
+      const isUpstreamConflict =
+        syncPreflight.upstreamChangedFiles.length > 0 || syncPreflight.newCommentsCount > 0
+      const blockTitle = isUpstreamConflict
+        ? L('推送前强检已暂停（防止覆盖线上新改动）', 'Pre-push guard paused sync (protects remote edits)')
+        : L('线上拉取检查失败（已安全中止推送）', 'Online pull check failed (push safely aborted)')
       preflightHtml =
         `<div class="sync-block-box">` +
-        `<div class="sync-block-title">${icon('alert', 15)}${L('推送前强检已暂停（防止覆盖线上新改动）', 'Pre-push guard paused sync (protects remote edits)')}</div>` +
+        `<div class="sync-block-title">${icon('alert', 15)}${blockTitle}</div>` +
         `<p>${escapeHtml(syncPreflight.blockReason || syncPreflight.error || '')}</p>` +
         (syncPreflight.upstreamChangedFiles.length > 0
           ? `<div class="sync-upstream-list">${L('线上变动文件：', 'Online changed files: ')}${syncPreflight.upstreamChangedFiles.map((f) => `<code>${escapeHtml(f)}</code>`).join(' ')}</div>`
@@ -3958,13 +3967,27 @@ function renderSyncModal(): void {
     }
   }
 
+  const pushErrorHtml = syncPushError
+    ? `<div class="sync-block-box">` +
+      `<div class="sync-block-title">${icon('alert', 15)}${L('线上推送未全部成功（已安全保留现场）', 'Online push did not fully succeed')}</div>` +
+      `<p>${escapeHtml(syncPushError)}</p>` +
+      (syncPushFailedFiles.length > 0
+        ? `<ul class="sync-failed-list">` +
+          syncPushFailedFiles
+            .map((ff) => `<li><code>${escapeHtml(ff.file)}</code>：${escapeHtml(ff.error)}</li>`)
+            .join('') +
+          `</ul>`
+        : '') +
+      `</div>`
+    : ''
+
   const canPush = Boolean(syncPreflight && syncPreflight.ok && !syncPreflight.blocked && syncSelectedFiles.size > 0 && !syncPushBusy)
 
   syncModalHostEl.hidden = false
   syncModalHostEl.innerHTML =
     `<div class="sync-modal" role="dialog" aria-label="${escapeHtml(t(loc, 'ed.syncRemoteSection'))}">` +
     `<div class="sync-modal-head"><strong>${icon('cloudUpload', 15)}${L('同步到 Overleaf / 自建 Overleaf CE', 'Sync to Overleaf / Self-Hosted Overleaf CE')}</strong>${iconBtn('x', t(loc, 'app.close'), 'data-action="close-sync-modal"')}</div>` +
-    `<div class="sync-modal-body">${bindingBanner}${settingsHtml}${preflightHtml}</div>` +
+    `<div class="sync-modal-body">${bindingBanner}${settingsHtml}${pushErrorHtml}${preflightHtml}</div>` +
     `<div class="sync-modal-foot">` +
     `<button class="btn quiet" data-action="run-sync-preflight"${syncPreflightBusy || syncPushBusy ? ' disabled' : ''}>${
       syncPreflightBusy ? `${icon('loader', 13, 'spin')}${t(loc, 'app.loading')}` : `${icon('refresh', 13)}${t(loc, 'ed.syncPreflightBtn')}`
@@ -5150,6 +5173,8 @@ async function handleAction(el: HTMLElement): Promise<void> {
       if (syncPreflightBusy) return
       syncPreflightBusy = true
       syncPreflight = null
+      syncPushError = null
+      syncPushFailedFiles = []
       syncSelectedFiles.clear()
       renderSyncModal()
       try {
@@ -5247,6 +5272,8 @@ async function handleAction(el: HTMLElement): Promise<void> {
       })
       if (!ok) return
       syncPushBusy = true
+      syncPushError = null
+      syncPushFailedFiles = []
       renderSyncModal()
       try {
         const res = await orca.plugin.request(
@@ -5269,10 +5296,15 @@ async function handleAction(el: HTMLElement): Promise<void> {
           render()
           showToast(`线上同步完成：${res.summary}`)
         } else {
+          syncPushError = res.summary || res.error || L('推送失败，请查看下方错误明细。', 'Push failed; see details below.')
+          syncPushFailedFiles = res.failedFiles ?? []
           showToast(`部分或全部同步失败：${res.error || res.summary}`, 'error')
         }
       } catch (err) {
-        showToast(`线上同步异常：${err instanceof Error ? err.message : String(err)}`, 'error')
+        const msg = err instanceof Error ? err.message : String(err)
+        syncPushError = msg
+        syncPushFailedFiles = []
+        showToast(`线上同步异常：${msg}`, 'error')
       } finally {
         syncPushBusy = false
         renderSyncModal()

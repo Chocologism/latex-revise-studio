@@ -705,3 +705,64 @@ test('inserting new hunks above or on blank-line context never steals acceptedTe
   assert.equal(hCaption.status, 'accepted')
   assert.equal(hCaption.reopenedAfterEdit, undefined)
 })
+
+test('collectAllChanges never misreports an untracked worktree file present in baseCommit as deleted', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-shadow-untracked-'))
+  const repo = path.join(root, 'paper')
+  const wt = path.join(root, 'paper-wt-R1')
+  fs.mkdirSync(path.join(repo, 'source', 'figs'), { recursive: true })
+  fs.writeFileSync(path.join(repo, 'source', 'main.tex'), '\\documentclass{article}\n\\begin{document}\nBase.\n\\end{document}\n', 'utf8')
+
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
+
+  // Simulate remote mirror commit that already contains Fig_new.pdf, Fig_edited.pdf, and notes.tex
+  const identicalPdf = Buffer.from('%PDF-1.4\n% identical figure\n', 'utf8')
+  const oldPdf = Buffer.from('%PDF-1.4\n% older remote figure\n', 'utf8')
+  const newPdf = Buffer.from('%PDF-1.4\n% newer local figure\n', 'utf8')
+  fs.writeFileSync(path.join(repo, 'source', 'figs', 'Fig_new.pdf'), identicalPdf)
+  fs.writeFileSync(path.join(repo, 'source', 'figs', 'Fig_edited.pdf'), oldPdf)
+  fs.writeFileSync(path.join(repo, 'source', 'notes.tex'), 'Old remote note line.\n', 'utf8')
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'remote mirror with new files'])
+  const mirrorSha = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+  // Local worktree has all three files on disk as UNTRACKED (`??`, not git-added yet!)
+  fs.mkdirSync(path.join(wt, 'source', 'figs'), { recursive: true })
+  fs.writeFileSync(path.join(wt, 'source', 'figs', 'Fig_new.pdf'), identicalPdf)
+  fs.writeFileSync(path.join(wt, 'source', 'figs', 'Fig_edited.pdf'), newPdf)
+  fs.writeFileSync(path.join(wt, 'source', 'notes.tex'), 'Updated local note line.\n', 'utf8')
+
+  try {
+    const collected = await collectAllChanges({
+      cwd: wt,
+      baseCommit: mirrorSha,
+      targetRef: 'HEAD',
+      isReadOnly: false,
+      mainTex: 'source/main.tex'
+    })
+
+    // 1. Identical untracked PDF MUST NOT appear as deleted or added!
+    assert.equal(
+      collected.imageChanges.some((im) => im.file === 'source/figs/Fig_new.pdf'),
+      false
+    )
+    // 2. Modified untracked PDF MUST appear as 'modified', NEVER 'deleted'!
+    const editedImg = collected.imageChanges.find((im) => im.file === 'source/figs/Fig_edited.pdf')
+    assert.ok(editedImg, 'edited untracked image should be detected')
+    assert.equal(editedImg!.changeKind, 'modified')
+
+    // 3. Modified untracked .tex MUST appear as an update hunk (NOT isDeletedFile)!
+    const noteHunk = collected.rawHunks.find((h) => h.file === 'source/notes.tex')
+    assert.ok(noteHunk, 'edited untracked tex should produce a diff hunk')
+    assert.equal(Boolean(noteHunk!.isDeletedFile), false)
+    assert.ok(noteHunk!.oldText.includes('Old remote note line.'))
+    assert.ok(noteHunk!.newText.includes('Updated local note line.'))
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

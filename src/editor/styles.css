@@ -923,10 +923,10 @@ html:not(.light) .pdf-pages-stack.warm-tint .pdf-page-canvas {
 /* ------------------------------------------------------------------ Toast */
 
 .toast {
-  position: absolute;
+  position: fixed;
   left: 16px;
   bottom: 16px;
-  z-index: 40;
+  z-index: 95;
   max-width: min(460px, calc(100% - 32px));
   display: flex;
   align-items: center;
@@ -3741,6 +3741,19 @@ html.light {
   align-items: center;
   gap: 4px;
   flex: 0 0 auto;
+}
+
+.sync-failed-list {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--fg-2);
+  word-break: break-word;
+}
+
+.sync-failed-list li + li {
+  margin-top: 3px;
 }
 
 @media (prefers-reduced-motion: reduce) {

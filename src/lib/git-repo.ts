@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
+import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import type {
@@ -1055,6 +1056,45 @@ export type CollectedChanges = {
  * Zero-omission diff collector: captures tracked edits, deletions, renames, AND untracked files
  * across text sources, image assets (including vector PDF figures), and other non-ignored files.
  */
+async function diffBaseCommitAgainstDiskFile(
+  cwd: string,
+  baseCommit: string,
+  relFile: string
+): Promise<RawDiffHunk[]> {
+  const absDisk = path.join(cwd, relFile)
+  if (!fs.existsSync(absDisk)) return []
+  let baseContent = ''
+  try {
+    baseContent = await runGit(cwd, ['show', `${baseCommit}:${relFile}`])
+  } catch {
+    return []
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-shadow-diff-'))
+  const tmpBase = path.join(tmpDir, 'base.txt')
+  try {
+    fs.writeFileSync(tmpBase, baseContent, 'utf8')
+    let rawDiff = ''
+    try {
+      rawDiff = await runGit(cwd, ['diff', '--no-index', '--unified=3', '--', tmpBase, absDisk])
+    } catch (err: unknown) {
+      // `git diff --no-index` exits with code 1 when files differ and puts unified diff on stdout
+      const e = err as { stdout?: string }
+      rawDiff = typeof e?.stdout === 'string' ? e.stdout : ''
+    }
+    if (!rawDiff.trim()) return []
+    const lines = rawDiff.split('\n')
+    const rewritten = lines.map((ln) => {
+      if (ln.startsWith('diff --git ')) return `diff --git a/${relFile} b/${relFile}`
+      if (ln.startsWith('--- ')) return `--- a/${relFile}`
+      if (ln.startsWith('+++ ')) return `+++ b/${relFile}`
+      return ln
+    })
+    return parseUnifiedDiff(rewritten.join('\n'))
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
+
 export async function collectAllChanges(opts: {
   cwd: string
   baseCommit: string
@@ -1090,6 +1130,7 @@ export async function collectAllChanges(opts: {
   }
 
   const trackedTextFiles: string[] = []
+  const shadowedTextFiles: string[] = []
   const untrackedTextFiles: string[] = []
   const imageRecords: {
     file: string
@@ -1105,7 +1146,7 @@ export async function collectAllChanges(opts: {
     const kind = classifyFile(entry.file, mainTex)
     if (kind === 'ignored') continue
     seenPaths.add(entry.file)
-    const changeKind =
+    let changeKind: 'added' | 'modified' | 'deleted' | 'renamed' =
       entry.status === 'A'
         ? 'added'
         : entry.status === 'D'
@@ -1113,11 +1154,45 @@ export async function collectAllChanges(opts: {
           : entry.status === 'R'
             ? 'renamed'
             : 'modified'
+    let isShadowedUntracked = false
+
+    // CRITICAL: When comparing against a remote mirror or another commit that already has a file
+    // while the local worktree has that file on disk as untracked (`??`), `git diff baseCommit`
+    // reports `D` because the file is absent from the local Git index. Verify against disk + blob
+    // SHA so identical untracked files are skipped and edited ones show as modified — NEVER deleted!
+    if (!isReadOnly && changeKind === 'deleted') {
+      const abs = path.join(cwd, entry.file)
+      let existsOnDisk = false
+      try {
+        existsOnDisk = fs.statSync(abs).isFile()
+      } catch {
+        existsOnDisk = false
+      }
+      if (existsOnDisk) {
+        const [baseHash, diskHash] = await Promise.all([
+          gitBlobHash(cwd, baseCommit, entry.file),
+          runGit(cwd, ['hash-object', abs])
+            .then((s) => s.trim())
+            .catch(() => '')
+        ])
+        if (baseHash && diskHash && baseHash === diskHash) {
+          continue
+        }
+        changeKind = 'modified'
+        isShadowedUntracked = true
+      }
+    }
 
     if (kind === 'text') {
-      trackedTextFiles.push(entry.file)
+      if (isShadowedUntracked) shadowedTextFiles.push(entry.file)
+      else trackedTextFiles.push(entry.file)
     } else if (kind === 'image') {
-      imageRecords.push({ file: entry.file, oldFile: entry.oldFile, changeKind, isUntracked: false })
+      imageRecords.push({
+        file: entry.file,
+        oldFile: entry.oldFile,
+        changeKind,
+        isUntracked: isShadowedUntracked
+      })
     } else {
       let sizeBytes: number | undefined
       if (!isReadOnly && changeKind !== 'deleted') {
@@ -1131,6 +1206,7 @@ export async function collectAllChanges(opts: {
         file: entry.file,
         ...(entry.oldFile ? { oldFile: entry.oldFile } : {}),
         changeKind,
+        ...(isShadowedUntracked ? { isUntracked: true } : {}),
         sizeBytes
       })
     }
@@ -1166,6 +1242,14 @@ export async function collectAllChanges(opts: {
         : ['diff', '--unified=3', baseCommit, '--', ...trackedTextFiles]
       const rawDiff = await runGit(cwd, diffArgs)
       rawHunks.push(...parseUnifiedDiff(rawDiff))
+    } catch {
+      // ignore
+    }
+  }
+
+  for (const sf of shadowedTextFiles.sort()) {
+    try {
+      rawHunks.push(...(await diffBaseCommitAgainstDiskFile(cwd, baseCommit, sf)))
     } catch {
       // ignore
     }

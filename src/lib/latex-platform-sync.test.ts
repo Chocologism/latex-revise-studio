@@ -131,16 +131,26 @@ function createMockOverleafServer(opts: MockOverleafServerOpts) {
   const uploadedFiles: { folderId: string; filename: string; csrf: string; cookie: string; bytes: number }[] = []
   const appliedOtChunks: { v: number; opCount: number }[] = []
   const sockets = new Set<Duplex>()
+  let zipDownloadsCount = 0
+  const fileDownloads: string[] = []
+  const binaryById = new Map<string, Buffer>()
+  const binaryByRel: Record<string, Buffer> = { ...(opts.initialBinaryFiles ?? {}) }
 
-  const innerFolders = Object.keys(opts.initialBinaryFiles ?? {}).some((k) => k.startsWith('figs/'))
+  const innerFileRefs: Array<{ _id: string; name: string; rev: number }> = Object.keys(binaryByRel)
+    .filter((k) => k.startsWith('figs/'))
+    .map((k, idx) => {
+      const id = `f_init_${idx}`
+      binaryById.set(id, binaryByRel[k])
+      return { _id: id, name: k.slice('figs/'.length), rev: 0 }
+    })
+
+  const innerFolders = innerFileRefs.length > 0
     ? [
         {
           _id: 'fld_wrapper_figs',
           name: 'figs',
           docs: [],
-          fileRefs: Object.keys(opts.initialBinaryFiles ?? {})
-            .filter((k) => k.startsWith('figs/'))
-            .map((k, idx) => ({ _id: `f_init_${idx}`, name: k.slice('figs/'.length) })),
+          fileRefs: innerFileRefs,
           folders: []
         }
       ]
@@ -195,8 +205,23 @@ function createMockOverleafServer(opts: MockOverleafServerOpts) {
       return
     }
     if (req.method === 'GET' && url.pathname === `/project/${opts.projectId}/download/zip`) {
+      zipDownloadsCount += 1
       res.writeHead(200, { 'Content-Type': 'application/zip' })
       res.end(remoteZip)
+      return
+    }
+    const fileMatch = new RegExp(`^/project/${opts.projectId}/file/([^/]+)$`).exec(url.pathname)
+    if (req.method === 'GET' && fileMatch) {
+      const fid = fileMatch[1]
+      const buf = binaryById.get(fid)
+      if (!buf) {
+        res.writeHead(404)
+        res.end('File not found')
+        return
+      }
+      fileDownloads.push(fid)
+      res.writeHead(200, { 'Content-Type': 'application/pdf' })
+      res.end(buf)
       return
     }
     if (req.method === 'GET' && url.pathname === `/project/${opts.projectId}/threads`) {
@@ -369,23 +394,9 @@ function createMockOverleafServer(opts: MockOverleafServerOpts) {
             continue
           }
           try {
-            const decodedOps: MockOtOp[] = opts.latin1WireEncoding
-              ? upd.op.map((comp) => {
-                  const decodeLatin1Wire = (s: string): string => {
-                    for (let i = 0; i < s.length; i++) {
-                      if (s.charCodeAt(i) > 0xff) {
-                        throw new Error(`Expected latin1-wrapped UTF-8 wire string, got raw codepoint U+${s.charCodeAt(i).toString(16)}`)
-                      }
-                    }
-                    return Buffer.from(s, 'latin1').toString('utf8')
-                  }
-                  const out: MockOtOp = { p: comp.p }
-                  if (typeof comp.d === 'string') out.d = decodeLatin1Wire(comp.d)
-                  if (typeof comp.i === 'string') out.i = decodeLatin1Wire(comp.i)
-                  return out
-                })
-              : upd.op
-            const res = applyMockShareJsUpdate(remoteDocText, commentRanges, decodedOps)
+            // Real Overleaf 0.9 sends latin1-wrapped UTF-8 on inbound joinDoc lines,
+            // but expects standard UTF-8 Unicode directly on outbound applyOtUpdate ops.
+            const res = applyMockShareJsUpdate(remoteDocText, commentRanges, upd.op)
             const appliedBaseV = remoteDocVersion
             remoteDocText = res.nextText
             commentRanges = res.nextComments
@@ -405,8 +416,35 @@ function createMockOverleafServer(opts: MockOverleafServerOpts) {
 
   return {
     server,
-    setRemoteZip: (z: Buffer) => {
+    setRemoteZip: (z: Buffer, nextMainTex?: string) => {
       remoteZip = z
+      if (typeof nextMainTex === 'string') {
+        remoteDocText = nextMainTex
+        remoteDocVersion += 1
+      }
+    },
+    setRemoteDoc: (nextText: string) => {
+      remoteDocText = nextText
+      remoteDocVersion += 1
+      remoteZip = createZipBuffer(buildZipEntries(remoteDocText))
+    },
+    setRemoteBinary: (rel: string, buf: Buffer, nextId?: string) => {
+      binaryByRel[rel] = buf
+      if (rel.startsWith('figs/')) {
+        const name = rel.slice('figs/'.length)
+        const id = nextId || `f_upd_${Date.now()}`
+        binaryById.set(id, buf)
+        const existingRef = innerFileRefs.find((f) => f.name === name)
+        if (existingRef) {
+          existingRef._id = id
+          existingRef.rev += 1
+        } else {
+          innerFileRefs.push({ _id: id, name, rev: 0 })
+        }
+      }
+      const entries: Record<string, Buffer | string> = { [`${zipPrefix}main.tex`]: remoteDocText }
+      for (const [k, v] of Object.entries(binaryByRel)) entries[`${zipPrefix}${k}`] = v
+      remoteZip = createZipBuffer(entries)
     },
     getState: () => ({
       remoteDocText,
@@ -414,7 +452,9 @@ function createMockOverleafServer(opts: MockOverleafServerOpts) {
       commentRanges,
       createdFolders,
       uploadedFiles,
-      appliedOtChunks
+      appliedOtChunks,
+      zipDownloadsCount,
+      fileDownloads
     }),
     closeAll: () => {
       for (const s of sockets) s.destroy()
@@ -742,10 +782,12 @@ test('multi-platform sync preflight blocks on upstream edits and uses lossless S
     assert.equal(c2.p, revisedTex.indexOf(anchor2Text))
 
     // Case 2: Collaborator edits online -> preflight MUST block to prevent silent overwrite!
+    const advisorOnlineTex = '\\documentclass{article}\n\\begin{document}\nAdvisor edited online!\n\\end{document}\n'
     mockSrv.setRemoteZip(
       createZipBuffer({
-        'main.tex': '\\documentclass{article}\n\\begin{document}\nAdvisor edited online!\n\\end{document}\n'
-      })
+        'main.tex': advisorOnlineTex
+      }),
+      advisorOnlineTex
     )
     const preBlocked = await worker.request('studio.remoteSyncPreflight', { worktreePath: wt })
     assert.equal(preBlocked.ok, true)
@@ -1078,6 +1120,7 @@ test('Overleaf 0.9 latin1-wrapped UTF-8 OT wire, no-ACK otUpdateApplied, and wra
     '\\documentclass{article}\n' +
     '\\begin{document}\n' +
     '% 批注保留测试：中文注释与符号 — α ≤ β\n' +
+    '% 待删旧中文注释：～100 像素\n' +
     'Initial sentence before the wrapped figure.\n' +
     'Untouched tail anchor with 中文批注 intact.\n' +
     '\\end{document}\n'
@@ -1542,7 +1585,7 @@ test('online merge auto-rolls back overlapping conflicts, supports explicit conf
     assert.equal(echoCheck.remoteMirror?.hasUpdates, false)
 
     // Part B: Now introduce a genuine online conflict on the same sentence
-    mockSrv.setRemoteZip(createZipBuffer({ 'main.tex': onlineConflictTex }))
+    mockSrv.setRemoteZip(createZipBuffer({ 'main.tex': onlineConflictTex }), onlineConflictTex)
     const conflictCheck = await worker.request('studio.checkOnlineUpdates', { worktreePath: wt })
     assert.equal(conflictCheck.ok, true)
     assert.equal(conflictCheck.remoteMirror?.hasUpdates, true)
@@ -1576,6 +1619,141 @@ test('online merge auto-rolls back overlapping conflicts, supports explicit conf
     })
     assert.equal(restored.ok, true)
     assert.equal(fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8'), localTex)
+  } finally {
+    await worker.deactivate()
+    mockSrv.closeAll()
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('fast incremental online pull skips full ZIP when manifest matches and merge auto-clears stale conflict-free UU index', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-fast-pull-uu-'))
+  const repo = path.join(root, 'fast_paper')
+  const wt = path.join(root, 'fast_paper-wt-R1')
+  fs.mkdirSync(path.join(repo, 'source', 'figs'), { recursive: true })
+
+  const makeTex = (a: string, b: string) =>
+    [
+      '\\documentclass{article}',
+      '\\begin{document}',
+      a,
+      'Line 1.',
+      'Line 2.',
+      'Line 3.',
+      'Line 4.',
+      'Line 5.',
+      b,
+      '\\end{document}',
+      ''
+    ].join('\n')
+
+  const baseTex = makeTex('Base A.', 'Base B.')
+  const pdf1 = Buffer.from('%PDF-1.4\n% heavy unchanged figure\n', 'utf8')
+  const pdf2 = Buffer.from('%PDF-1.4\n% updated single figure\n', 'utf8')
+  fs.writeFileSync(path.join(repo, 'source', 'main.tex'), baseTex, 'utf8')
+  fs.writeFileSync(path.join(repo, 'source', 'figs', 'plot.pdf'), pdf1)
+
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
+
+  const cookiePath = path.join(root, 'mock.cookie')
+  fs.writeFileSync(cookiePath, 'overleaf.sid=fast-tok-3\n', { mode: 0o600 })
+  fs.chmodSync(cookiePath, 0o600)
+
+  const projectId = '6af1234567890abcdef88883'
+  const mockSrv = createMockOverleafServer({
+    projectId,
+    cookieToken: 'fast-tok-3',
+    dialect: 'classic-joinProjectResponse',
+    initialDocText: baseTex,
+    initialBinaryFiles: { 'figs/plot.pdf': pdf1 }
+  })
+
+  await new Promise<void>((resolve) => mockSrv.server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = mockSrv.server.address() as { port: number }
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('studio.openReview', { worktreePath: wt })
+    await worker.request('studio.saveSyncConfig', {
+      worktreePath: wt,
+      projectUrl: `${baseUrl}/project/${projectId}`,
+      platformUpdate: {
+        id: 'mock-fast',
+        kind: 'custom',
+        label: 'Mock Fast',
+        baseUrl,
+        cookieMode: 'file',
+        cookieFilePath: cookiePath
+      }
+    })
+
+    // 1. First pull downloads full ZIP once and seeds incremental manifest
+    const c1 = await worker.request('studio.checkOnlineUpdates', { worktreePath: wt })
+    assert.equal(c1.ok, true)
+    assert.equal(mockSrv.getState().zipDownloadsCount, 1)
+
+    // 2. Second pull with NO changes MUST use fast path (0 additional ZIP downloads!)
+    const c2 = await worker.request('studio.checkOnlineUpdates', { worktreePath: wt })
+    assert.equal(c2.ok, true)
+    assert.equal(c2.remoteMirror?.hasUpdates, false)
+    assert.equal(mockSrv.getState().zipDownloadsCount, 1)
+
+    // 3. Online edits 1 doc + 1 binary -> fast path downloads ONLY that 1 file via /file/<id> (still 1 ZIP total!)
+    const onlineTex = makeTex('Online updated A.', 'Base B.')
+    mockSrv.setRemoteDoc(onlineTex)
+    mockSrv.setRemoteBinary('figs/plot.pdf', pdf2, 'f_updated_plot_2')
+    const c3 = await worker.request('studio.checkOnlineUpdates', { worktreePath: wt })
+    assert.equal(c3.ok, true)
+    assert.equal(c3.remoteMirror?.hasUpdates, true)
+    assert.deepEqual(c3.remoteMirror?.changedFiles.sort(), ['source/figs/plot.pdf', 'source/main.tex'])
+    assert.equal(mockSrv.getState().zipDownloadsCount, 1)
+    assert.deepEqual(mockSrv.getState().fileDownloads, ['f_updated_plot_2'])
+
+    // 4. Simulate a stale conflict-free UU index entry in wt (resolved text on disk, forgot `git add`)
+    const b1 = execFileSync('git', ['-C', wt, 'hash-object', '-w', '--stdin'], { input: baseTex, encoding: 'utf8' }).trim()
+    const localResolvedTex = makeTex('Base A.', 'Local resolved B.')
+    const b2 = execFileSync('git', ['-C', wt, 'hash-object', '-w', '--stdin'], { input: localResolvedTex, encoding: 'utf8' }).trim()
+    fs.writeFileSync(path.join(wt, 'source', 'main.tex'), localResolvedTex, 'utf8')
+    execFileSync('git', ['-C', wt, 'update-index', '--index-info'], {
+      input: `0 0000000000000000000000000000000000000000\tsource/main.tex\n100644 ${b1} 1\tsource/main.tex\n100644 ${b2} 2\tsource/main.tex\n100644 ${b1} 3\tsource/main.tex\n`,
+      encoding: 'utf8'
+    })
+    assert.ok(execFileSync('git', ['-C', wt, 'status', '--porcelain'], { encoding: 'utf8' }).includes('UU source/main.tex'))
+
+    // Safe merge MUST auto-clear the conflict-free UU index, merge online A + updated PDF, and preserve local B!
+    const merged = await worker.request('studio.mergeOnlineUpdates', {
+      worktreePath: wt,
+      allowConflictMarkers: false,
+      switchBaseToCheckpoint: true
+    })
+    assert.equal(merged.ok, true)
+    const finalTex = fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8')
+    assert.ok(finalTex.includes('Online updated A.'))
+    assert.ok(finalTex.includes('Local resolved B.'))
+    assert.deepEqual(fs.readFileSync(path.join(wt, 'source', 'figs', 'plot.pdf')), pdf2)
   } finally {
     await worker.deactivate()
     mockSrv.closeAll()

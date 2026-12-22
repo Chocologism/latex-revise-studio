@@ -1045,6 +1045,56 @@ export async function mergeOnlineUpdatesIntoWorktree(opts: {
   const stamp = formatMirrorStamp(mirror.syncedAt)
   const snapshot = await createWorktreeSnapshot(absWt, `合入线上同步 (${stamp}) 之前`)
 
+  // Resolve git identity up front so both `git stash` and `git merge` work even without global user.name/email
+  let identityPrefix: string[] = []
+  try {
+    const uName = (await runGit(absWt, ['config', 'user.name'])).trim()
+    const uEmail = (await runGit(absWt, ['config', 'user.email'])).trim()
+    if (!uName || !uEmail) {
+      identityPrefix = ['-c', 'user.name=LaTeX Revise Studio', '-c', 'user.email=author@local']
+    }
+  } catch {
+    identityPrefix = ['-c', 'user.name=LaTeX Revise Studio', '-c', 'user.email=author@local']
+  }
+
+  // Auto-clear stale unmerged (`UU`) index entries if the user already resolved all conflict markers on disk
+  try {
+    const unmergedRaw = await runGit(absWt, ['diff', '--name-only', '--diff-filter=U'])
+    const unmergedFiles = unmergedRaw
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (unmergedFiles.length > 0) {
+      const stillMarked: string[] = []
+      for (const rel of unmergedFiles) {
+        const absFile = path.join(absWt, rel)
+        try {
+          if (fs.existsSync(absFile) && fs.statSync(absFile).isFile()) {
+            const text = fs.readFileSync(absFile, 'utf8')
+            if (/^(<{7}|={7}|>{7})/m.test(text)) {
+              stillMarked.push(rel)
+            }
+          }
+        } catch {
+          // ignore binary/unreadable file check
+        }
+      }
+      if (stillMarked.length > 0) {
+        return {
+          ok: false,
+          hasConflicts: true,
+          conflictedFiles: stillMarked,
+          snapshotId: snapshot.snapshotId,
+          error: `以下文件仍包含未解决的冲突标记（<<<<<<< / ======= / >>>>>>>）：${stillMarked.join(', ')}。请先解决冲突后再合入。`
+        }
+      }
+      // Safe: all conflict markers are gone, so resetting index clears stale UU without modifying disk files
+      await runGit(absWt, ['reset', '-q', 'HEAD'])
+    }
+  } catch {
+    // non-fatal check
+  }
+
   const dirtyLines = (await runGit(absWt, ['status', '--porcelain=v1', '-uall']))
     .split('\n')
     .filter((l) => l.trim() && !l.includes('.revise-review.json'))
@@ -1055,7 +1105,14 @@ export async function mergeOnlineUpdatesIntoWorktree(opts: {
   if (wasDirty) {
     try {
       const beforeTop = await runGit(absWt, ['rev-parse', '--verify', 'refs/stash']).catch(() => '')
-      await runGit(absWt, ['stash', 'push', '--include-untracked', '-m', `lrs-online-merge-${Date.now()}`])
+      await runGit(absWt, [
+        ...identityPrefix,
+        'stash',
+        'push',
+        '--include-untracked',
+        '-m',
+        `lrs-online-merge-${Date.now()}`
+      ])
       const afterTop = await runGit(absWt, ['rev-parse', '--verify', 'refs/stash']).catch(() => '')
       if (afterTop && afterTop.trim() !== beforeTop.trim()) {
         stashed = true
@@ -1068,17 +1125,6 @@ export async function mergeOnlineUpdatesIntoWorktree(opts: {
         error: `暂存本地未提交修改失败，已中止合入（零改动）：${err instanceof Error ? err.message : String(err)}`
       }
     }
-  }
-
-  let identityPrefix: string[] = []
-  try {
-    const uName = (await runGit(absWt, ['config', 'user.name'])).trim()
-    const uEmail = (await runGit(absWt, ['config', 'user.email'])).trim()
-    if (!uName || !uEmail) {
-      identityPrefix = ['-c', 'user.name=LaTeX Revise Studio', '-c', 'user.email=author@local']
-    }
-  } catch {
-    identityPrefix = ['-c', 'user.name=LaTeX Revise Studio', '-c', 'user.email=author@local']
   }
 
   const dropTempStash = async () => {

@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "latex-revise-studio",
   "name": "LaTeX Revise Studio",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Wide-screen LaTeX diff review studio with multi-branch comparison, first-class image/PDF figure diffs, synced PDF preview, optional AI refinement with rollback snapshots, and self-contained Overleaf / Overleaf CE sync.",
   "license": "MIT",
   "repository": "https://github.com/Chocologism/latex-revise-studio",
