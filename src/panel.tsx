@@ -105,7 +105,7 @@ function buildTargetItems(repoList: PaperRepoSummary[], wtList: WorktreeSummary[
     const items: TargetItem[] = []
     for (const r of repoList) {
       for (const b of r.branches) {
-        if (b.isDefault && !b.isDirty && r.branches.length > 1) continue
+        if (b.isDefault && !b.isDirty && !b.worktreePath && r.branches.length > 1) continue
         const wt = b.worktreePath ? wtByPath.get(b.worktreePath) : undefined
         items.push({
           key: `${r.repoRoot}::${b.name}`,

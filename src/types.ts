@@ -53,7 +53,87 @@ export type BranchCheckpoint = {
   commit: string
   shortCommit: string
   label: string
-  createdAt: number
+  createdAt: string
+  kind?: 'local' | 'cloud-sync'
+  actorsSummary?: Array<{
+    actorKind: ProvenanceActorKind
+    actorName: string
+    count: number
+  }>
+}
+
+export type ProvenanceActorKind = 'cloud-collaborator' | 'ai-bot' | 'local-author' | 'merged'
+
+export type ProvenanceEntry = {
+  entryId: string
+  file: string
+  actorKind: ProvenanceActorKind
+  actorName: string
+  actorColor?: string
+  summary?: string
+  oldSnippet?: string
+  newSnippet: string
+  lineHint?: number
+  timestamp: number
+  milestoneTag?: string
+  autoAbsorbed?: boolean
+}
+
+export type LiveCollaboratorCursor = {
+  clientId: string
+  userId: string
+  name: string
+  email?: string
+  color: string
+  file?: string
+  docId?: string
+  /** 1-based line number */
+  row?: number
+  /** 0-based column */
+  column?: number
+  connected: boolean
+  lastActiveAt: number
+  isSelf?: boolean
+}
+
+export type LiveDirectionKind = 'local-to-cloud' | 'cloud-to-local' | 'bidirectional-conflict'
+
+export type LiveCloudDocSummary = {
+  file: string
+  remotePath: string
+  docId: string
+  version: number
+  lineCount: number
+  lastEditedBy?: string
+  lastEditedColor?: string
+  lastEditedAt?: number
+}
+
+export type LiveCloudState = {
+  connected: boolean
+  connecting?: boolean
+  projectUrl?: string
+  platformLabel?: string
+  lastEventAt?: number
+  error?: string
+  collaborators: LiveCollaboratorCursor[]
+  docs: LiveCloudDocSummary[]
+  recentCloudEdits: ProvenanceEntry[]
+}
+
+export type FullManuscriptComparePayload = {
+  ok: boolean
+  file: string
+  availableFiles: string[]
+  leftTitle: string
+  rightTitle: string
+  isLiveCloud: boolean
+  isReadOnly: boolean
+  leftText: string
+  rightText: string
+  collaborators: LiveCollaboratorCursor[]
+  recentCloudEdits: ProvenanceEntry[]
+  error?: string
 }
 
 export type HunkSourceKind = 'changelog' | 'studio-ai' | 'git-commit' | 'free-edit' | 'untracked'
@@ -216,6 +296,16 @@ export type ReviewHunk = {
   priorRevisionLabel?: string
   /** Precomputed word diff from acceptedText (or priorRevisionText) to current newText */
   incrementalWordDiff?: WordDiffSegment[]
+  /** v1.0 Live 3-way direction & 4-actor provenance */
+  liveDirection?: LiveDirectionKind
+  actorKind?: ProvenanceActorKind
+  actorName?: string
+  actorColor?: string
+  actorSummary?: string
+  actorTimestamp?: number
+  nearbyCollaborators?: LiveCollaboratorCursor[]
+  /** True when sentence-level sub-alignment was applied to a long paragraph */
+  sentenceAligned?: boolean
 }
 
 export type TexImageRef = {
@@ -481,6 +571,10 @@ export type ReviewDocument = {
   /** Append/upsert-only per-branch decision ledger preserved across comparison baseline switches */
   savedHunkStates?: Record<string, SavedHunkState>
   savedImageStates?: Record<string, SavedImageState>
+  /** v1.0 Live Overleaf co-editing state & 4-actor provenance ledger */
+  liveCloud?: LiveCloudState | null
+  isLiveCloudBaseline?: boolean
+  provenanceEntries?: ProvenanceEntry[]
 }
 
 export type SavedHunkState = {

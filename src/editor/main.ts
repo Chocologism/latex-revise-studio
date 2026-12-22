@@ -1,17 +1,24 @@
 import type { EditorSession } from 'orca/frame'
 import { resolveLocale, t, type Locale } from '../i18n'
-import { computeWordDiff } from '../lib/diff-engine'
+import {
+  alignFullManuscriptParagraphs,
+  computeWordDiff,
+  foldLatexCommentLines
+} from '../lib/diff-engine'
 import type {
   AvailableBot,
   BaseRefMode,
   CommentPdfMark,
   ConcreteRunnerMode,
   FeedbackMeta,
+  FullManuscriptComparePayload,
   ImageCompareAssets,
   LanguageSetting,
+  LiveCollaboratorCursor,
   PdfNormalizedRect,
   PlatformCredentialConfig,
   PlatformKind,
+  ProvenanceActorKind,
   RefinementJob,
   RemoteProjectBinding,
   RemoteSyncPreflightResult,
@@ -30,6 +37,8 @@ import {
 import { startReviewSession } from './sync'
 
 type FilterKind = 'all' | 'pending' | 'decision' | 'images' | 'active'
+type ActorFilterKind = 'all' | ProvenanceActorKind
+type StreamViewMode = 'cards' | 'full'
 type DiffViewMode = 'inline' | 'split'
 type ImageCompareMode = 'side' | 'swipe' | 'diff'
 type TypographyMode = 'prose' | 'code'
@@ -40,6 +49,21 @@ let session: EditorSession<ReviewDocument> | null = null
 let currentDoc: ReviewDocument | null = null
 let jobs: RefinementJob[] = []
 let filter: FilterKind = 'all'
+let actorFilter: ActorFilterKind = 'all'
+let streamViewMode: StreamViewMode = 'cards'
+let hideComments = false
+let showTimelineBar = true
+let isConnectingLive = false
+const pushingHunkIds = new Set<string>()
+const pushingImageIds = new Set<string>()
+let isBatchPushingCloud = false
+let fullCompareData: FullManuscriptComparePayload | null = null
+let fullCompareFile: string | null = null
+let fullCompareLoading = false
+let fullOnlyDiffs = false
+let fullDiffJumpCursor = -1
+let pendingFullScrollLine: number | null = null
+let fullLiveRefreshTimer: number | null = null
 let diffMode: DiffViewMode = 'inline'
 let typoMode: TypographyMode = 'prose'
 let focusedHunkId: string | null = null
@@ -194,6 +218,7 @@ let roundBusy = false
 let shellMounted = false
 let topbarHostEl: HTMLElement | null = null
 let compareBarHostEl: HTMLElement | null = null
+let timelineBarHostEl: HTMLElement | null = null
 let studioBannerHostEl: HTMLElement | null = null
 let notesDrawerHostEl: HTMLElement | null = null
 let workspaceEl: HTMLElement | null = null
@@ -784,10 +809,17 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
   else if (imgJob?.status === 'running') badges.push(`<span class="state run"><span class="dot"></span>${L('Bot 改图中', 'AI running')}</span>`)
   else if (imgJob?.status === 'failed') badges.push(`<span class="state danger"><span class="dot"></span>${L('改图失败', 'Failed')}</span>`)
 
+  const canPushImgCloud = Boolean(!ro && doc.remoteBinding?.cookieConfigured && img.status !== 'reverted')
+  const imgPushing = pushingImageIds.has(img.imageId)
+  const pushImgBtn = canPushImgCloud
+    ? `<button class="btn primary" data-action="push-img-cloud" data-img="${id}"${imgPushing ? ' disabled' : ''}>${
+        imgPushing ? `${icon('loader', 13, 'spin')}${L('上传中…', 'Uploading…')}` : `${icon('cloudUpload', 13)}${L('采纳并上传云端', 'Accept & Upload')}`
+      }</button>`
+    : ''
   const acceptBtn =
     img.status === 'accepted'
       ? `<button class="btn is-on" data-action="set-img-status" data-img="${id}" data-status="pending"${ro ? ' disabled' : ''}>${icon('check', 14)}已采纳</button>`
-      : `<button class="btn" data-action="set-img-status" data-img="${id}" data-status="accepted"${ro ? ' disabled' : ''}>${icon('check', 14)}采纳</button>`
+      : `<button class="btn" data-action="set-img-status" data-img="${id}" data-status="accepted"${ro ? ' disabled' : ''}>${icon('check', 14)}${canPushImgCloud ? '仅本地采纳' : '采纳'}</button>`
   const revertBtn =
     img.status === 'reverted'
       ? `<button class="btn is-off-danger" data-action="set-img-status" data-img="${id}" data-status="pending"${ro ? ' disabled' : ''}>${icon('undo', 14)}恢复新图</button>`
@@ -852,7 +884,7 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
     visualBody +
     refsHtml +
     imgJobBannerHtml +
-    `<div class="hunk-actions"><div class="action-group">${acceptBtn}${revertBtn}${commentBtn}${stopImgJobBtn}</div></div>` +
+    `<div class="hunk-actions"><div class="action-group">${pushImgBtn}${acceptBtn}${revertBtn}${commentBtn}${stopImgJobBtn}</div></div>` +
     composerHtml +
     `</div></article>`
   )
@@ -878,7 +910,9 @@ function matchesFilter(h: ReviewHunk, kind: FilterKind): boolean {
 }
 
 function filterHunks(doc: ReviewDocument): ReviewHunk[] {
-  return doc.hunks.filter((h) => matchesFilter(h, filter))
+  return doc.hunks.filter(
+    (h) => matchesFilter(h, filter) && (actorFilter === 'all' || h.actorKind === actorFilter)
+  )
 }
 
 function iconBtn(
@@ -1424,6 +1458,7 @@ function mountShell(root: HTMLElement): void {
   root.innerHTML = `
     <header id="topbar-host" class="topbar"></header>
     <div id="compare-bar-host" class="compare-bar" hidden></div>
+    <div id="timeline-bar-host" class="timeline-bar" hidden></div>
     <div id="studio-banner-host" class="studio-banners" hidden></div>
     <div id="notes-drawer-host"></div>
     <div id="workspace" class="workspace">
@@ -1474,6 +1509,7 @@ function mountShell(root: HTMLElement): void {
 
   topbarHostEl = document.getElementById('topbar-host')
   compareBarHostEl = document.getElementById('compare-bar-host')
+  timelineBarHostEl = document.getElementById('timeline-bar-host')
   studioBannerHostEl = document.getElementById('studio-banner-host')
   notesDrawerHostEl = document.getElementById('notes-drawer-host')
   workspaceEl = document.getElementById('workspace')
@@ -1820,12 +1856,40 @@ function renderStateHtml(h: ReviewHunk): string {
   const loc = uiLocale()
   const job = getLatestJobForHunk(h.hunkId)
   const badges: string[] = []
+
+  if (h.liveDirection === 'local-to-cloud') {
+    badges.push(`<span class="dir-pill local-to-cloud" title="${L('本地或 Bot 已修改，云端尚未同步此段', 'Edited locally; ready to push to cloud')}">🟢 ${L('待推上云', 'To Cloud')}</span>`)
+  } else if (h.liveDirection === 'cloud-to-local') {
+    badges.push(`<span class="dir-pill cloud-to-local" title="${L('线上协作者新修改且本地未触碰此段（空闲 5 秒自动同步到本地）', 'Incoming cloud edit on untouched local paragraph (auto-syncs after 5s idle)')}">🟣 ${L('云端新改', 'From Cloud')}</span>`)
+  } else if (h.liveDirection === 'bidirectional-conflict') {
+    badges.push(`<span class="dir-pill conflict" title="${L('云端协作者与本地同时修改了这一段，请选择保留哪边或让 Bot 融合', 'Both cloud collaborator and local draft modified this paragraph')}">🔴 ${L('双向碰撞', 'Conflict')}</span>`)
+  }
+
+  if (h.actorName || h.actorKind) {
+    const kind = h.actorKind || 'local-author'
+    const actorLabel = escapeHtml(h.actorName || (kind === 'cloud-collaborator' ? L('线上协作者', 'Collaborator') : kind === 'ai-bot' ? 'AI Bot' : L('手动修改', 'Manual')))
+    const actorPrefix =
+      kind === 'cloud-collaborator' ? '☁️' : kind === 'ai-bot' ? '🤖' : kind === 'merged' ? '🔀' : '✍️'
+    const styleAttr = h.actorColor ? ` style="--actor-color:${escapeHtml(h.actorColor)}"` : ''
+    const titleAttr = h.actorSummary ? ` title="${escapeHtml(h.actorSummary)}"` : ''
+    badges.push(`<span class="actor-pill ${kind}"${styleAttr}${titleAttr}>${actorPrefix} ${actorLabel}</span>`)
+  }
+
+  if (h.nearbyCollaborators && h.nearbyCollaborators.length > 0) {
+    for (const c of h.nearbyCollaborators.slice(0, 2)) {
+      badges.push(
+        `<button type="button" class="collab-near-warn" style="--collab-color:${escapeHtml(c.color)}" data-action="jump-collaborator" data-file="${escapeHtml(c.file || h.file)}" data-row="${c.row ?? h.oldStart}" title="${L('点击跳转到全文双栏查看协作者实时光标', 'Click to inspect collaborator live cursor in Full Dual-Column View')}">` +
+          `⚠️ ${escapeHtml(c.name)} L${c.row ?? h.oldStart}</button>`
+      )
+    }
+  }
+
   if (h.reopenedAfterEdit) badges.push(`<span class="state warn"><span class="dot"></span>${t(loc, 'ed.reopenedBadge')}</span>`)
   if (h.sourceKind === 'untracked') badges.push(`<span class="tag-pill info">${t(loc, 'ed.untrackedBadge')}</span>`)
   else if (h.isDeletedFile) badges.push(`<span class="tag-pill danger">${L('已删除', 'Deleted')}</span>`)
-  else if (h.hasUncommittedChanges) badges.push(`<span class="tag-pill warn">${t(loc, 'ed.uncommittedBadge')}</span>`)
+  else if (h.hasUncommittedChanges && !h.liveDirection) badges.push(`<span class="tag-pill warn">${t(loc, 'ed.uncommittedBadge')}</span>`)
 
-  if ((h.appliedAiNotes?.length ?? 0) > 0) {
+  if ((h.appliedAiNotes?.length ?? 0) > 0 && h.actorKind !== 'ai-bot') {
     badges.push(`<span class="tag-pill info">${t(loc, 'ed.aiRefinedBadge')}</span>`)
   }
 
@@ -1996,9 +2060,31 @@ function renderDiffHtml(h: ReviewHunk): string {
   const scope: 'incremental' | 'full' = canIncremental
     ? (hunkDiffScopeMode.get(h.hunkId) ?? 'incremental')
     : 'full'
-  const activeDiff = scope === 'incremental' && h.incrementalWordDiff ? h.incrementalWordDiff : h.wordDiff
-  const activeLeftText =
+  const rawActiveDiff =
+    scope === 'incremental' && h.incrementalWordDiff ? h.incrementalWordDiff : h.wordDiff
+  const rawLeftText =
     scope === 'incremental' ? (h.acceptedText ?? h.priorRevisionText ?? h.oldText) : h.oldText
+
+  let activeDiff = rawActiveDiff
+  let activeLeftText = rawLeftText
+  let commentFoldBanner = ''
+  let commentOnlyCollapsed = false
+
+  if (hideComments) {
+    const foldL = foldLatexCommentLines(rawLeftText)
+    const foldR = foldLatexCommentLines(h.newText)
+    const foldedTotal = foldL.foldedCount + foldR.foldedCount
+    if (foldedTotal > 0) {
+      activeLeftText = foldL.visibleText
+      activeDiff = computeWordDiff(foldL.visibleText, foldR.visibleText)
+      commentOnlyCollapsed = foldL.visibleText.trim() === foldR.visibleText.trim()
+      commentFoldBanner =
+        `<div class="comment-fold-note">` +
+        `<span>${icon('eyeOff', 12)} ${escapeHtml(L(`已折叠 ${foldedTotal} 处 % 注释`, `Folded ${foldedTotal} % comment(s)`))}</span>` +
+        `<button type="button" class="link-btn" data-action="toggle-hide-comments">${L('显示注释', 'Show %')}</button>` +
+        `</div>`
+    }
+  }
 
   const scopeHint =
     h.acceptedText !== undefined
@@ -2046,13 +2132,30 @@ function renderDiffHtml(h: ReviewHunk): string {
         ? h.acceptedText !== undefined
           ? L('上次保留版', 'Last kept')
           : `${L('上一轮', 'Prior')} (${escapeHtml(h.priorRevisionLabel || 'prev')})`
-        : `原稿 L${h.oldStart}`
+        : currentDoc?.isLiveCloudBaseline
+          ? `🟢 ${L('云端实时', 'Live Cloud')} L${h.oldStart}`
+          : `${L('原稿', 'Base')} L${h.oldStart}`
+    if (commentOnlyCollapsed && !editing) {
+      return (
+        scopeBar +
+        commentFoldBanner +
+        `<div class="comment-only-hunk">${L('（本块仅包含 % 注释变更，正文与公式完全一致）', '(Only % comments changed in this block; manuscript text is identical)')}</div>`
+      )
+    }
     return (
       scopeBar +
+      commentFoldBanner +
       `<div class="split-diff">` +
-      `<div class="split-col"><div class="split-col-head"><div class="split-col-label">${leftLabel}</div></div><div class="diff-text ${modeCls}">${renderDiffSideHtml(activeDiff, 'old', typoMode, { oldText: activeLeftText, marks })}</div></div>` +
-      `<div class="split-col"><div class="split-col-head"><div class="split-col-label">修订 L${h.newStart}${endLine > h.newStart ? `–${endLine}` : ''}</div>${rightAction}</div>${rightBody}</div>` +
+      `<div class="split-col"><div class="split-col-head"><div class="split-col-label">${leftLabel}</div></div><div class="diff-text ${modeCls}">${renderDiffSideHtml(activeDiff, 'old', typoMode, hideComments ? undefined : { oldText: activeLeftText, marks })}</div></div>` +
+      `<div class="split-col"><div class="split-col-head"><div class="split-col-label">${L('本地工作稿', 'Draft')} L${h.newStart}${endLine > h.newStart ? `–${endLine}` : ''}</div>${rightAction}</div>${rightBody}</div>` +
       `</div>`
+    )
+  }
+  if (commentOnlyCollapsed) {
+    return (
+      scopeBar +
+      commentFoldBanner +
+      `<div class="comment-only-hunk">${L('（本块仅包含 % 注释变更，正文与公式完全一致）', '(Only % comments changed in this block; manuscript text is identical)')}</div>`
     )
   }
   // Raw neighbouring source only helps when reading source; prose mode stays clean.
@@ -2061,6 +2164,7 @@ function renderDiffHtml(h: ReviewHunk): string {
   const after = showCtx && h.contextAfter.trim() ? `<div class="diff-context after">${escapeHtml(h.contextAfter.trim())}</div>` : ''
   return (
     scopeBar +
+    commentFoldBanner +
     `<div>${before}<div class="diff-text ${modeCls}">${renderDiffInlineHtml(activeDiff, {
       hunkId: h.hunkId,
       mode: typoMode,
@@ -2232,12 +2336,39 @@ function renderCardHtml(h: ReviewHunk, multiFile: boolean): string {
 
   const loc = uiLocale()
   const ro = Boolean(currentDoc?.isReadOnly)
-  const acceptBtn =
-    h.status === 'accepted'
+  const canCloudPush = Boolean(!ro && (currentDoc?.isLiveCloudBaseline || currentDoc?.remoteBinding?.cookieConfigured))
+  const isPushingThis = pushingHunkIds.has(h.hunkId)
+
+  let primaryLiveBtns = ''
+  if (!ro && h.liveDirection === 'cloud-to-local') {
+    primaryLiveBtns =
+      `<button class="btn primary cloud-absorb-btn" data-action="absorb-cloud-hunk" data-hunk="${id}"${isPushingThis ? ' disabled' : ''}>` +
+      `${isPushingThis ? `${icon('loader', 13, 'spin')}${L('同步中…', 'Syncing…')}` : `${icon('download', 13)}${L('立即同步到本地', 'Sync to Local')}`}</button>` +
+      `<span class="inline-edit-hint">${L('空闲 5s 自动同步', 'Auto-syncs in 5s')}</span>`
+  } else if (!ro && h.liveDirection === 'bidirectional-conflict') {
+    primaryLiveBtns =
+      `<button class="btn primary" data-action="push-hunk-cloud" data-hunk="${id}" data-conflict-res="use-local"${isPushingThis ? ' disabled' : ''}>` +
+      `${isPushingThis ? `${icon('loader', 13, 'spin')}` : icon('cloudUpload', 13)}${L('用本地推上云', 'Push Local')}</button>` +
+      `<button class="btn" data-action="push-hunk-cloud" data-hunk="${id}" data-conflict-res="use-cloud"${isPushingThis ? ' disabled' : ''}>` +
+      `${icon('download', 13)}${L('采用云端版', 'Use Cloud')}</button>` +
+      (resolvedAiEngine !== 'none'
+        ? `<button class="btn quiet" data-action="merge-conflict-bot" data-hunk="${id}">${icon('sparkles', 13)}${L('让 Bot 融合', 'Bot Merge')}</button>`
+        : '')
+  } else if (canCloudPush && h.status !== 'reverted') {
+    primaryLiveBtns =
+      `<button class="btn primary cloud-push-btn" data-action="push-hunk-cloud" data-hunk="${id}"${isPushingThis ? ' disabled' : ''} title="${L('仅将这一处改动通过无损 ShareJS OT 实时推上 Overleaf（不影响未审阅块与线上批注）', 'Surgically push ONLY this block to Overleaf via real-time ShareJS OT')}">` +
+      `${isPushingThis ? `${icon('loader', 13, 'spin')}${L('推送中…', 'Pushing…')}` : `${icon('cloudUpload', 13)}${L('采纳并推上云', 'Accept & Push')}`}</button>`
+  }
+
+  const showStdAcceptRevert = h.liveDirection !== 'cloud-to-local' && h.liveDirection !== 'bidirectional-conflict'
+  const acceptBtn = !showStdAcceptRevert
+    ? ''
+    : h.status === 'accepted'
       ? `<button class="btn is-on" data-action="set-status" data-hunk="${id}" data-status="pending" title="${L('取消保留', 'Mark pending')}"${ro ? ' disabled' : ''}>${icon('check', 14)}${t(loc, 'ed.accepted')}</button>`
-      : `<button class="btn" data-action="set-status" data-hunk="${id}" data-status="accepted"${ro ? ' disabled' : ''}>${icon('check', 14)}${t(loc, 'ed.accept')}<span class="kbd">A</span></button>`
-  const revertBtn =
-    h.status === 'reverted'
+      : `<button class="btn${canCloudPush ? ' quiet' : ''}" data-action="set-status" data-hunk="${id}" data-status="accepted"${ro ? ' disabled' : ''}>${icon('check', 14)}${canCloudPush ? L('仅本地保留', 'Keep Local') : t(loc, 'ed.accept')}<span class="kbd">A</span></button>`
+  const revertBtn = !showStdAcceptRevert
+    ? ''
+    : h.status === 'reverted'
       ? `<button class="btn is-off-danger" data-action="set-status" data-hunk="${id}" data-status="pending" title="${t(loc, 'ed.undoRevert')}"${ro ? ' disabled' : ''}>${icon('undo', 14)}${t(loc, 'ed.reverted')}</button>`
       : `<button class="btn quiet" data-action="set-status" data-hunk="${id}" data-status="reverted"${ro ? ' disabled' : ''}>${icon('undo', 14)}${t(loc, 'ed.revert')}<span class="kbd">R</span></button>`
   const commentBtn =
@@ -2246,12 +2377,13 @@ function renderCardHtml(h: ReviewHunk, multiFile: boolean): string {
       : ''
 
   const selectedHunk = selectedHunkIds.has(h.hunkId)
+  const dirCls = h.liveDirection ? ` dir-${h.liveDirection}` : ''
   return (
-    `<article class="${classes}${selectedHunk ? ' batch-selected' : ''}" data-hunk-card="${id}">` +
+    `<article class="${classes}${dirCls}${selectedHunk ? ' batch-selected' : ''}" data-hunk-card="${id}">` +
     `<div class="hunk-header" data-action="focus-hunk" data-hunk="${id}">` +
     `<div class="hunk-meta">` +
     (!ro
-      ? `<label class="batch-check" title="勾选以打包派发给 Bot"><input type="checkbox" data-select-hunk="${id}"${selectedHunk ? ' checked' : ''} /></label>`
+      ? `<label class="batch-check" title="${L('勾选以批量推上云端或打包派发给 Bot', 'Select for batch cloud push or Bot dispatch')}"><input type="checkbox" data-select-hunk="${id}"${selectedHunk ? ' checked' : ''} /></label>`
       : '') +
     `<span class="hunk-id">${id}</span>` +
     (refs ? `<span class="hunk-refs">${refs}</span>` : '') +
@@ -2269,7 +2401,7 @@ function renderCardHtml(h: ReviewHunk, multiFile: boolean): string {
     renderRationaleHtml(h) +
     renderDiffHtml(h) +
     renderProposalHtml(h) +
-    `<div class="hunk-actions"><div class="action-group">${acceptBtn}${revertBtn}${commentBtn}</div>` +
+    `<div class="hunk-actions"><div class="action-group">${primaryLiveBtns}${acceptBtn}${revertBtn}${commentBtn}</div>` +
     (running && job ? `<button class="btn quiet" data-action="cancel-job" data-job="${escapeHtml(job.jobId)}">停止 Bot</button>` : '') +
     `</div>` +
     renderComposerHtml(h) +
@@ -2320,7 +2452,8 @@ function renderGlobalBar(): void {
   const loc = uiLocale()
   const doc = currentDoc
   const snaps = doc.recentSnapshots ?? []
-  if (resolvedAiEngine === 'none' && snaps.length === 0) {
+  const selCount = selectedHunkIds.size + selectedImageIds.size
+  if (resolvedAiEngine === 'none' && snaps.length === 0 && selCount === 0) {
     globalBarHostEl.hidden = true
     globalBarHostEl.classList.remove('collapsed-pill', 'dragging')
     clearGlobalBarInlinePosition()
@@ -2328,7 +2461,6 @@ function renderGlobalBar(): void {
     return
   }
   const activeGlobalJobs = getActiveGlobalJobs(doc.worktreePath)
-  const selCount = selectedHunkIds.size + selectedImageIds.size
   const shouldExpand = isGlobalBarShouldExpand()
 
   if (!shouldExpand) {
@@ -2362,12 +2494,18 @@ function renderGlobalBar(): void {
 
   globalBarHostEl.classList.remove('collapsed-pill', 'dragging')
   clearGlobalBarInlinePosition()
+  const canBatchPushCloud = Boolean(doc.remoteBinding?.cookieConfigured || doc.isLiveCloudBaseline)
   const selChips =
     selCount > 0
       ? `<div class="global-sel-bar">` +
-        `<span class="global-sel-label">${L(`已勾选打包（${selCount}）：`, `Selected (${selCount}):`)}</span>` +
+        `<span class="global-sel-label">${L(`已勾选（${selCount}）：`, `Selected (${selCount}):`)}</span>` +
         [...selectedHunkIds].map((id) => `<span class="tag-pill info">${escapeHtml(id)}</span>`).join('') +
         [...selectedImageIds].map((id) => `<span class="tag-pill info">${escapeHtml(id)}</span>`).join('') +
+        (canBatchPushCloud
+          ? `<button class="btn primary sm" data-action="push-selected-cloud"${isBatchPushingCloud ? ' disabled' : ''}>${
+              isBatchPushingCloud ? `${icon('loader', 12, 'spin')}${L('推送中…', 'Pushing…')}` : `${icon('cloudUpload', 12)}${L(`仅推已勾选上云 (${selCount})`, `Push Selected (${selCount})`)}`
+            }</button>`
+          : '') +
         `<button class="btn quiet sm" data-action="clear-batch-sel">${t(loc, 'ed.clearSelection')}</button>` +
         `</div>`
       : ''
@@ -2823,6 +2961,7 @@ async function switchStageComparison(opts: {
     }
     applyCommentDrafts(res.document)
     currentDoc = res.document
+    fullCompareData = null
     editingHunkIds.clear()
     inlineEditDrafts.clear()
     openComposerIds.clear()
@@ -2911,13 +3050,102 @@ async function previewOnlineUpdates(override?: { mirrorRef?: string; baseCommit?
 
 async function returnToLiveWorktree(): Promise<void> {
   if (!currentDoc) return
-  const fallbackMode: BaseRefMode = (currentDoc.checkpoints?.length ?? 0) > 0 ? 'last-pass' : 'merge-base'
-  const restored = savedLiveBaseBeforePreview ?? { baseMode: fallbackMode }
+  savedLiveBaseBeforePreview = null
+  const preferLiveOrPass: BaseRefMode =
+    currentDoc.liveCloud?.connected
+      ? 'merge-base'
+      : (currentDoc.checkpoints?.length ?? 0) > 0
+        ? 'last-pass'
+        : 'merge-base'
   await switchStageComparison({
-    baseMode: restored.baseMode,
-    customBaseRef: restored.baseMode === 'custom' ? restored.customBaseRef : undefined,
-    customTargetRef: null
+    baseMode: preferLiveOrPass,
+    customBaseRef: undefined,
+    customTargetRef: null,
+    toastPrefix: currentDoc.liveCloud?.connected
+      ? L('已返回云端实时协作模式', 'Returned to Live Cloud collaboration')
+      : undefined
   })
+}
+
+/**
+ * User Decision A3: Clicking milestone M sets Left = M and Right = M+1
+ * (or Current Working Draft when M is the latest milestone).
+ */
+async function pickMilestoneForward(passTag: string): Promise<void> {
+  if (!currentDoc) return
+  const chronological = [...(currentDoc.checkpoints ?? [])].sort((a, b) => a.passNumber - b.passNumber)
+  if (passTag === '__ORIGIN__') {
+    const first = chronological[0] ?? null
+    if (first) {
+      await switchStageComparison({
+        baseMode: 'merge-base',
+        customBaseRef: undefined,
+        customTargetRef: first.tag,
+        toastPrefix: L(
+          `里程碑对比：起点 → #${first.passNumber}（${first.label}）`,
+          `Milestone compare: Origin → #${first.passNumber}`
+        )
+      })
+    } else {
+      await returnToLiveWorktree()
+    }
+    return
+  }
+
+  const idx = chronological.findIndex((c) => c.tag === passTag)
+  if (idx < 0) return
+  const cp = chronological[idx]
+  const nextCp = chronological[idx + 1] ?? null
+  if (nextCp) {
+    await switchStageComparison({
+      baseMode: 'custom',
+      customBaseRef: cp.tag,
+      customTargetRef: nextCp.tag,
+      toastPrefix: L(
+        `里程碑对比：#${cp.passNumber} → #${nextCp.passNumber}（${nextCp.label}）`,
+        `Milestone compare: #${cp.passNumber} → #${nextCp.passNumber}`
+      )
+    })
+  } else {
+    await switchStageComparison({
+      baseMode: 'custom',
+      customBaseRef: cp.tag,
+      customTargetRef: null,
+      toastPrefix: L(
+        `里程碑对比：#${cp.passNumber} → 当前工作稿`,
+        `Milestone compare: #${cp.passNumber} → Current Draft`
+      )
+    })
+  }
+}
+
+async function stepMilestoneTimeline(delta: -1 | 1): Promise<void> {
+  if (!currentDoc) return
+  const chronological = [...(currentDoc.checkpoints ?? [])].sort((a, b) => a.passNumber - b.passNumber)
+  if (chronological.length === 0) return
+
+  // Ordered slots: 0 = Origin -> #1, 1..k-1 = #i -> #(i+1), k = #k -> Current, k+1 = Live Mode
+  const totalSlots = chronological.length + 2
+  let curSlot = totalSlots - 1
+  if (currentDoc.baseMode === 'merge-base' && currentDoc.customTargetRef) {
+    curSlot = 0
+  } else if (currentDoc.baseMode === 'custom') {
+    const bIdx = chronological.findIndex(
+      (c) => c.tag === currentDoc!.customBaseRef || c.commit === currentDoc!.baseCommit
+    )
+    if (bIdx >= 0) curSlot = bIdx + 1
+  }
+
+  const nextSlot = Math.max(0, Math.min(totalSlots - 1, curSlot + delta))
+  if (nextSlot === curSlot) return
+  if (nextSlot === 0) {
+    await pickMilestoneForward('__ORIGIN__')
+  } else if (nextSlot === totalSlots - 1) {
+    await returnToLiveWorktree()
+  } else {
+    const cp = chronological[nextSlot - 1]
+    if (cp) await pickMilestoneForward(cp.tag)
+  }
 }
 
 async function checkOnlineUpdatesAction(): Promise<void> {
@@ -3109,6 +3337,7 @@ async function switchTargetBranch(nextBranch: string): Promise<void> {
     const prevBranch = currentDoc?.branch
     applyCommentDrafts(res.document)
     currentDoc = res.document
+    fullCompareData = null
     editingHunkIds.clear()
     inlineEditDrafts.clear()
     openComposerIds.clear()
@@ -3262,8 +3491,9 @@ function renderCompareBar(): void {
   const previewingOnline = isPreviewingOnlineMirror(doc)
 
   const latestCp = (doc.checkpoints ?? [])[0] ?? null
-  const baseShortLabel =
-    baseMode === 'last-pass'
+  const baseShortLabel = doc.isLiveCloudBaseline
+    ? L(`🟢 云端实时 (${doc.remoteBinding?.platformLabel || 'Overleaf'})`, `🟢 Live (${doc.remoteBinding?.platformLabel || 'Overleaf'})`)
+    : baseMode === 'last-pass'
       ? latestCp
         ? L(`本小轮 #${latestCp.passNumber}`, `Pass #${latestCp.passNumber}`)
         : L('本小轮', 'Last pass')
@@ -3312,37 +3542,93 @@ function renderCompareBar(): void {
       )
     )}">${isCheckingOnline ? icon('loader', 12, 'spin') : icon('download', 12)}${mirror?.hasUpdates ? '<span class="online-dot"></span>' : ''}${L('检查线上', 'Check Online')}</button>`
 
+  const liveState = doc.liveCloud ?? null
+  const onlineCollabs = (liveState?.collaborators ?? []).filter((c) => c.connected && !c.isSelf)
+  let livePresenceHtml = ''
+  if (liveState?.connected) {
+    if (onlineCollabs.length > 0) {
+      livePresenceHtml =
+        `<div class="live-collab-strip" role="group" aria-label="${L('在线协作者', 'Online collaborators')}">` +
+        onlineCollabs
+          .slice(0, 5)
+          .map((c) => {
+            const shortFile = c.file ? c.file.split('/').pop() || c.file : ''
+            const typing = Date.now() - c.lastActiveAt < 18_000
+            const posText = shortFile ? ` · ${shortFile}${c.row ? `:L${c.row}` : ''}` : c.row ? ` · L${c.row}` : ''
+            return (
+              `<button type="button" class="collab-pill${typing ? ' is-typing' : ''}" style="--collab-color:${escapeHtml(c.color)}" ` +
+              `data-action="jump-collaborator" data-file="${escapeHtml(c.file || doc.mainTex)}" data-row="${c.row ?? 1}" ` +
+              `title="${escapeHtml(L(`点击跳转到全文双栏查看 ${c.name} 的实时编辑与光标`, `Jump to ${c.name}'s live cursor in Full Dual-Column View`))}">` +
+              `<span class="collab-dot"></span>` +
+              `<strong>${escapeHtml(c.name)}</strong>` +
+              `<span class="collab-loc">${escapeHtml(posText)}</span>` +
+              (typing ? `<span class="collab-typing">${L('输入中', 'typing')}</span>` : '') +
+              `</button>`
+            )
+          })
+          .join('') +
+        `</div>`
+    } else {
+      livePresenceHtml = `<span class="live-presence-idle" title="${L('已与云端保持实时 Socket.IO 连接，协作者上线或编辑时会立即显示光标与内容', 'Connected to Overleaf via live Socket.IO')}">🟢 ${L('云端在线（无他人同时编辑）', 'Cloud Live (solo)')}</span>`
+    }
+  } else if (doc.remoteBinding?.cookieConfigured && !doc.isReadOnly && !doc.customTargetRef) {
+    livePresenceHtml =
+      `<button type="button" class="btn quiet sm live-connect-btn" data-action="connect-live-cloud"${isConnectingLive ? ' disabled' : ''} title="${escapeHtml(liveState?.error || L('连接 Overleaf 实时协同通道，查看协作者光标并支持单块推送', 'Connect live Overleaf channel for collaborator cursors & per-hunk push'))}">` +
+      `${isConnectingLive || liveState?.connecting ? `${icon('loader', 12, 'spin')}${L('连接云端…', 'Connecting…')}` : `${icon('cloud', 12)}${L('连接实时云端', 'Connect Live')}`}</button>`
+  }
+
+  const hasTimelineContent =
+    (doc.checkpoints?.length ?? 0) > 0 ||
+    Boolean(doc.customTargetRef) ||
+    doc.baseMode === 'custom' ||
+    (doc.provenanceEntries?.length ?? 0) > 0
+  const timelineToggleBtn = hasTimelineContent
+    ? `<button type="button" class="btn quiet sm${showTimelineBar ? ' active' : ''}" data-action="toggle-timeline-bar" title="${L('展开 / 收起线性里程碑时间线与修改人筛选', 'Toggle milestone timeline & actor filter')}">${icon('history', 12)}${L('时间线', 'Timeline')}</button>`
+    : ''
+
+  const acceptedUnpushedHunks = doc.isLiveCloudBaseline
+    ? doc.hunks.filter((h) => h.status === 'accepted' && h.liveDirection === 'local-to-cloud')
+    : []
+  const pushAcceptedBtnHtml =
+    acceptedUnpushedHunks.length > 0 && !doc.isReadOnly
+      ? `<button type="button" class="btn primary sm" data-action="push-accepted-cloud"${isBatchPushingCloud ? ' disabled' : ''} title="${L('一键将所有已标记保留的改动块无损推上云端', 'Push all locally accepted hunks to Overleaf')}">${icon('cloudUpload', 12)}${L(`推已审上云 (${acceptedUnpushedHunks.length})`, `Push Kept (${acceptedUnpushedHunks.length})`)}</button>`
+      : ''
+
   const roundBtnBadge = latestCp ? ` <span class="round-pass-badge">#${latestCp.passNumber}</span>` : ''
-  const closeoutTools = doc.customTargetRef && doc.liveWorktreePath
-    ? `<span class="ro-pill">${icon('history', 12)}${L('只读回看', 'History View')}</span>` +
+  const closeoutTools = (doc.customTargetRef || doc.baseMode === 'custom') && (doc.liveWorktreePath || !doc.isReadOnly)
+    ? `<span class="ro-pill">${icon('history', 12)}${L('里程碑回看', 'Milestone View')}</span>` +
+      timelineToggleBtn +
       clBtnHtml +
       `<button class="btn primary sm" data-action="return-live-worktree"${isSwitchingBranch ? ' disabled' : ''}>` +
-      `${icon('undo', 12)}${escapeHtml(L(`返回工作树 (${doc.branch})`, `Return to ${doc.branch}`))}</button>`
+      `${icon('undo', 12)}${escapeHtml(L('返回实时协作', 'Return Live'))}</button>`
     : doc.isReadOnly
       ? `<span class="ro-pill">${icon('alert', 12)}${L('只读对比', 'Read-only')}</span>` +
+        timelineToggleBtn +
         clBtnHtml +
         `<button class="btn primary sm" data-action="create-worktree"${isCreatingWorktree ? ' disabled' : ''}>` +
         `${isCreatingWorktree ? `${icon('loader', 12, 'spin')}${t(loc, 'app.loading')}` : `${icon('branch', 12)}${t(loc, 'ed.createWorktreeBtn')}`}</button>`
-      : `<span class="live-dot" title="${L('已开启工作树静默监听：外部修改会自动同步', 'Live worktree watcher active: external edits sync automatically')}">${icon('refresh', 11)}${L('实时同步', 'Live')}</span>` +
+      : livePresenceHtml +
         `<span class="tool-sep"></span>` +
+        pushAcceptedBtnHtml +
         aiSummonBtnHtml +
-        `<button class="btn quiet sm round-trigger" data-action="open-round-modal"${isGitClosing || roundBusy ? ' disabled' : ''} title="${L('敲定本小轮进入下一小轮，或结束本大轮合入主分支并开启下一大轮', 'Finalize pass checkpoint, or close out round into main & start next round')}">${icon('flag', 12)}${L('轮次敲定', 'Pass / Round')}${roundBtnBadge}</button>` +
+        timelineToggleBtn +
+        `<button class="btn quiet sm round-trigger" data-action="open-round-modal"${isGitClosing || roundBusy ? ' disabled' : ''} title="${L('打本轮里程碑（单分支线性推进，推荐）或归档轮次', 'Tag a linear milestone on this branch')}">${icon('flag', 12)}${L('打里程碑', 'Milestone')}${roundBtnBadge}</button>` +
         clBtnHtml +
-        onlineCheckBtnHtml +
-        `<button class="btn sm sync-trigger" data-action="open-sync-modal" title="${L('可选：绑定 Overleaf 或任意自建 Overleaf CE 项目链接进行先拉后推安全同步', 'Optional: bind Overleaf or any self-hosted Overleaf CE project URL for pull-before-push sync')}">${icon('cloudUpload', 12)}${doc.remoteBinding ? L('同步线上', 'Cloud Sync') : L('线上同步', 'Overleaf Sync')}</button>`
+        (!liveState?.connected ? onlineCheckBtnHtml : '') +
+        `<button class="btn sm sync-trigger" data-action="open-sync-modal" title="${L('配置 Overleaf / 自建 Overleaf CE 项目链接与凭据，或进行整文件同步', 'Configure Overleaf URL & credentials or run full-file sync')}">${icon('cloudUpload', 12)}${doc.remoteBinding ? L('云端配置/全推', 'Cloud Sync') : L('绑定云端', 'Bind Cloud')}</button>`
 
   compareBarHostEl.hidden = false
   compareBarHostEl.innerHTML =
     `<div class="compare-group">` +
     `<div class="compare-rail">` +
-    `<button type="button" class="compare-picker-btn${openCompareMenu === 'base' ? ' open' : ''}" data-action="open-base-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'base'}"${isSwitchingBranch ? ' disabled' : ''} title="${L('点击切换对比基线（左端起始阶段 A）', 'Switch baseline ref (Stage A)')}">` +
+    `<button type="button" class="compare-picker-btn${openCompareMenu === 'base' ? ' open' : ''}${doc.isLiveCloudBaseline ? ' is-live-cloud' : ''}" data-action="open-base-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'base'}"${isSwitchingBranch ? ' disabled' : ''} title="${L('点击切换对比基线（左端原稿 / 云端实时 / 历史里程碑 M）', 'Switch baseline (Live Cloud or Milestone M)')}">` +
     `<span class="picker-k">${t(loc, 'ed.baseLabel')}</span>` +
     `<span class="picker-v">${escapeHtml(baseShortLabel)}</span>` +
-    `<span class="picker-sha">${escapeHtml(doc.baseCommit.slice(0, 7))}</span>` +
+    (doc.isLiveCloudBaseline ? '' : `<span class="picker-sha">${escapeHtml(doc.baseCommit.slice(0, 7))}</span>`) +
     `${icon('chevronDown', 12, 'picker-chev')}` +
     `</button>` +
     `<span class="compare-arrow">${icon('arrowRight', 13)}</span>` +
-    `<button type="button" class="compare-picker-btn${openCompareMenu === 'target' ? ' open' : ''}" data-action="open-target-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'target'}"${isSwitchingBranch ? ' disabled' : ''} title="${L('点击切换分支、实时工作树、历史小轮或线上镜像（右端目标阶段 B）', 'Switch target branch, worktree, historical pass, or online mirror (Stage B)')}">` +
+    `<button type="button" class="compare-picker-btn${openCompareMenu === 'target' ? ' open' : ''}" data-action="open-target-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'target'}"${isSwitchingBranch ? ' disabled' : ''} title="${L('点击切换分支、当前工作稿或历史里程碑 M+1', 'Switch target draft or Milestone M+1')}">` +
     `${icon(doc.customTargetRef ? 'history' : 'branch', 12, 'picker-ico')}` +
     `<span class="picker-v${doc.customTargetRef ? '' : ' mono'}">${escapeHtml(targetDisplayLabel)}</span>` +
     targetRoleTag +
@@ -3352,6 +3638,107 @@ function renderCompareBar(): void {
     `</div>` +
     `</div>` +
     `<div class="compare-right">${closeoutTools}</div>`
+}
+
+function renderTimelineBar(): void {
+  if (!timelineBarHostEl) return
+  if (!currentDoc || !currentDoc.worktreePath || !showTimelineBar) {
+    timelineBarHostEl.hidden = true
+    timelineBarHostEl.innerHTML = ''
+    return
+  }
+  const doc = currentDoc
+  const chronological = [...(doc.checkpoints ?? [])].sort((a, b) => a.passNumber - b.passNumber)
+  const isInspectingMilestone = Boolean(doc.customTargetRef) || doc.baseMode === 'custom'
+  const actorCounts: Record<ProvenanceActorKind, number> = {
+    'cloud-collaborator': 0,
+    'ai-bot': 0,
+    'local-author': 0,
+    merged: 0
+  }
+  for (const h of doc.hunks) {
+    if (h.actorKind) actorCounts[h.actorKind] = (actorCounts[h.actorKind] ?? 0) + 1
+  }
+  const activeActorKinds = Object.values(actorCounts).filter((n) => n > 0).length
+  if (chronological.length === 0 && !isInspectingMilestone && activeActorKinds <= 1 && actorFilter === 'all') {
+    timelineBarHostEl.hidden = true
+    timelineBarHostEl.innerHTML = ''
+    return
+  }
+
+  const isOriginActive = doc.baseMode === 'merge-base' && Boolean(doc.customTargetRef)
+  const isLiveNodeActive = !doc.customTargetRef && doc.baseMode !== 'custom'
+
+  const nodesHtml: string[] = []
+  if (chronological.length > 0) {
+    nodesHtml.push(
+      `<button type="button" class="tl-node${isOriginActive ? ' active' : ''}" data-action="timeline-pick-milestone" data-pass-tag="__ORIGIN__" title="${L(`点击查看：起点 → #${chronological[0].passNumber} 之间的改动`, `Inspect Origin → #${chronological[0].passNumber}`)}">` +
+        `<span class="tl-dot origin"></span><span class="tl-label">${L('起点', 'Origin')}</span></button>`
+    )
+    for (let i = 0; i < chronological.length; i += 1) {
+      const cp = chronological[i]
+      const nextCp = chronological[i + 1] ?? null
+      const active =
+        doc.baseMode === 'custom' &&
+        (doc.customBaseRef === cp.tag || doc.baseCommit === cp.commit)
+      const isCloudSync = cp.kind === 'cloud-sync'
+      const actorTip = (cp.actorsSummary ?? [])
+        .map((a) => `${a.actorName}(${a.count})`)
+        .join('、')
+      const rangeTip = nextCp
+        ? L(`点击查看 #${cp.passNumber} → #${nextCp.passNumber}（${nextCp.label}）改了什么`, `Click to inspect #${cp.passNumber} → #${nextCp.passNumber}`)
+        : L(`点击查看 #${cp.passNumber} → 当前工作稿 改了什么`, `Click to inspect #${cp.passNumber} → Current Draft`)
+      const fullTip = [cp.label, actorTip ? `修改人：${actorTip}` : '', rangeTip].filter(Boolean).join(' · ')
+      const shortLabel = cp.label.length > 14 ? `${cp.label.slice(0, 14)}…` : cp.label
+      nodesHtml.push(
+        `<span class="tl-track"></span>` +
+          `<button type="button" class="tl-node${active ? ' active' : ''}${isCloudSync ? ' cloud-sync' : ''}" data-action="timeline-pick-milestone" data-pass-tag="${escapeHtml(cp.tag)}" title="${escapeHtml(fullTip)}">` +
+          `<span class="tl-dot">${isCloudSync ? '☁️' : ''}</span>` +
+          `<span class="tl-num">#${cp.passNumber}</span>` +
+          `<span class="tl-label">${escapeHtml(shortLabel)}</span>` +
+          `</button>`
+      )
+    }
+    nodesHtml.push(`<span class="tl-track"></span>`)
+  }
+
+  nodesHtml.push(
+    `<button type="button" class="tl-node live-head${isLiveNodeActive ? ' active' : ''}" data-action="return-live-worktree" title="${L('返回当前实时协作与工作稿', 'Return to live collaboration & working draft')}">` +
+      `<span class="tl-dot live"></span>` +
+      `<span class="tl-label">${doc.liveCloud?.connected ? L('🟢 实时协作', '🟢 Live Collab') : L('✍️ 当前工作稿', '✍️ Current Draft')}</span>` +
+      `</button>`
+  )
+
+  const stepControlsHtml =
+    chronological.length > 0 && isInspectingMilestone
+      ? `<div class="tl-step-group">` +
+        `<button type="button" class="btn quiet sm" data-action="timeline-step-prev"${isSwitchingBranch ? ' disabled' : ''} title="${L('查看上一段相邻里程碑差异', 'Previous milestone interval')}">◀ ${L('上一段', 'Prev')}</button>` +
+        `<button type="button" class="btn quiet sm" data-action="timeline-step-next"${isSwitchingBranch ? ' disabled' : ''} title="${L('查看下一段相邻里程碑差异', 'Next milestone interval')}">${L('下一段', 'Next')} ▶</button>` +
+        `<button type="button" class="btn primary sm" data-action="return-live-worktree"${isSwitchingBranch ? ' disabled' : ''}>🟢 ${L('返回实时协作', 'Return Live')}</button>` +
+        `</div>`
+      : ''
+
+  const actorPill = (kind: ActorFilterKind, label: string, count?: number) => {
+    if (kind !== 'all' && (!count || count <= 0) && actorFilter !== kind) return ''
+    return (
+      `<button type="button" class="actor-filter-btn${actorFilter === kind ? ' active' : ''}" data-actor-filter="${kind}" aria-pressed="${actorFilter === kind}">` +
+      `${label}${count !== undefined ? `<span class="tab-count">${count}</span>` : ''}</button>`
+    )
+  }
+
+  const actorBarHtml =
+    `<div class="tl-actors" role="group" aria-label="${L('按修改人筛选', 'Filter by author')}">` +
+    actorPill('all', L('全部修改人', 'All'), doc.hunks.length) +
+    actorPill('cloud-collaborator', `☁️ ${L('线上协作者', 'Cloud')}`, actorCounts['cloud-collaborator']) +
+    actorPill('ai-bot', '🤖 Bot', actorCounts['ai-bot']) +
+    actorPill('local-author', `✍️ ${L('手动', 'Manual')}`, actorCounts['local-author']) +
+    actorPill('merged', `🔀 ${L('碰撞', 'Conflict')}`, actorCounts.merged) +
+    `</div>`
+
+  timelineBarHostEl.hidden = false
+  timelineBarHostEl.innerHTML =
+    `<div class="tl-rail">${nodesHtml.join('')}</div>` +
+    `<div class="tl-right">${stepControlsHtml}${actorBarHtml}</div>`
 }
 
 function suggestNextRoundBranchClient(currentBranch: string): string {
@@ -3370,7 +3757,8 @@ function openRoundModal(): void {
   roundPassLabelDraft = ''
   roundArchiveLabelDraft = ''
   roundSwitchToPassBase = true
-  roundCreateNext = true
+  // Single-branch linear workflow is default on main; creating extra branches is optional
+  roundCreateNext = currentDoc.branch !== (currentDoc.defaultBranch || 'main')
   roundNextBranchDraft = suggestNextRoundBranchClient(currentDoc.branch)
   renderRoundModal()
 }
@@ -4079,14 +4467,21 @@ function renderTopbar(): void {
       : '') +
     `<button class="btn quiet" data-action="recompile-pdf"${isCompiling ? ' disabled' : ''} title="${L('重新编译 clean 与 diff 两份 PDF', 'Compile clean & red/blue diff PDFs')}">${isCompiling ? `${icon('loader', 14, 'spin')}${t(loc, 'ed.compiling')}` : `${icon('play', 12)}${t(loc, 'ed.compile')}`}</button>` +
     `<span class="tool-sep"></span>` +
-    `<div class="seg" role="group" aria-label="${L('对比方式', 'Diff layout')}">` +
-    iconBtn('rows', t(loc, 'ed.viewInline'), 'data-diff-mode="inline"', { pressed: diffMode === 'inline' }) +
-    iconBtn('columns', t(loc, 'ed.viewSplit'), 'data-diff-mode="split"', { pressed: diffMode === 'split' }) +
+    `<div class="seg text" role="group" aria-label="${L('视图模式', 'Stream view')}">` +
+    `<button type="button" class="seg-btn${streamViewMode === 'cards' ? ' active' : ''}" data-stream-view="cards" aria-pressed="${streamViewMode === 'cards'}" title="${L('折叠差异卡片流：仅聚焦有改动的段落与图表', 'Collapsed diff card stream')}">${icon('layers', 12)}<span>${L('差异卡片', 'Cards')}</span></button>` +
+    `<button type="button" class="seg-btn${streamViewMode === 'full' ? ' active' : ''}" data-stream-view="full" aria-pressed="${streamViewMode === 'full'}" title="${L('完整展开双栏：左侧实时显示云端原稿与协作者光标/输入，右侧对照本地工作稿', 'Full Dual-Column Live Manuscript View (Left = Live Cloud + cursors, Right = Local Draft)')}">${icon('bookOpen', 12)}<span>${L('全文双栏', 'Full Dual')}</span></button>` +
     `</div>` +
+    (streamViewMode === 'cards'
+      ? `<div class="seg" role="group" aria-label="${L('对比方式', 'Diff layout')}" style="margin-left:4px">` +
+        iconBtn('rows', t(loc, 'ed.viewInline'), 'data-diff-mode="inline"', { pressed: diffMode === 'inline' }) +
+        iconBtn('columns', t(loc, 'ed.viewSplit'), 'data-diff-mode="split"', { pressed: diffMode === 'split' }) +
+        `</div>`
+      : '') +
     `<div class="seg" role="group" aria-label="${L('显示方式', 'Typography')}" style="margin-left:4px">` +
     iconBtn('type', t(loc, 'ed.typoProse'), 'data-typo-mode="prose"', { pressed: typoMode === 'prose' }) +
     iconBtn('code', t(loc, 'ed.typoCode'), 'data-typo-mode="code"', { pressed: typoMode === 'code' }) +
     `</div>` +
+    `<button type="button" class="btn quiet sm comment-toggle-btn${hideComments ? ' active' : ''}" data-action="toggle-hide-comments" aria-pressed="${hideComments}" title="${L('视觉折叠 LaTeX % 注释行（保留 \\% 百分号，绝不修改底层文件）', 'Visually fold LaTeX % comments (preserves \\% percents)')}" style="margin-left:4px">${icon('eyeOff', 12)}<span>${L('% 注释', 'Hide %')}</span></button>` +
     `<span class="tool-sep"></span>` +
     (comments.length > 0
       ? iconBtn('message', `${t(loc, 'ed.comments')} (${comments.length})`, 'data-action="toggle-comments"', {
@@ -4136,6 +4531,301 @@ function renderNotesDrawer(): void {
     `</ul></div>`
 }
 
+function renderBlockWithLiveCursors(
+  rawText: string,
+  startLine: number,
+  collabsInBlock: LiveCollaboratorCursor[]
+): string {
+  const lines = rawText.split('\n')
+  if (collabsInBlock.length === 0) {
+    return escapeHtml(rawText)
+  }
+  return lines
+    .map((ln, idx) => {
+      const lineNo = startLine + idx
+      const here = collabsInBlock.filter((c) => c.row === lineNo)
+      if (here.length === 0) return escapeHtml(ln)
+      // Sort cursors left-to-right on this line
+      const sorted = [...here].sort((a, b) => (a.column ?? 0) - (b.column ?? 0))
+      let cursorPos = 0
+      let html = ''
+      for (const c of sorted) {
+        const col = Math.max(cursorPos, Math.min(ln.length, c.column ?? 0))
+        html += escapeHtml(ln.slice(cursorPos, col))
+        html +=
+          `<span class="live-cursor-caret" style="--collab-color:${escapeHtml(c.color)}">` +
+          `<span class="live-cursor-flag">${escapeHtml(c.name)}</span>` +
+          `</span>`
+        cursorPos = col
+      }
+      html += escapeHtml(ln.slice(cursorPos))
+      return `<span class="live-cursor-line">${html}</span>`
+    })
+    .join('\n')
+}
+
+async function loadFullManuscriptCompare(file?: string, silent = false): Promise<void> {
+  if (!currentDoc || !currentDoc.worktreePath) return
+  if (!silent) {
+    fullCompareLoading = true
+    render()
+  }
+  try {
+    const res = await orca.plugin.request('studio.getFullManuscriptCompare', {
+      worktreePath: currentDoc.liveWorktreePath || currentDoc.worktreePath,
+      ...(file ? { file } : fullCompareFile ? { file: fullCompareFile } : {})
+    })
+    if (res.ok) {
+      fullCompareData = res
+      fullCompareFile = res.file
+    }
+  } catch (err) {
+    if (!silent) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  } finally {
+    fullCompareLoading = false
+    render()
+    if (pendingFullScrollLine !== null) {
+      const targetLine = pendingFullScrollLine
+      pendingFullScrollLine = null
+      requestAnimationFrame(() => {
+        const rows = Array.from(document.querySelectorAll('.full-ms-row[data-left-line]')) as HTMLElement[]
+        let best: HTMLElement | null = null
+        let bestDist = 999999
+        for (const r of rows) {
+          const s = Number(r.dataset.leftLine || 1)
+          const e = Number(r.dataset.leftEndLine || s)
+          if (targetLine >= s && targetLine <= e) {
+            best = r
+            break
+          }
+          const d = Math.abs(s - targetLine)
+          if (d < bestDist) {
+            bestDist = d
+            best = r
+          }
+        }
+        if (best) {
+          best.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          best.classList.add('flash-target')
+          window.setTimeout(() => best?.classList.remove('flash-target'), 1800)
+        }
+      })
+    }
+  }
+}
+
+function renderFullManuscriptView(doc: ReviewDocument): string {
+  if (!fullCompareData && !fullCompareLoading) {
+    void loadFullManuscriptCompare(fullCompareFile ?? doc.mainTex)
+  }
+  if (fullCompareLoading && !fullCompareData) {
+    return `<div class="empty-state">${icon('loader', 18, 'spin')}<h3>${L('正在加载完整双栏稿件…', 'Loading full dual-column manuscript…')}</h3></div>`
+  }
+  const data = fullCompareData
+  if (!data) {
+    return `<div class="empty-state"><h3>${L('暂无可展示的稿件内容', 'No manuscript content available')}</h3></div>`
+  }
+
+  const allCollabs = (doc.liveCloud?.collaborators ?? data.collaborators ?? []).filter(
+    (c) => c.connected && !c.isSelf
+  )
+  const fileCollabs = allCollabs.filter((c) => !c.file || c.file === data.file)
+  const recentEdits = (doc.liveCloud?.recentCloudEdits ?? data.recentCloudEdits ?? []).filter(
+    (e) => e.file === data.file
+  )
+
+  const fileTabsHtml = data.availableFiles
+    .map((f) => {
+      const short = f.split('/').pop() || f
+      const collabsOnTab = allCollabs.filter((c) => c.file === f)
+      const dots = collabsOnTab
+        .map((c) => `<span class="tab-collab-dot" style="--collab-color:${escapeHtml(c.color)}" title="${escapeHtml(`${c.name}${c.row ? ` L${c.row}` : ''}`)}"></span>`)
+        .join('')
+      const hunkCount = doc.hunks.filter((h) => h.file === f).length
+      return (
+        `<button type="button" class="full-file-tab${f === data.file ? ' active' : ''}" data-action="full-pick-file" data-file="${escapeHtml(f)}" title="${escapeHtml(f)}">` +
+        `${dots}<span>${escapeHtml(short)}</span>` +
+        (hunkCount > 0 ? `<span class="tab-count">${hunkCount}</span>` : '') +
+        `</button>`
+      )
+    })
+    .join('')
+
+  const aligned = alignFullManuscriptParagraphs(data.leftText, data.rightText)
+  const diffRowsCount = aligned.filter((r) => r.changed).length
+  const cloudUntouchedCount = doc.hunks.filter(
+    (h) => h.file === data.file && h.liveDirection === 'cloud-to-local'
+  ).length
+
+  const modeCls = typoMode === 'prose' ? 'prose-mode' : 'code-mode'
+  const fileHunks = doc.hunks.filter((h) => h.file === data.file)
+
+  const rowsHtml = aligned
+    .map((row) => {
+      if (fullOnlyDiffs && !row.changed) {
+        const hasCursor = fileCollabs.some(
+          (c) => c.row !== undefined && c.row >= row.leftStartLine && c.row <= row.leftEndLine
+        )
+        if (!hasCursor) return ''
+      }
+
+      const collabsHere = fileCollabs.filter(
+        (c) => c.row !== undefined && c.row >= row.leftStartLine && c.row <= row.leftEndLine
+      )
+      const recentCloudHere = recentEdits.find(
+        (e) =>
+          e.lineHint !== undefined &&
+          e.lineHint >= row.leftStartLine - 1 &&
+          e.lineHint <= row.leftEndLine + 1 &&
+          Date.now() - e.timestamp < 10 * 60 * 1000
+      )
+
+      const matchedHunk = row.changed
+        ? fileHunks.find((h) => {
+            const hEnd = h.newStart + Math.max(1, h.newLines) - 1
+            const oEnd = h.oldStart + Math.max(1, h.oldLines) - 1
+            return (
+              (h.newStart <= row.rightEndLine + 1 && hEnd >= row.rightStartLine - 1) ||
+              (h.oldStart <= row.leftEndLine + 1 && oEnd >= row.leftStartLine - 1)
+            )
+          })
+        : undefined
+
+      if (
+        actorFilter !== 'all' &&
+        row.changed &&
+        matchedHunk &&
+        matchedHunk.actorKind !== actorFilter
+      ) {
+        return ''
+      }
+
+      let leftSource = row.leftText
+      let rightSource = row.rightText
+      if (hideComments) {
+        leftSource = foldLatexCommentLines(leftSource).visibleText
+        rightSource = foldLatexCommentLines(rightSource).visibleText
+        if (!leftSource.trim() && !rightSource.trim() && collabsHere.length === 0) {
+          return ''
+        }
+      }
+
+      let leftInner = ''
+      let rightInner = ''
+      if (!row.changed || (hideComments && leftSource === rightSource)) {
+        leftInner =
+          collabsHere.length > 0
+            ? `<div class="diff-text code-mode full-cell-body">${renderBlockWithLiveCursors(row.leftText, row.leftStartLine, collabsHere)}</div>`
+            : `<div class="diff-text ${modeCls} full-cell-body"><span class="tok-eq">${escapeHtml(leftSource)}</span></div>`
+        rightInner = `<div class="diff-text ${modeCls} full-cell-body"><span class="tok-eq">${escapeHtml(rightSource)}</span></div>`
+      } else {
+        const segs = computeWordDiff(leftSource, rightSource)
+        const cursorBanner =
+          collabsHere.length > 0
+            ? `<div class="full-cursor-banner">${collabsHere
+                .map(
+                  (c) =>
+                    `<span class="collab-inline-badge" style="--collab-color:${escapeHtml(c.color)}">● ${escapeHtml(c.name)} ${L('正在编辑此段', 'editing here')} L${c.row}${c.column !== undefined ? `:${c.column}` : ''}</span>`
+                )
+                .join('')}</div>` +
+              `<div class="diff-text code-mode full-live-raw-preview">${renderBlockWithLiveCursors(row.leftText, row.leftStartLine, collabsHere)}</div>`
+            : ''
+        leftInner =
+          cursorBanner +
+          `<div class="diff-text ${modeCls} full-cell-body">${renderDiffSideHtml(segs, 'old', typoMode)}</div>`
+
+        if (matchedHunk && editingHunkIds.has(matchedHunk.hunkId)) {
+          const hid = escapeHtml(matchedHunk.hunkId)
+          const saving = savingEditIds.has(matchedHunk.hunkId)
+          const draft = inlineEditDrafts.get(matchedHunk.hunkId) ?? matchedHunk.newText
+          rightInner =
+            `<div class="inline-edit-wrap">` +
+            `<textarea class="inline-edit-area" data-inline-edit="${hid}" spellcheck="false"${saving ? ' disabled' : ''}>${escapeHtml(draft)}</textarea>` +
+            `<div class="inline-edit-foot"><span class="inline-edit-hint">⌘S 保存 · Esc 取消</span>` +
+            `<div class="action-group">` +
+            `<button class="btn quiet sm" data-action="cancel-inline-edit" data-hunk="${hid}">取消</button>` +
+            `<button class="btn primary sm" data-action="save-inline-edit" data-hunk="${hid}">${icon('check', 12)}保存</button>` +
+            `</div></div></div>`
+        } else {
+          let actionBar = ''
+          if (matchedHunk && !data.isReadOnly) {
+            const hid = escapeHtml(matchedHunk.hunkId)
+            const pushing = pushingHunkIds.has(matchedHunk.hunkId)
+            const canPush = Boolean(doc.isLiveCloudBaseline || doc.remoteBinding?.cookieConfigured)
+            const pushOrAbsorbBtn =
+              matchedHunk.liveDirection === 'cloud-to-local'
+                ? `<button type="button" class="btn primary sm" data-action="absorb-cloud-hunk" data-hunk="${hid}"${pushing ? ' disabled' : ''}>${icon('download', 12)}${L('同步到本地', 'Sync Local')}</button>`
+                : matchedHunk.liveDirection === 'bidirectional-conflict'
+                  ? `<button type="button" class="btn primary sm" data-action="push-hunk-cloud" data-hunk="${hid}" data-conflict-res="use-local"${pushing ? ' disabled' : ''}>${icon('cloudUpload', 12)}${L('推本地', 'Push Local')}</button>` +
+                    `<button type="button" class="btn sm" data-action="push-hunk-cloud" data-hunk="${hid}" data-conflict-res="use-cloud"${pushing ? ' disabled' : ''}>${L('用云端', 'Use Cloud')}</button>`
+                  : canPush
+                    ? `<button type="button" class="btn primary sm" data-action="push-hunk-cloud" data-hunk="${hid}"${pushing ? ' disabled' : ''}>${pushing ? icon('loader', 12, 'spin') : icon('cloudUpload', 12)}${L('推此段上云', 'Push')}</button>`
+                    : `<button type="button" class="btn sm" data-action="set-status" data-hunk="${hid}" data-status="accepted">${icon('check', 12)}${L('采纳', 'Keep')}</button>`
+
+            actionBar =
+              `<div class="full-row-actions">` +
+              `<span class="hunk-id">${hid}</span>` +
+              renderStateHtml(matchedHunk) +
+              `<div class="action-group" style="margin-left:auto">` +
+              pushOrAbsorbBtn +
+              (matchedHunk.liveDirection !== 'cloud-to-local'
+                ? `<button type="button" class="btn quiet sm" data-action="set-status" data-hunk="${hid}" data-status="reverted">${icon('undo', 12)}${L('撤回', 'Revert')}</button>`
+                : '') +
+              `<button type="button" class="btn quiet sm" data-action="start-inline-edit" data-hunk="${hid}">${icon('pencil', 12)}${L('编辑', 'Edit')}</button>` +
+              (resolvedAiEngine !== 'none'
+                ? `<button type="button" class="btn quiet sm" data-action="full-open-composer" data-hunk="${hid}">${icon('sparkles', 12)}Bot</button>`
+                : '') +
+              `</div></div>`
+          }
+          rightInner =
+            actionBar +
+            `<div class="diff-text ${modeCls} full-cell-body"${matchedHunk && !data.isReadOnly ? ` data-split-editable="${escapeHtml(matchedHunk.hunkId)}"` : ''}>${renderDiffSideHtml(segs, 'new', typoMode)}</div>`
+        }
+      }
+
+      const cloudRecentTag = recentCloudHere
+        ? `<div class="cloud-recent-tag" style="--collab-color:${escapeHtml(recentCloudHere.actorColor || '#8b5cf6')}">☁️ ${escapeHtml(recentCloudHere.actorName)} ${L('刚修改过此段', 'recently edited')}</div>`
+        : ''
+      const dirCls = matchedHunk?.liveDirection ? ` dir-${matchedHunk.liveDirection}` : ''
+
+      return (
+        `<div class="full-ms-row${row.changed ? ' is-diff' : ' is-equal'}${recentCloudHere ? ' has-cloud-edit' : ''}${collabsHere.length > 0 ? ' has-live-cursor' : ''}${dirCls}" ` +
+        `data-left-line="${row.leftStartLine}" data-left-end-line="${row.leftEndLine}" data-right-line="${row.rightStartLine}" data-file="${escapeHtml(data.file)}">` +
+        `<div class="full-ms-cell left"><div class="full-gutter">L${row.leftStartLine}</div><div class="full-content">${cloudRecentTag}${leftInner}</div></div>` +
+        `<div class="full-ms-cell right"><div class="full-gutter">L${row.rightStartLine}</div><div class="full-content">${rightInner}</div></div>` +
+        `</div>`
+      )
+    })
+    .join('')
+
+  return (
+    `<section class="full-ms-container">` +
+    `<div class="full-ms-toolbar">` +
+    `<div class="full-file-tabs">${fileTabsHtml}</div>` +
+    `<div class="full-ms-controls">` +
+    (cloudUntouchedCount > 0 && !data.isReadOnly
+      ? `<button type="button" class="btn primary sm" data-action="absorb-all-cloud">${icon('download', 12)}${L(`同步未冲突云端改动 (${cloudUntouchedCount})`, `Sync Cloud (${cloudUntouchedCount})`)}</button>`
+      : '') +
+    `<button type="button" class="btn quiet sm${fullOnlyDiffs ? ' active' : ''}" data-action="full-toggle-only-diff" aria-pressed="${fullOnlyDiffs}">${L(`仅看差异段 (${diffRowsCount})`, `Diffs Only (${diffRowsCount})`)}</button>` +
+    (diffRowsCount > 0
+      ? `<button type="button" class="btn quiet sm" data-action="full-next-diff">${L('下一处差异 ↓', 'Next Diff ↓')}</button>`
+      : '') +
+    `<button type="button" class="btn quiet sm" data-stream-view="cards">${icon('layers', 12)}${L('收起为卡片流', 'Collapse to Cards')}</button>` +
+    `</div></div>` +
+    `<div class="full-ms-col-headers">` +
+    `<div class="full-col-title left"><span>${escapeHtml(data.leftTitle)}</span>` +
+    (fileCollabs.length > 0
+      ? `<span class="full-col-sub">${escapeHtml(L(`${fileCollabs.length} 人正在此文件在线`, `${fileCollabs.length} online here`))}</span>`
+      : '') +
+    `</div>` +
+    `<div class="full-col-title right"><span>${escapeHtml(data.rightTitle)}</span></div>` +
+    `</div>` +
+    `<div class="full-ms-grid">${rowsHtml || `<div class="empty-state"><p>${L('当前筛选条件下没有差异段落', 'No differing paragraphs match current filter')}</p></div>`}</div>` +
+    `</section>`
+  )
+}
 function autoSizeInlineTextarea(ta: HTMLTextAreaElement): void {
   ta.style.height = 'auto'
   const h = Math.max(96, Math.min(460, ta.scrollHeight + 4))
@@ -4160,6 +4850,7 @@ function render(): void {
 
   renderTopbar()
   renderCompareBar()
+  renderTimelineBar()
   renderStudioBanners()
   renderGlobalBar()
   renderPdfStatusBar()
@@ -4167,6 +4858,7 @@ function render(): void {
   renderNotesDrawer()
 
   if (!reviewStreamHostEl) return
+  reviewStreamHostEl.classList.toggle('is-full-manuscript', streamViewMode === 'full')
   if (!currentDoc || !currentDoc.worktreePath) {
     reviewStreamHostEl.innerHTML =
       `<div class="empty-state"><h3>还没有审阅数据</h3>` +
@@ -4175,38 +4867,54 @@ function render(): void {
   }
 
   const doc = currentDoc
-  const multiFile = new Set(doc.hunks.map((h) => h.file)).size > 1
-  const visible = filterHunks(doc)
-  const visibleImages = (doc.imageChanges ?? []).filter((im) => matchesImageFilter(im, filter))
-  const otherHtml = filter === 'all' || filter === 'pending' ? renderOtherFilesSection(doc) : ''
-  if (visible.length === 0 && visibleImages.length === 0 && !otherHtml) {
-    const latestCp = (doc.checkpoints ?? [])[0] ?? null
-    const isLastPassClean = filter === 'all' && doc.baseMode === 'last-pass' && latestCp
-    const copy: Record<FilterKind, string> = {
-      all: isLastPassClean
-        ? L(
-            `已敲定小轮 #${latestCp.passNumber}（${escapeHtml(latestCp.label)}），此后尚未产生新改动。`,
-            `Pass #${latestCp.passNumber} (${escapeHtml(latestCp.label)}) is finalized with no newer edits yet.`
-          )
-        : `当前分支（${escapeHtml(doc.branch)}）与基线（${escapeHtml(doc.baseLabel || doc.baseCommit.slice(0, 7))}）之间没有改动。`,
-      pending: '每一处都已经处理过了。',
-      images: '没有检测到图片文件变化。',
-      decision: '没有需要你拍板或复核的地方了。',
-      active: '目前没有 Bot 在做二次修改。'
-    }
-    reviewStreamHostEl.innerHTML =
-      `<div class="empty-state"><h3>${copy[filter]}</h3>` +
-      (isLastPassClean
-        ? `<p class="empty-sub">${L('接下来在工作树或通过 Bot 做的新改动都会单独出现在这里；历史已采纳记录随时可切回整轮分叉点查看。', 'New edits made from now on will appear here; switch back to merge-base anytime to inspect all prior accepted changes.')}</p>` +
-          `<button class="btn sm" data-action="pick-base" data-base-mode="merge-base">${L(`切回整轮分叉点（${escapeHtml(doc.defaultBranch || 'main')}）`, `Switch to Full Round (${escapeHtml(doc.defaultBranch || 'main')})`)}</button>`
-        : '') +
-      (filter !== 'all' ? `<button class="btn" data-filter="all">查看全部</button>` : '') +
-      `</div>`
+  if (streamViewMode === 'full') {
+    reviewStreamHostEl.innerHTML = renderFullManuscriptView(doc)
   } else {
-    reviewStreamHostEl.innerHTML =
-      visible.map((h) => renderCardHtml(h, multiFile)).join('') +
-      visibleImages.map((im) => renderImageCardHtml(doc, im)).join('') +
-      otherHtml
+    const multiFile = new Set(doc.hunks.map((h) => h.file)).size > 1
+    const visible = filterHunks(doc)
+    const visibleImages = (doc.imageChanges ?? []).filter((im) => matchesImageFilter(im, filter))
+    const otherHtml = filter === 'all' || filter === 'pending' ? renderOtherFilesSection(doc) : ''
+    if (visible.length === 0 && visibleImages.length === 0 && !otherHtml) {
+      const latestCp = (doc.checkpoints ?? [])[0] ?? null
+      const isLastPassClean = filter === 'all' && doc.baseMode === 'last-pass' && latestCp
+      const copy: Record<FilterKind, string> = {
+        all: actorFilter !== 'all'
+          ? L('当前所选修改人筛选下没有改动项。', 'No changes match the selected author filter.')
+          : doc.isLiveCloudBaseline
+            ? L('🟢 本地工作稿与云端实时原稿完全一致（零差异）。', '🟢 Local working draft is 100% in sync with Live Overleaf.')
+            : isLastPassClean
+              ? L(
+                  `已敲定小轮 #${latestCp.passNumber}（${escapeHtml(latestCp.label)}），此后尚未产生新改动。`,
+                  `Pass #${latestCp.passNumber} (${escapeHtml(latestCp.label)}) is finalized with no newer edits yet.`
+                )
+              : `当前分支（${escapeHtml(doc.branch)}）与基线（${escapeHtml(doc.baseLabel || doc.baseCommit.slice(0, 7))}）之间没有改动。`,
+        pending: '每一处都已经处理过了。',
+        images: '没有检测到图片文件变化。',
+        decision: '没有需要你拍板或复核的地方了。',
+        active: '目前没有 Bot 在做二次修改。'
+      }
+      reviewStreamHostEl.innerHTML =
+        `<div class="empty-state"><h3>${copy[filter]}</h3>` +
+        (doc.isLiveCloudBaseline && filter === 'all' && actorFilter === 'all'
+          ? `<p class="empty-sub">${L('你可以切到「全文双栏」实时观看协作者的在线光标与编辑，或随时让 Bot 修改工作稿。', 'Switch to Full Dual-Column View anytime to watch collaborator cursors & edits live.')}</p>` +
+            `<button class="btn sm" data-stream-view="full">${icon('bookOpen', 13)}${L('打开全文双栏实时视图', 'Open Full Dual-Column Live View')}</button>`
+          : '') +
+        (isLastPassClean
+          ? `<p class="empty-sub">${L('接下来在工作树或通过 Bot 做的新改动都会单独出现在这里；历史已采纳记录随时可点击上方时间线节点查看。', 'New edits made from now on will appear here; click any milestone on the timeline above to inspect prior history.')}</p>` +
+            `<button class="btn sm" data-action="pick-base" data-base-mode="merge-base">${L(`切回整轮分叉点（${escapeHtml(doc.defaultBranch || 'main')}）`, `Switch to Full Round (${escapeHtml(doc.defaultBranch || 'main')})`)}</button>`
+          : '') +
+        (actorFilter !== 'all'
+          ? `<button class="btn sm" data-actor-filter="all">${L('重置修改人筛选', 'Show All Authors')}</button>`
+          : filter !== 'all'
+            ? `<button class="btn" data-filter="all">查看全部</button>`
+            : '') +
+        `</div>`
+    } else {
+      reviewStreamHostEl.innerHTML =
+        visible.map((h) => renderCardHtml(h, multiFile)).join('') +
+        visibleImages.map((im) => renderImageCardHtml(doc, im)).join('') +
+        otherHtml
+    }
   }
 
   if (reviewPaneEl && prevScrollTop > 0) reviewPaneEl.scrollTop = prevScrollTop
@@ -4377,6 +5085,295 @@ async function handleAction(el: HTMLElement): Promise<void> {
   if (!currentDoc) return
 
   switch (action) {
+    case 'toggle-hide-comments':
+      hideComments = !hideComments
+      render()
+      showToast(
+        hideComments
+          ? L('已视觉折叠 % 注释行（保留 \\% 百分号，底层文件零改动）', 'Folded % comments visually (\\% preserved)')
+          : L('已恢复显示全部 % 注释行', 'Showing all % comments')
+      )
+      return
+    case 'toggle-timeline-bar':
+      showTimelineBar = !showTimelineBar
+      renderTimelineBar()
+      renderCompareBar()
+      return
+    case 'timeline-pick-milestone': {
+      const tag = el.dataset.passTag
+      if (tag) await pickMilestoneForward(tag)
+      return
+    }
+    case 'timeline-step-prev':
+      await stepMilestoneTimeline(-1)
+      return
+    case 'timeline-step-next':
+      await stepMilestoneTimeline(1)
+      return
+    case 'connect-live-cloud': {
+      if (isConnectingLive) return
+      isConnectingLive = true
+      renderCompareBar()
+      try {
+        const res = await orca.plugin.request('studio.connectLiveCloud', {
+          worktreePath: currentDoc.liveWorktreePath || currentDoc.worktreePath,
+          enabled: true
+        })
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        } else if (res.liveCloud) {
+          currentDoc.liveCloud = res.liveCloud
+        }
+        fullCompareData = null
+        render()
+        if (res.ok) {
+          const onlineN = (res.liveCloud?.collaborators ?? []).filter((c) => c.connected && !c.isSelf).length
+          showToast(
+            L(
+              `已连接云端实时协同（当前 ${onlineN} 位协作者同时在线）`,
+              `Connected to Live Overleaf (${onlineN} collaborator(s) online)`
+            )
+          )
+        } else {
+          showToast(res.error || L('实时云端连接未成功，请检查网络或 Cookie。', 'Live cloud connection failed.'), 'error')
+        }
+      } finally {
+        isConnectingLive = false
+        renderCompareBar()
+      }
+      return
+    }
+    case 'jump-collaborator': {
+      const targetFile = el.dataset.file || currentDoc.mainTex
+      const targetRow = Number(el.dataset.row || 1)
+      streamViewMode = 'full'
+      fullCompareFile = targetFile
+      pendingFullScrollLine = targetRow
+      await loadFullManuscriptCompare(targetFile)
+      return
+    }
+    case 'full-pick-file': {
+      const f = el.dataset.file
+      if (f && f !== fullCompareFile) {
+        fullCompareFile = f
+        fullDiffJumpCursor = -1
+        await loadFullManuscriptCompare(f)
+      }
+      return
+    }
+    case 'full-toggle-only-diff':
+      fullOnlyDiffs = !fullOnlyDiffs
+      render()
+      return
+    case 'full-next-diff': {
+      const diffEls = Array.from(document.querySelectorAll('.full-ms-row.is-diff')) as HTMLElement[]
+      if (diffEls.length === 0) return
+      fullDiffJumpCursor = (fullDiffJumpCursor + 1) % diffEls.length
+      const nextEl = diffEls[fullDiffJumpCursor]
+      nextEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      nextEl.classList.add('flash-target')
+      window.setTimeout(() => nextEl.classList.remove('flash-target'), 1400)
+      return
+    }
+    case 'full-open-composer': {
+      if (!hunkId) return
+      streamViewMode = 'cards'
+      focusedHunkId = hunkId
+      openComposerIds.add(hunkId)
+      void ensureBotsLoaded()
+      render()
+      setFocusedHunk(hunkId, { scroll: true, sync: false })
+      const ta = document.querySelector(
+        `textarea[data-comment-input="${CSS.escape(hunkId)}"]`
+      ) as HTMLTextAreaElement | null
+      ta?.focus()
+      return
+    }
+    case 'push-hunk-cloud': {
+      if (!hunkId || pushingHunkIds.has(hunkId)) return
+      const conflictRes = el.dataset.conflictRes as 'use-local' | 'use-cloud' | undefined
+      pushingHunkIds.add(hunkId)
+      render()
+      try {
+        const res = await orca.plugin.request(
+          'studio.pushHunksToCloud',
+          {
+            worktreePath: currentDoc.worktreePath,
+            hunkIds: [hunkId],
+            ...(conflictRes ? { conflictResolution: conflictRes } : {})
+          },
+          { timeoutMs: 60_000 }
+        )
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        fullCompareData = null
+        if (res.ok) {
+          selectedHunkIds.delete(hunkId)
+          showToast(res.summary || L(`已将 ${hunkId} 无损实时推上云端`, `Pushed ${hunkId} to cloud`))
+        } else {
+          showToast(res.error || res.summary || L('推送失败', 'Push failed'), 'error')
+        }
+      } finally {
+        pushingHunkIds.delete(hunkId)
+        render()
+      }
+      return
+    }
+    case 'push-img-cloud': {
+      const imgId = el.dataset.img
+      if (!imgId || pushingImageIds.has(imgId)) return
+      pushingImageIds.add(imgId)
+      render()
+      try {
+        const res = await orca.plugin.request(
+          'studio.pushHunksToCloud',
+          {
+            worktreePath: currentDoc.worktreePath,
+            imageIds: [imgId]
+          },
+          { timeoutMs: 90_000 }
+        )
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        if (res.ok) {
+          selectedImageIds.delete(imgId)
+          showToast(res.summary || L(`已上传图表 ${imgId} 到云端`, `Uploaded ${imgId} to cloud`))
+        } else {
+          showToast(res.error || res.summary || L('图表上传失败', 'Upload failed'), 'error')
+        }
+      } finally {
+        pushingImageIds.delete(imgId)
+        render()
+      }
+      return
+    }
+    case 'push-selected-cloud': {
+      if (isBatchPushingCloud || (selectedHunkIds.size === 0 && selectedImageIds.size === 0)) return
+      isBatchPushingCloud = true
+      renderGlobalBar()
+      try {
+        const res = await orca.plugin.request(
+          'studio.pushHunksToCloud',
+          {
+            worktreePath: currentDoc.worktreePath,
+            hunkIds: [...selectedHunkIds],
+            imageIds: [...selectedImageIds]
+          },
+          { timeoutMs: 90_000 }
+        )
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        fullCompareData = null
+        if (res.ok) {
+          selectedHunkIds.clear()
+          selectedImageIds.clear()
+          showToast(res.summary)
+        } else {
+          showToast(res.error || res.summary, 'error')
+        }
+      } finally {
+        isBatchPushingCloud = false
+        render()
+      }
+      return
+    }
+    case 'push-accepted-cloud': {
+      if (isBatchPushingCloud) return
+      const acceptedIds = currentDoc.hunks
+        .filter((h) => h.status === 'accepted' && h.liveDirection === 'local-to-cloud')
+        .map((h) => h.hunkId)
+      if (acceptedIds.length === 0) return
+      isBatchPushingCloud = true
+      renderCompareBar()
+      try {
+        const res = await orca.plugin.request(
+          'studio.pushHunksToCloud',
+          {
+            worktreePath: currentDoc.worktreePath,
+            hunkIds: acceptedIds
+          },
+          { timeoutMs: 90_000 }
+        )
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        fullCompareData = null
+        if (res.ok) showToast(res.summary)
+        else showToast(res.error || res.summary, 'error')
+      } finally {
+        isBatchPushingCloud = false
+        render()
+      }
+      return
+    }
+    case 'absorb-cloud-hunk': {
+      if (!hunkId || pushingHunkIds.has(hunkId)) return
+      pushingHunkIds.add(hunkId)
+      render()
+      try {
+        const res = await orca.plugin.request('studio.absorbCloudHunk', {
+          worktreePath: currentDoc.worktreePath,
+          hunkId
+        })
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        fullCompareData = null
+        if (res.ok) showToast(res.summary || L('已同步云端改动到本地', 'Synced cloud edit locally'))
+        else showToast(res.error || L('同步失败', 'Sync failed'), 'error')
+      } finally {
+        pushingHunkIds.delete(hunkId)
+        render()
+      }
+      return
+    }
+    case 'absorb-all-cloud': {
+      const res = await orca.plugin.request('studio.absorbCloudHunk', {
+        worktreePath: currentDoc.worktreePath,
+        allUntouched: true
+      })
+      if (res.document) {
+        applyCommentDrafts(res.document)
+        currentDoc = res.document
+      }
+      fullCompareData = null
+      render()
+      if (res.ok) showToast(res.summary || L('已同步全部未冲突云端改动', 'Synced all untouched cloud edits'))
+      else showToast(res.error || L('同步失败', 'Sync failed'), 'error')
+      return
+    }
+    case 'merge-conflict-bot': {
+      if (!hunkId) return
+      const hunk = currentDoc.hunks.find((x) => x.hunkId === hunkId)
+      if (!hunk) return
+      streamViewMode = 'cards'
+      focusedHunkId = hunkId
+      openComposerIds.add(hunkId)
+      if (!hunk.draftComment.trim()) {
+        const prompt =
+          `请将云端协作者刚刚在线修改的版本与我本地修改的版本自然融合，保留双方的有效学术修改并消除冲突：\n` +
+          `【云端最新段落】：\n${hunk.oldText}\n`
+        hunk.draftComment = prompt
+        commentDrafts.set(draftKey(currentDoc.worktreePath, hunkId), prompt)
+        persistDraftsSoon()
+      }
+      void ensureBotsLoaded()
+      render()
+      const ta = document.querySelector(
+        `textarea[data-comment-input="${CSS.escape(hunkId)}"]`
+      ) as HTMLTextAreaElement | null
+      ta?.focus()
+      return
+    }
     case 'toggle-comments':
       showCommentsDrawer = !showCommentsDrawer
       if (showCommentsDrawer) showNotesDrawer = false
@@ -5568,6 +6565,25 @@ async function boot(): Promise<void> {
       return
     }
 
+    const streamViewBtn = target.closest('[data-stream-view]') as HTMLElement | null
+    if (streamViewBtn?.dataset.streamView) {
+      const nextView = streamViewBtn.dataset.streamView as StreamViewMode
+      if (nextView !== streamViewMode) {
+        streamViewMode = nextView
+        if (nextView === 'full') {
+          void loadFullManuscriptCompare(fullCompareFile ?? currentDoc?.mainTex)
+        } else {
+          render()
+        }
+      }
+      return
+    }
+    const actorBtn = target.closest('[data-actor-filter]') as HTMLElement | null
+    if (actorBtn?.dataset.actorFilter) {
+      actorFilter = actorBtn.dataset.actorFilter as ActorFilterKind
+      render()
+      return
+    }
     const filterBtn = target.closest('[data-filter]') as HTMLElement | null
     if (filterBtn?.dataset.filter) {
       filter = filterBtn.dataset.filter as FilterKind
@@ -5605,6 +6621,22 @@ async function boot(): Promise<void> {
       void handleAction(actionEl)
       return
     }
+
+    // Broadcast local cursor line when clicking inside Full Dual-Column right-hand draft
+    const fullRowEl = target.closest('.full-ms-row') as HTMLElement | null
+    if (fullRowEl && currentDoc?.liveCloud?.connected && !currentDoc.isReadOnly) {
+      const rLine = Number(fullRowEl.dataset.rightLine || 1)
+      const fName = fullRowEl.dataset.file || currentDoc.mainTex
+      void orca.plugin
+        .request('studio.updateLocalCursor', {
+          worktreePath: currentDoc.worktreePath,
+          file: fName,
+          row: rLine,
+          column: 0
+        })
+        .catch(() => {})
+    }
+
     clickFocusesCard(ev)
   })
 
@@ -6106,13 +7138,33 @@ async function boot(): Promise<void> {
     if (prevImgSig !== nextImgSig) imageAssetsCache.clear()
     applyCommentDrafts(ev.document)
     currentDoc = ev.document
-    render()
+    if (streamViewMode === 'full') {
+      void loadFullManuscriptCompare(fullCompareFile ?? currentDoc.mainTex, true)
+    } else {
+      render()
+    }
     if (ev.autoSynced) {
       const reopened = ev.document.hunks.filter((h) => h.reopenedAfterEdit).length
       const imgCount = ev.document.imageChanges?.length ?? 0
       const suffix = reopened > 0 ? `，其中 ${reopened} 处已采纳块被修改已标为待复核` : ''
       const imgPart = imgCount > 0 ? `、${imgCount} 张图片变化` : ''
       showToast(`检测到外部新改动，已自动同步（共 ${ev.document.hunks.length} 处文字改动${imgPart}${suffix}）`)
+    }
+  })
+
+  orca.plugin.on('studio.liveCloudUpdated', (ev) => {
+    if (!currentDoc) return
+    const liveWt = currentDoc.liveWorktreePath || currentDoc.worktreePath
+    if (ev.worktreePath !== currentDoc.worktreePath && ev.worktreePath !== liveWt) return
+    currentDoc.liveCloud = ev.liveCloud
+    renderCompareBar()
+    renderTimelineBar()
+    if (streamViewMode === 'full') {
+      if (fullLiveRefreshTimer !== null) window.clearTimeout(fullLiveRefreshTimer)
+      fullLiveRefreshTimer = window.setTimeout(() => {
+        fullLiveRefreshTimer = null
+        void loadFullManuscriptCompare(fullCompareFile ?? currentDoc?.mainTex, true)
+      }, 140)
     }
   })
 

@@ -221,7 +221,186 @@ function mergeSegments(segs: WordDiffSegment[]): WordDiffSegment[] {
   return out
 }
 
-function lcsDiffTokens(a: string[], b: string[]): WordDiffSegment[] {
+const NON_SENTENCE_ABBREV_RE =
+  /\b(?:Fig|Figs|Eq|Eqs|Tab|Tabs|Sec|Secs|Ch|Ref|Refs|No|Nos|Vol|Dr|Prof|Mr|Mrs|Ms|et\s+al|al|e\.g|i\.e|vs|cf|approx)\.$/i
+
+/**
+ * Find the character index of an unescaped LaTeX `%` comment on a single line, or `-1` if none.
+ * Respects `\%` escaped literal percents (odd backslash run) vs `\\%` (line-break `\\` + `%` comment),
+ * and avoids splitting inside `\url{...}` / `\href{...}` / `\verb` lines unless the whole line starts with `%`.
+ */
+export function findUnescapedLatexCommentIndex(line: string): number {
+  const leadingMatch = /^\s*%/.exec(line)
+  if (leadingMatch) {
+    return line.indexOf('%')
+  }
+  if (/\\verb\b/.test(line)) {
+    return -1
+  }
+  const masked = line.replace(
+    /\\(?:url|lstinline)\{[^{}]*\}|\\href\{[^{}]*\}\{[^{}]*\}/g,
+    (m) => 'X'.repeat(m.length)
+  )
+  let backslashes = 0
+  for (let i = 0; i < masked.length; i += 1) {
+    const ch = masked[i]
+    if (ch === '\\') {
+      backslashes += 1
+      continue
+    }
+    if (ch === '%' && backslashes % 2 === 0) {
+      return i
+    }
+    backslashes = 0
+  }
+  return -1
+}
+
+/** True when a line is a pure LaTeX `%` comment line (`^\s*%`, never matching `\%`). */
+export function isPureLatexCommentLine(line: string): boolean {
+  return /^\s*%/.test(line)
+}
+
+/**
+ * Visually fold LaTeX `%` comments (pure `%` comment lines + trailing unescaped inline `%` notes)
+ * while preserving escaped literal percents like `99\%`. Never mutates underlying disk/OT text.
+ */
+export function foldLatexCommentLines(text: string): {
+  visibleText: string
+  foldedCount: number
+} {
+  if (!text) return { visibleText: '', foldedCount: 0 }
+  const lines = text.split('\n')
+  const kept: string[] = []
+  let foldedCount = 0
+
+  for (const line of lines) {
+    if (isPureLatexCommentLine(line)) {
+      foldedCount += 1
+      continue
+    }
+    const commentIdx = findUnescapedLatexCommentIndex(line)
+    if (commentIdx > 0) {
+      foldedCount += 1
+      kept.push(line.slice(0, commentIdx).replace(/[ \t]+$/, ''))
+    } else {
+      kept.push(line)
+    }
+  }
+
+  return {
+    visibleText: kept.join('\n'),
+    foldedCount
+  }
+}
+
+/**
+ * Split a long single-line or multi-line LaTeX block into lossless sentence/line units
+ * (`splitIntoSentenceUnits(text).join('') === text`) without splitting inside inline `$...$` math
+ * or after standard academic abbreviations (`Fig.`, `et al.`, `e.g.`, `Eq.`).
+ */
+export function splitIntoSentenceUnits(text: string): string[] {
+  if (!text) return []
+  const units: string[] = []
+  let start = 0
+  let inInlineMath = false
+  let backslashes = 0
+
+  const flushThrough = (endExclusive: number) => {
+    if (endExclusive > start) {
+      units.push(text.slice(start, endExclusive))
+      start = endExclusive
+    }
+  }
+
+  let i = 0
+  while (i < text.length) {
+    const ch = text[i]
+    if (ch === '\n') {
+      inInlineMath = false
+      backslashes = 0
+      flushThrough(i + 1)
+      i += 1
+      continue
+    }
+    if (ch === '\\') {
+      // Explicit LaTeX line break `\\` outside math
+      if (!inInlineMath && backslashes % 2 === 0 && text[i + 1] === '\\') {
+        let j = i + 2
+        while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j += 1
+        flushThrough(j)
+        i = j
+        backslashes = 0
+        continue
+      }
+      backslashes += 1
+      i += 1
+      continue
+    }
+    if (ch === '$' && backslashes % 2 === 0) {
+      if (text[i + 1] === '$') {
+        i += 2
+        backslashes = 0
+        continue
+      }
+      inInlineMath = !inInlineMath
+      backslashes = 0
+      i += 1
+      continue
+    }
+    backslashes = 0
+
+    if (!inInlineMath) {
+      // CJK sentence boundaries (`。！？；`)
+      if (ch === '。' || ch === '！' || ch === '？' || ch === '；') {
+        let j = i + 1
+        while (j < text.length && (text[j] === '”' || text[j] === '’' || text[j] === ')' || text[j] === '）')) {
+          j += 1
+        }
+        while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j += 1
+        flushThrough(j)
+        i = j
+        continue
+      }
+      // Western sentence boundaries (`. ! ? ;` followed by whitespace)
+      if (ch === '.' || ch === '!' || ch === '?' || ch === ';') {
+        let j = i + 1
+        while (j < text.length && (text[j] === '"' || text[j] === "'" || text[j] === ')' || text[j] === ']')) {
+          j += 1
+        }
+        if (j < text.length && (text[j] === ' ' || text[j] === '\t')) {
+          const candidatePrefix = text.slice(start, i + 1)
+          if (ch !== '.' || !NON_SENTENCE_ABBREV_RE.test(candidatePrefix)) {
+            while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j += 1
+            flushThrough(j)
+            i = j
+            continue
+          }
+        }
+      }
+    }
+    i += 1
+  }
+
+  flushThrough(text.length)
+  return units
+}
+
+/** Secondary clause splitter for extreme single sentences (>580 tokens without sentence punctuation). */
+function splitIntoClauseUnits(text: string): string[] {
+  if (!text) return []
+  const parts = text.match(/[^,，&]+(?:[,，&]+\s*|$)/g)
+  if (!parts || parts.join('') !== text) return [text]
+  return parts
+}
+
+const MAX_TOKEN_DP_CELLS = 360_000
+
+function lcsDiffTokensCore(
+  a: string[],
+  b: string[],
+  depth = 0
+): { segments: WordDiffSegment[]; subAligned: boolean } {
   // Trim common prefix & suffix first for massive speedup on long academic paragraphs
   let start = 0
   const minLen = Math.min(a.length, b.length)
@@ -241,24 +420,58 @@ function lcsDiffTokens(a: string[], b: string[]): WordDiffSegment[] {
   const midA = a.slice(start, endA + 1)
   const midB = b.slice(start, endB + 1)
 
-  if (midA.length === 0 && midB.length === 0) return mergeSegments([...prefix, ...suffix])
+  if (midA.length === 0 && midB.length === 0) {
+    return { segments: mergeSegments([...prefix, ...suffix]), subAligned: false }
+  }
   if (midA.length === 0) {
-    return mergeSegments([...prefix, { kind: 'add', text: midB.join('') }, ...suffix])
+    return {
+      segments: mergeSegments([...prefix, { kind: 'add', text: midB.join('') }, ...suffix]),
+      subAligned: false
+    }
   }
   if (midB.length === 0) {
-    return mergeSegments([...prefix, { kind: 'del', text: midA.join('') }, ...suffix])
+    return {
+      segments: mergeSegments([...prefix, { kind: 'del', text: midA.join('') }, ...suffix]),
+      subAligned: false
+    }
   }
 
-  // Guard O(M*N) memory/CPU on huge blocks: split into line/sentence chunks first if > 650 tokens
   const m = midA.length
   const n = midB.length
-  if (m * n > 320_000) {
-    return mergeSegments([
-      ...prefix,
-      { kind: 'del', text: midA.join('') },
-      { kind: 'add', text: midB.join('') },
-      ...suffix
-    ])
+  if (m * n > MAX_TOKEN_DP_CELLS) {
+    // Two-tier sub-alignment: align sentences first (depth 0), then clauses (depth 1), then run word diff per pair!
+    if (depth < 2) {
+      const rawA = midA.join('')
+      const rawB = midB.join('')
+      const unitsA = depth === 0 ? splitIntoSentenceUnits(rawA) : splitIntoClauseUnits(rawA)
+      const unitsB = depth === 0 ? splitIntoSentenceUnits(rawB) : splitIntoClauseUnits(rawB)
+      if ((unitsA.length > 1 || unitsB.length > 1) && unitsA.length * unitsB.length <= MAX_TOKEN_DP_CELLS) {
+        const coarse = lcsDiffTokensCore(unitsA, unitsB, 2).segments
+        const refined: WordDiffSegment[] = [...prefix]
+        for (let k = 0; k < coarse.length; k += 1) {
+          const cur = coarse[k]
+          const nxt = coarse[k + 1]
+          if (cur.kind === 'del' && nxt && nxt.kind === 'add') {
+            const sub = lcsDiffTokensCore(tokenizeLatex(cur.text), tokenizeLatex(nxt.text), depth + 1)
+            refined.push(...sub.segments)
+            k += 1
+          } else {
+            refined.push(cur)
+          }
+        }
+        refined.push(...suffix)
+        return { segments: mergeSegments(refined), subAligned: true }
+      }
+    }
+    return {
+      segments: mergeSegments([
+        ...prefix,
+        { kind: 'del', text: midA.join('') },
+        { kind: 'add', text: midB.join('') },
+        ...suffix
+      ]),
+      subAligned: false
+    }
   }
 
   const dp = new Uint32Array((m + 1) * (n + 1))
@@ -300,45 +513,181 @@ function lcsDiffTokens(a: string[], b: string[]): WordDiffSegment[] {
     j += 1
   }
 
-  return mergeSegments([...prefix, ...mid, ...suffix])
+  return { segments: mergeSegments([...prefix, ...mid, ...suffix]), subAligned: false }
+}
+
+export function computeWordDiffWithMeta(
+  oldText: string,
+  newText: string
+): { segments: WordDiffSegment[]; sentenceAligned: boolean } {
+  if (oldText === newText) {
+    return { segments: oldText ? [{ kind: 'equal', text: oldText }] : [], sentenceAligned: false }
+  }
+  if (!oldText) return { segments: [{ kind: 'add', text: newText }], sentenceAligned: false }
+  if (!newText) return { segments: [{ kind: 'del', text: oldText }], sentenceAligned: false }
+
+  const res = lcsDiffTokensCore(tokenizeLatex(oldText), tokenizeLatex(newText), 0)
+  return { segments: res.segments, sentenceAligned: res.subAligned }
+}
+
+export type AlignedManuscriptRow = {
+  index: number
+  changed: boolean
+  leftText: string
+  rightText: string
+  leftStartLine: number
+  leftEndLine: number
+  rightStartLine: number
+  rightEndLine: number
+}
+
+const PURE_PARA_BOUNDARY_RE =
+  /^\s*\\(?:section|subsection|subsubsection|paragraph|begin\{(?:figure|table|equation|align|abstract)\*?\}|end\{(?:figure|table|equation|align|abstract)\*?\})\b/
+
+function splitManuscriptParagraphs(text: string): string[] {
+  if (!text) return []
+  const norm = text.replace(/\r\n/g, '\n')
+  const lines = norm.match(/[^\n]*\n|[^\n]+$/g) ?? []
+  const blocks: string[] = []
+  let cur = ''
+  let prevBlank = false
+  for (const ln of lines) {
+    const isBlank = ln.trim().length === 0
+    const isStruct = !isBlank && PURE_PARA_BOUNDARY_RE.test(ln)
+    if (cur.length > 0 && ((prevBlank && !isBlank) || isStruct)) {
+      blocks.push(cur)
+      cur = ln
+    } else {
+      cur += ln
+    }
+    prevBlank = isBlank
+  }
+  if (cur.length > 0) blocks.push(cur)
+  return blocks
+}
+
+function lineSpanOfBlock(block: string, startLine: number): { endLine: number; nextLine: number } {
+  if (!block) return { endLine: startLine, nextLine: startLine }
+  let nl = 0
+  for (let i = 0; i < block.length; i += 1) {
+    if (block.charCodeAt(i) === 10) nl += 1
+  }
+  const hasTrailingNl = block.endsWith('\n')
+  const lineCount = hasTrailingNl ? Math.max(1, nl) : nl + 1
+  return {
+    endLine: startLine + lineCount - 1,
+    nextLine: startLine + lineCount
+  }
+}
+
+/**
+ * Browser-safe paragraph alignment between Left (Live Cloud / Milestone M) and Right (Local Draft / M+1)
+ * for Full Dual-Column Manuscript View. Guarantees every line of both documents is rendered in order.
+ */
+export function alignFullManuscriptParagraphs(
+  leftText: string,
+  rightText: string
+): AlignedManuscriptRow[] {
+  const leftBlocks = splitManuscriptParagraphs(leftText)
+  const rightBlocks = splitManuscriptParagraphs(rightText)
+  const hL = leftBlocks.map((b) => hashText(b))
+  const hR = rightBlocks.map((b) => hashText(b))
+
+  let pre = 0
+  while (pre < hL.length && pre < hR.length && hL[pre] === hR[pre]) pre += 1
+  let sufL = hL.length - 1
+  let sufR = hR.length - 1
+  while (sufL >= pre && sufR >= pre && hL[sufL] === hR[sufR]) {
+    sufL -= 1
+    sufR -= 1
+  }
+
+  const anchors: Array<[number, number]> = []
+  for (let i = 0; i < pre; i += 1) anchors.push([i, i])
+
+  const mL = sufL - pre + 1
+  const mR = sufR - pre + 1
+  if (mL > 0 && mR > 0) {
+    if (mL * mR <= 250_000) {
+      const dp = new Int32Array((mL + 1) * (mR + 1))
+      const stride = mR + 1
+      for (let i = mL - 1; i >= 0; i -= 1) {
+        for (let j = mR - 1; j >= 0; j -= 1) {
+          if (hL[pre + i] === hR[pre + j]) {
+            dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)] + 1
+          } else {
+            const d = dp[(i + 1) * stride + j]
+            const r = dp[i * stride + (j + 1)]
+            dp[i * stride + j] = d >= r ? d : r
+          }
+        }
+      }
+      let i = 0
+      let j = 0
+      while (i < mL && j < mR) {
+        if (hL[pre + i] === hR[pre + j]) {
+          anchors.push([pre + i, pre + j])
+          i += 1
+          j += 1
+        } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+          i += 1
+        } else {
+          j += 1
+        }
+      }
+    }
+  }
+  const tail = hL.length - 1 - sufL
+  for (let k = 1; k <= tail; k += 1) anchors.push([sufL + k, sufR + k])
+  anchors.push([leftBlocks.length, rightBlocks.length])
+
+  const rows: AlignedManuscriptRow[] = []
+  let pL = 0
+  let pR = 0
+  let curLineL = 1
+  let curLineR = 1
+
+  const pushRow = (lStr: string, rStr: string, changed: boolean) => {
+    if (!lStr && !rStr) return
+    const spanL = lineSpanOfBlock(lStr, curLineL)
+    const spanR = lineSpanOfBlock(rStr, curLineR)
+    rows.push({
+      index: rows.length,
+      changed,
+      leftText: lStr.replace(/\n$/, ''),
+      rightText: rStr.replace(/\n$/, ''),
+      leftStartLine: curLineL,
+      leftEndLine: spanL.endLine,
+      rightStartLine: curLineR,
+      rightEndLine: spanR.endLine
+    })
+    curLineL = spanL.nextLine
+    curLineR = spanR.nextLine
+  }
+
+  for (const [aL, aR] of anchors) {
+    const gapL = leftBlocks.slice(pL, aL)
+    const gapR = rightBlocks.slice(pR, aR)
+    if (gapL.length > 0 || gapR.length > 0) {
+      const pairCount = Math.max(gapL.length, gapR.length)
+      for (let k = 0; k < pairCount; k += 1) {
+        const lBlk = gapL[k] ?? ''
+        const rBlk = gapR[k] ?? ''
+        pushRow(lBlk, rBlk, lBlk !== rBlk)
+      }
+    }
+    if (aL < leftBlocks.length) {
+      pushRow(leftBlocks[aL], rightBlocks[aR], false)
+    }
+    pL = aL + 1
+    pR = aR + 1
+  }
+
+  return rows
 }
 
 export function computeWordDiff(oldText: string, newText: string): WordDiffSegment[] {
-  if (oldText === newText) {
-    return oldText ? [{ kind: 'equal', text: oldText }] : []
-  }
-  if (!oldText) return [{ kind: 'add', text: newText }]
-  if (!newText) return [{ kind: 'del', text: oldText }]
-
-  // If multi-line and long, align lines first then run word-level diff on changed line pairs
-  const oldLines = oldText.split('\n')
-  const newLines = newText.split('\n')
-  if (oldLines.length > 1 || newLines.length > 1) {
-    const aTok = tokenizeLatex(oldText)
-    const bTok = tokenizeLatex(newText)
-    if (aTok.length * bTok.length <= 320_000) {
-      return lcsDiffTokens(aTok, bTok)
-    }
-    // Line-by-line fallback for massive rewrites
-    const lineDiff = lcsDiffTokens(
-      oldLines.map((l, idx) => (idx < oldLines.length - 1 ? `${l}\n` : l)),
-      newLines.map((l, idx) => (idx < newLines.length - 1 ? `${l}\n` : l))
-    )
-    const refined: WordDiffSegment[] = []
-    for (let k = 0; k < lineDiff.length; k += 1) {
-      const cur = lineDiff[k]
-      const nxt = lineDiff[k + 1]
-      if (cur.kind === 'del' && nxt && nxt.kind === 'add') {
-        refined.push(...lcsDiffTokens(tokenizeLatex(cur.text), tokenizeLatex(nxt.text)))
-        k += 1
-      } else {
-        refined.push(cur)
-      }
-    }
-    return mergeSegments(refined)
-  }
-
-  return lcsDiffTokens(tokenizeLatex(oldText), tokenizeLatex(newText))
+  return computeWordDiffWithMeta(oldText, newText).segments
 }
 
 export type ParsedDecisionEntry = {
@@ -1316,6 +1665,8 @@ export function attachMetadataToHunks(
     )
     const carriedProposal = proposalIsStale ? undefined : rawPrevProposal
 
+    const wordDiffMeta = computeWordDiffWithMeta(raw.oldText, raw.newText)
+
     return {
       hunkId,
       file: raw.file,
@@ -1327,7 +1678,8 @@ export function attachMetadataToHunks(
       newText: raw.newText,
       contextBefore: raw.contextBefore,
       contextAfter: raw.contextAfter,
-      wordDiff: computeWordDiff(raw.oldText, raw.newText),
+      wordDiff: wordDiffMeta.segments,
+      ...(wordDiffMeta.sentenceAligned ? { sentenceAligned: true } : {}),
       status: nextStatus,
       feedbackItems,
       needsDecision: feedbackItems.some((f) => f.needsDecision),

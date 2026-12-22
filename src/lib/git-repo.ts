@@ -548,13 +548,15 @@ export async function listBranchCheckpoints(
       const passNumber = Number(m[1])
       const commit = (peeled || obj || '').trim()
       if (!commit) continue
+      const cleanSubject = subject.trim() || `Pass #${passNumber}`
       checkpoints.push({
         tag: tag.trim(),
         passNumber,
         commit,
         shortCommit: commit.slice(0, 7),
-        label: subject.trim() || `Pass #${passNumber}`,
-        createdAt: createdAt.trim()
+        label: cleanSubject,
+        createdAt: createdAt.trim(),
+        kind: /线上同步|Online sync|云端/i.test(cleanSubject) ? 'cloud-sync' : 'local'
       })
     }
     checkpoints.sort((a, b) => b.passNumber - a.passNumber)
@@ -612,7 +614,8 @@ export async function createPassCheckpointTag(
     commit,
     shortCommit: commit.slice(0, 7),
     label: cleanLabel,
-    createdAt: new Date().toISOString()
+    createdAt: new Date().toISOString(),
+    kind: /线上同步|Online sync|云端/i.test(cleanLabel) ? 'cloud-sync' : 'local'
   }
 }
 

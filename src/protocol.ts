@@ -8,10 +8,12 @@ import type {
   CommentPdfMark,
   ConcreteRunnerMode,
   EnvDoctorReport,
+  FullManuscriptComparePayload,
   HunkStatus,
   ImageCompareAssets,
   LanguageSetting,
   LatexEngineSetting,
+  LiveCloudState,
   NonGitFolderHint,
   PaperRepoSummary,
   MergeOnlineUpdatesResult,
@@ -484,11 +486,71 @@ declare module 'orca' {
         error?: string
       }
     }
+    'studio.connectLiveCloud': {
+      input: {
+        worktreePath: string
+        enabled?: boolean
+      }
+      output: {
+        ok: boolean
+        liveCloud: LiveCloudState | null
+        document?: ReviewDocument
+        error?: string
+      }
+    }
+    'studio.pushHunksToCloud': {
+      input: {
+        worktreePath: string
+        hunkIds?: string[]
+        imageIds?: string[]
+        conflictResolution?: 'use-local' | 'use-cloud'
+      }
+      output: {
+        ok: boolean
+        pushedHunks: number
+        pushedImages: number
+        failed: { id: string; error: string }[]
+        summary: string
+        document?: ReviewDocument
+        error?: string
+      }
+    }
+    'studio.absorbCloudHunk': {
+      input: {
+        worktreePath: string
+        hunkId?: string
+        allUntouched?: boolean
+      }
+      output: {
+        ok: boolean
+        absorbedCount: number
+        summary?: string
+        document?: ReviewDocument
+        error?: string
+      }
+    }
+    'studio.getFullManuscriptCompare': {
+      input: {
+        worktreePath: string
+        file?: string
+      }
+      output: FullManuscriptComparePayload
+    }
+    'studio.updateLocalCursor': {
+      input: {
+        worktreePath: string
+        file: string
+        row: number
+        column?: number
+      }
+      output: { ok: boolean }
+    }
   }
 
   interface PluginPanelEvents {
     'studio.jobsUpdated': { worktreePath: string; jobs: RefinementJob[] }
     'studio.sessionUpdated': { worktreePath: string; document: ReviewDocument; autoSynced?: boolean }
+    'studio.liveCloudUpdated': { worktreePath: string; liveCloud: LiveCloudState }
     'studio.pdfUpdated': {
       worktreePath: string
       cleanPdfPath: string | null

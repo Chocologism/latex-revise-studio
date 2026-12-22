@@ -123,6 +123,14 @@ export function getRepoCommentsCachePath(repoRoot: string): string {
   return path.join(getRepoCacheDir(repoRoot), 'remote-comments.json')
 }
 
+export function getRepoProvenancePath(repoRoot: string): string {
+  return path.join(getRepoCacheDir(repoRoot), 'provenance-ledger.v1.json')
+}
+
+export function getRepoLiveAnchorDir(repoRoot: string): string {
+  return path.join(getRepoCacheDir(repoRoot), 'live-anchors')
+}
+
 export function getImageCacheDir(): string {
   return path.join(getCacheRoot(), 'img-cache')
 }

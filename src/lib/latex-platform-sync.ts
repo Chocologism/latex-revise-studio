@@ -291,7 +291,6 @@ export async function resolveProjectBinding(
   binding: RemoteProjectBinding | null
   platform: PlatformCredentialConfig | null
 }> {
-  const platforms = await loadPlatformConfigs(orca)
   const bindingsMap = await loadProjectBindingsMap(orca)
   const absRoot = path.resolve(repoRoot)
 
@@ -300,6 +299,7 @@ export async function resolveProjectBinding(
   if (!parsed) {
     return { binding: null, platform: null }
   }
+  const platforms = await loadPlatformConfigs(orca)
 
   const matchedPlatform =
     platforms.find((p) => p.baseUrl.replace(/\/$/, '').toLowerCase() === parsed.baseUrl.toLowerCase()) ??
@@ -339,7 +339,7 @@ export async function resolveProjectBinding(
   }
 }
 
-async function resolveActiveCookie(
+export async function resolveActiveCookie(
   orca: OrcaWorkerApi,
   platform: PlatformCredentialConfig | null
 ): Promise<{ cookie: string | null; error?: string }> {

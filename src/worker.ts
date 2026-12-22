@@ -15,7 +15,8 @@ import {
   naturalCompareNames,
   parseChangelogMarkdown,
   type HunkPatch,
-  type ParsedChangelog
+  type ParsedChangelog,
+  type RawDiffHunk
 } from './lib/diff-engine'
 import {
   augmentedPathEnv,
@@ -59,13 +60,29 @@ import {
   loadPlatformConfigs,
   mergeBranchIntoDefault,
   mergeOnlineUpdatesIntoWorktree,
+  REMOTE_MIRROR_REF,
+  resolveActiveCookie,
   resolveProjectBinding,
   runRemoteSyncPreflight,
   savePlatformConfig,
   saveProjectBindingUrl
 } from './lib/latex-platform-sync'
+import { LiveCollabManager } from './lib/live-collab-manager'
+import {
+  buildLiveThreeWayHunks,
+  readSyncedAnchorText,
+  reconcileThreeWayDocument,
+  writeSyncedAnchorText
+} from './lib/live-three-way'
 import { HELPER_SCRIPT, PdfBridge, resolvePythonBin } from './lib/pdf-bridge'
 import { resolvePluginKey } from './lib/plugin-identity'
+import {
+  appendProvenanceEntry,
+  matchProvenanceForHunk,
+  readProvenanceLedger,
+  stampPendingProvenanceToMilestone,
+  summarizeActorsForMilestone
+} from './lib/provenance-ledger'
 import {
   listAvailableOrcaBots,
   ParallelRefinementScheduler,
@@ -111,10 +128,13 @@ import type {
   CommentPdfMark,
   ConcreteRunnerMode,
   FeedbackMeta,
+  FullManuscriptComparePayload,
   HunkStatus,
   JobKind,
   LanguageSetting,
   LatexEngineSetting,
+  LiveCloudState,
+  LiveDirectionKind,
   NonGitFolderHint,
   PaperRepoSummary,
   RefinementJob,
@@ -133,7 +153,43 @@ const JOBS_STORAGE_KEY = 'reviseStudio.jobs.v1'
 const BOUND_FOLDERS_STORAGE_KEY = 'reviseStudio.boundFolders.v1'
 const CHANGELOG_BINDINGS_STORAGE_KEY = 'reviseStudio.changelogBindings.v1'
 
+let activeOrcaApi: OrcaWorkerApi | null = null
 let activeStorageApi: OrcaWorkerApi['storage'] | null = null
+let activeLiveCollab: LiveCollabManager | null = null
+const liveDisabledRepos = new Set<string>()
+const activeWorktreeByRepo = new Map<string, string>()
+const liveAutoAbsorbTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+async function ensureSyncedAnchorForFile(opts: {
+  repoRoot: string
+  gitCwd: string
+  baseCommit: string
+  relFile: string
+  cloudText: string
+  localText: string
+}): Promise<string> {
+  const cached = readSyncedAnchorText(opts.repoRoot, opts.relFile)
+  if (cached !== null) return cached
+
+  if (opts.cloudText.replace(/\r\n/g, '\n') === opts.localText.replace(/\r\n/g, '\n')) {
+    writeSyncedAnchorText(opts.repoRoot, opts.relFile, opts.cloudText)
+    return opts.cloudText
+  }
+
+  for (const ref of [REMOTE_MIRROR_REF, opts.baseCommit]) {
+    if (!ref) continue
+    try {
+      const fromGit = await runGit(opts.gitCwd, ['show', `${ref}:${opts.relFile}`])
+      writeSyncedAnchorText(opts.repoRoot, opts.relFile, fromGit)
+      return fromGit
+    } catch {
+      // try next ref
+    }
+  }
+
+  writeSyncedAnchorText(opts.repoRoot, opts.relFile, opts.cloudText)
+  return opts.cloudText
+}
 
 function changelogBindingKey(repoRoot: string, branch: string): string {
   return `${repoHash(repoRoot)}::${branch.trim()}`
@@ -597,6 +653,9 @@ async function buildReviewDocument(
   const gitCwd = targetWorktreePath ?? repoRoot
   const { paperSlug } = detectPaperInfo(gitCwd, repoRoot)
   touchRepoCacheMeta(repoRoot)
+  if (!isReadOnly && !opts.customTargetRef) {
+    activeWorktreeByRepo.set(canonicalPath(repoRoot), gitCwd)
+  }
 
   const branchTag = sanitizeBranchFileTag(targetBranch)
   const mainTex = detectMainTexInDir(gitCwd)
@@ -814,11 +873,93 @@ async function buildReviewDocument(
     sameBaseCommit: sameBaseAsPrev
   })
 
+  const resolvedBinding = activeOrcaApi
+    ? (await resolveProjectBinding(activeOrcaApi, repoRoot, paperSlug).catch(() => ({ binding: null }))).binding
+    : (existing?.doc.remoteBinding ?? null)
+  const liveCloudState = activeLiveCollab?.getState(repoRoot) ?? null
+  const cloudDocs = activeLiveCollab?.getAllCloudDocs(repoRoot) ?? null
+  const useLiveCloudBaseline = Boolean(
+    !isReadOnly &&
+      !customTargetRef &&
+      resolvedBase.baseMode !== 'custom' &&
+      cloudDocs &&
+      cloudDocs.size > 0
+  )
+
+  let effectiveRawHunks: RawDiffHunk[] = collected.rawHunks
+  const liveDirectionMap = new Map<string, LiveDirectionKind>()
+  if (useLiveCloudBaseline && cloudDocs) {
+    const liveHunks: RawDiffHunk[] = []
+    const handledFiles = new Set<string>()
+    for (const [relFile, cDoc] of cloudDocs.entries()) {
+      handledFiles.add(relFile)
+      const absLocal = path.join(gitCwd, relFile)
+      if (!fs.existsSync(absLocal)) {
+        const cachedAnchor = readSyncedAnchorText(repoRoot, relFile)
+        const dir: LiveDirectionKind =
+          cachedAnchor === null || cachedAnchor === '' ? 'cloud-to-local' : 'local-to-cloud'
+        const cleanCloud = cDoc.text.replace(/\r\n/g, '\n').replace(/\n$/, '')
+        const lineCount = cleanCloud ? cleanCloud.split('\n').length : 0
+        if (lineCount > 0) {
+          const rawHunk: RawDiffHunk = {
+            file: relFile,
+            oldStart: 1,
+            oldLines: lineCount,
+            newStart: 1,
+            newLines: 0,
+            oldText: cleanCloud,
+            newText: '',
+            contextBefore: '',
+            contextAfter: '',
+            ...(dir === 'local-to-cloud' ? { isDeletedFile: true } : {})
+          }
+          liveHunks.push(rawHunk)
+          liveDirectionMap.set(`${relFile}::1::1`, dir)
+        }
+        continue
+      }
+      const localText = fs.readFileSync(absLocal, 'utf8')
+      const anchorText = await ensureSyncedAnchorForFile({
+        repoRoot,
+        gitCwd,
+        baseCommit,
+        relFile,
+        cloudText: cDoc.text,
+        localText
+      })
+      const threeWayItems = buildLiveThreeWayHunks({
+        file: relFile,
+        baseText: anchorText,
+        cloudText: cDoc.text,
+        localText
+      })
+      for (const item of threeWayItems) {
+        liveHunks.push(item.rawHunk)
+        liveDirectionMap.set(
+          `${item.rawHunk.file}::${item.rawHunk.oldStart}::${item.rawHunk.newStart}`,
+          item.liveDirection
+        )
+      }
+    }
+    for (const rh of collected.rawHunks) {
+      if (!handledFiles.has(rh.file)) {
+        liveHunks.push(rh)
+        liveDirectionMap.set(`${rh.file}::${rh.oldStart}::${rh.newStart}`, 'local-to-cloud')
+      }
+    }
+    effectiveRawHunks = liveHunks
+    friendlyBaseLabel = `🟢 云端实时 (${resolvedBinding?.platformLabel || 'Overleaf'})`
+  }
+
+  const sameLiveOrGitBase = useLiveCloudBaseline
+    ? Boolean(existing && sameComparisonTarget && existing.doc.isLiveCloudBaseline)
+    : sameBaseAsPrev
+
   const { hunks: metaHunks, unmatchedDecisions } = attachMetadataToHunks(
-    collected.rawHunks,
+    effectiveRawHunks,
     parsed,
     sameComparisonTarget ? prevHunkMap : undefined,
-    { sameBaseCommit: sameBaseAsPrev }
+    { sameBaseCommit: sameLiveOrGitBase }
   )
   const metaImages = attachMetadataToImageChanges(collected.imageChanges, parsed)
 
@@ -836,6 +977,98 @@ async function buildReviewDocument(
     metaImages,
     provenance
   )
+
+  // Attach v1.0 4-actor provenance, milestone actor summaries, live direction & nearby collaborator cursors
+  const provEntries = readProvenanceLedger(repoRoot)
+  for (const cp of checkpoints) {
+    const summary = summarizeActorsForMilestone(provEntries, cp.tag)
+    if (summary.length > 0) {
+      cp.actorsSummary = summary
+    }
+  }
+  const targetMilestoneCp = customTargetRef
+    ? checkpoints.find((c) => c.tag === customTargetRef || c.commit === resolvedTargetSha)
+    : undefined
+  const activeCollabs = (liveCloudState?.collaborators ?? []).filter((c) => c.connected && !c.isSelf)
+
+  for (const h of hunks) {
+    const liveDir = useLiveCloudBaseline
+      ? liveDirectionMap.get(`${h.file}::${h.oldStart}::${h.newStart}`)
+      : undefined
+    if (liveDir) {
+      h.liveDirection = liveDir
+    }
+    const nearby = activeCollabs.filter(
+      (c) =>
+        c.file === h.file &&
+        c.row !== undefined &&
+        c.row >= h.oldStart - 12 &&
+        c.row <= h.oldStart + Math.max(1, h.oldLines) + 12
+    )
+    if (nearby.length > 0) {
+      h.nearbyCollaborators = nearby
+    }
+
+    const matchedProv = matchProvenanceForHunk({
+      entries: provEntries,
+      file: h.file,
+      newText: liveDir === 'cloud-to-local' ? h.oldText : h.newText,
+      oldText: liveDir === 'cloud-to-local' ? h.newText : h.oldText,
+      newStart: liveDir === 'cloud-to-local' ? h.oldStart : h.newStart,
+      milestoneTag: targetMilestoneCp?.tag
+    })
+
+    if (liveDir === 'bidirectional-conflict') {
+      const cDoc = cloudDocs?.get(h.file)
+      h.actorKind = 'merged'
+      h.actorName = cDoc?.lastEditedBy ? `${cDoc.lastEditedBy} ⇄ 本地修改` : '云端 ⇄ 本地同段碰撞'
+      h.actorColor = cDoc?.lastEditedColor || '#ef4444'
+    } else if (liveDir === 'cloud-to-local') {
+      const cloudProv =
+        (matchedProv?.actorKind === 'cloud-collaborator' ? matchedProv : null) ??
+        provEntries.find(
+          (e) =>
+            e.file === h.file &&
+            e.actorKind === 'cloud-collaborator' &&
+            (e.lineHint === undefined || Math.abs(e.lineHint - h.oldStart) <= 15)
+        )
+      const cDoc = cloudDocs?.get(h.file)
+      h.actorKind = 'cloud-collaborator'
+      h.actorName = cloudProv?.actorName || cDoc?.lastEditedBy || '线上协作者'
+      h.actorColor = cloudProv?.actorColor || cDoc?.lastEditedColor || '#8b5cf6'
+      h.actorSummary = cloudProv?.summary || '云端新修改（空闲自动同步到本地）'
+      h.actorTimestamp = cloudProv?.timestamp || cDoc?.lastEditedAt
+    } else if (matchedProv) {
+      h.actorKind = matchedProv.actorKind
+      h.actorName = matchedProv.actorName
+      if (matchedProv.actorColor) h.actorColor = matchedProv.actorColor
+      if (matchedProv.summary) h.actorSummary = matchedProv.summary
+      h.actorTimestamp = matchedProv.timestamp
+    } else if (
+      (h.appliedAiNotes?.length ?? 0) > 0 ||
+      h.sourceKind === 'studio-ai' ||
+      h.sourceKind === 'changelog'
+    ) {
+      const lastAi = h.appliedAiNotes?.[h.appliedAiNotes.length - 1]
+      h.actorKind = 'ai-bot'
+      h.actorName = lastAi
+        ? lastAi.runner === 'orca-bot'
+          ? 'AI Bot'
+          : lastAi.runner
+        : h.feedbackItems[0]?.author || 'AI 修订'
+      const sum = lastAi?.comment || h.feedbackItems[0]?.rationale?.slice(0, 90)
+      if (sum) h.actorSummary = sum
+      if (lastAi?.appliedAt) h.actorTimestamp = lastAi.appliedAt
+    } else if (
+      h.feedbackItems.some((f) => f.origin === 'git-commit' && /Online sync|线上同步/i.test(f.rationale))
+    ) {
+      h.actorKind = 'cloud-collaborator'
+      h.actorName = '线上修改'
+    } else {
+      h.actorKind = 'local-author'
+      h.actorName = '作者手动修改'
+    }
+  }
 
   const worktreeFingerprint = await computeWorktreeFingerprint({
     cwd: gitCwd,
@@ -925,8 +1158,11 @@ async function buildReviewDocument(
     lastCompileSummary: sameComparisonTarget ? existing?.doc.lastCompileSummary : undefined,
     recentSnapshots: sameComparisonTarget ? existing?.doc.recentSnapshots : undefined,
     checkpoints,
-    remoteBinding: existing?.doc.remoteBinding,
+    remoteBinding: resolvedBinding,
     remoteMirror,
+    liveCloud: liveCloudState,
+    isLiveCloudBaseline: useLiveCloudBaseline,
+    provenanceEntries: provEntries.slice(0, 120),
     ...(carriedHunkLedger ? { savedHunkStates: carriedHunkLedger } : {}),
     ...(carriedImageLedger ? { savedImageStates: carriedImageLedger } : {})
   }
@@ -947,10 +1183,168 @@ const activeFsWatchers = new Set<fs.FSWatcher>()
 const activeDebounceTimers = new Set<ReturnType<typeof setTimeout>>()
 
 export default function activate(orca: OrcaWorkerApi): void {
+  activeOrcaApi = orca
   activeStorageApi = orca.storage
   const pdfBridge = new PdfBridge()
   activePdfBridge = pdfBridge
   const relay = new PairedServerRelay()
+
+  const scheduleCloudAutoAbsorb = (repoKey: string, relFile: string) => {
+    const idleMs = Math.max(
+      150,
+      Number(process.env.LATEX_REVISE_STUDIO_AUTO_ABSORB_MS ?? 5_000) || 5_000
+    )
+    const timerKey = `${repoKey}::${relFile}`
+    const prevTimer = liveAutoAbsorbTimers.get(timerKey)
+    if (prevTimer) {
+      clearTimeout(prevTimer)
+      activeDebounceTimers.delete(prevTimer)
+    }
+    const timer = setTimeout(() => {
+      liveAutoAbsorbTimers.delete(timerKey)
+      activeDebounceTimers.delete(timer)
+      const worktreePath = activeWorktreeByRepo.get(repoKey) || repoKey
+      if (!fs.existsSync(worktreePath)) return
+
+      // Guard: pause auto-absorb while any AI Bot job is actively running or queued on this worktree
+      if (
+        activeScheduler &&
+        activeScheduler
+          .listJobs(worktreePath)
+          .some((j) => j.status === 'queued' || j.status === 'running')
+      ) {
+        scheduleCloudAutoAbsorb(repoKey, relFile)
+        return
+      }
+
+      void (async () => {
+        try {
+          await withWriteLock(worktreePath, async () => {
+            const cloudText = activeLiveCollab?.getCloudDocText(repoKey, relFile) ?? null
+            if (cloudText === null) return
+            const absLocal = path.join(worktreePath, relFile)
+            if (!fs.existsSync(absLocal)) return
+            const localText = fs.readFileSync(absLocal, 'utf8')
+            const curSession = readExistingReviewFile(
+              worktreePath,
+              activeReviewFiles.get(path.resolve(worktreePath))
+            )
+            if (curSession?.doc.isReadOnly || curSession?.doc.customTargetRef) return
+
+            const baseText = await ensureSyncedAnchorForFile({
+              repoRoot: repoKey,
+              gitCwd: worktreePath,
+              baseCommit: curSession?.doc.baseCommit || 'HEAD',
+              relFile,
+              cloudText,
+              localText
+            })
+            const rec = reconcileThreeWayDocument({
+              baseText,
+              cloudText,
+              localText,
+              autoAbsorbUntouched: true
+            })
+            if (rec.nextBaseText !== baseText) {
+              writeSyncedAnchorText(repoKey, relFile, rec.nextBaseText)
+            }
+            if (rec.localModified) {
+              const finalLocal = localText.includes('\r\n')
+                ? rec.nextLocalText.replace(/\n/g, '\r\n')
+                : rec.nextLocalText
+              fs.writeFileSync(absLocal, finalLocal, 'utf8')
+            }
+            const rebuilt = await buildReviewDocument(worktreePath, {
+              preserveExisting: true,
+              targetBranch: curSession?.doc.branch,
+              baseMode: curSession?.doc.baseMode,
+              customBaseRef: curSession?.doc.customBaseRef,
+              reviewFilePathOverride: curSession?.path
+            })
+            activeReviewFiles.set(path.resolve(rebuilt.document.worktreePath), rebuilt.reviewFilePath)
+            const cleanDoc = toCleanJson(rebuilt.document)
+            orca.panels.post('studio.sessionUpdated', {
+              worktreePath: cleanDoc.worktreePath,
+              document: cleanDoc,
+              autoSynced: true
+            })
+          })
+        } catch {
+          // Non-fatal background auto-absorb error
+        }
+      })()
+    }, idleMs)
+    liveAutoAbsorbTimers.set(timerKey, timer)
+    activeDebounceTimers.add(timer)
+  }
+
+  const liveCollab = new LiveCollabManager({
+    onStateChanged: (repoKey, state) => {
+      const wt = activeWorktreeByRepo.get(repoKey) || repoKey
+      orca.panels.post('studio.liveCloudUpdated', toCleanJson({ worktreePath: wt, liveCloud: state }))
+      // Refresh active session whenever live connection transitions to connected so baseline switches immediately
+      if (state.connected && fs.existsSync(wt)) {
+        const cur = readExistingReviewFile(wt, activeReviewFiles.get(path.resolve(wt)))
+        if (cur && !cur.doc.isReadOnly && !cur.doc.customTargetRef && !cur.doc.isLiveCloudBaseline) {
+          void buildReviewDocument(wt, {
+            preserveExisting: true,
+            targetBranch: cur.doc.branch,
+            baseMode: cur.doc.baseMode,
+            customBaseRef: cur.doc.customBaseRef,
+            reviewFilePathOverride: cur.path
+          })
+            .then((rebuilt) => {
+              const cleanDoc = toCleanJson(rebuilt.document)
+              orca.panels.post('studio.sessionUpdated', {
+                worktreePath: cleanDoc.worktreePath,
+                document: cleanDoc,
+                autoSynced: true
+              })
+            })
+            .catch(() => {})
+        }
+      }
+    },
+    onCloudDocUpdated: (repoKey, ev) => {
+      const snippet =
+        ev.newSnippet ||
+        ev.text.split('\n')[Math.max(0, ev.lineHint - 1)]?.slice(0, 200) ||
+        ''
+      const prov = appendProvenanceEntry(repoKey, {
+        file: ev.file,
+        actorKind: 'cloud-collaborator',
+        actorName: ev.actorName || '线上协作者',
+        actorColor: ev.actorColor,
+        summary: `云端实时修改 L${ev.lineHint}`,
+        oldSnippet: ev.oldSnippet,
+        newSnippet: snippet,
+        lineHint: ev.lineHint
+      })
+      liveCollab.recordRecentCloudEdit(repoKey, prov)
+      scheduleCloudAutoAbsorb(repoKey, ev.file)
+    }
+  })
+  activeLiveCollab = liveCollab
+
+  const maybeAutoConnectLiveCloud = async (doc: ReviewDocument): Promise<void> => {
+    if (process.env.LATEX_REVISE_STUDIO_DISABLE_AUTO_LIVE === '1') return
+    if (doc.isReadOnly || doc.customTargetRef) return
+    const repoRoot = doc.repoRoot || doc.worktreePath
+    const repoKey = canonicalPath(repoRoot)
+    if (liveDisabledRepos.has(repoKey)) return
+    const { binding, platform } = await resolveProjectBinding(orca, repoRoot, doc.paperSlug)
+    if (!binding || !binding.cookieConfigured) return
+    const { cookie } = await resolveActiveCookie(orca, platform)
+    if (!cookie) return
+    liveCollab.ensureStarted({
+      repoRoot,
+      baseUrl: binding.baseUrl,
+      projectId: binding.projectId,
+      projectUrl: binding.projectUrl,
+      platformLabel: binding.platformLabel,
+      cookie
+    })
+  }
   // Quietly prune cache entries belonging to deleted repos or expired temp blobs
   try {
     pruneStaleCache()
@@ -1187,6 +1581,21 @@ export default function activate(orca: OrcaWorkerApi): void {
               customBaseRef: cur?.doc.customBaseRef,
               reviewFilePathOverride: cur?.path
             })
+            const repoRootForJob = refreshed.document.repoRoot || refreshed.document.worktreePath
+            const botActorLabel = job.runner === 'orca-bot' ? 'AI Bot' : job.runner
+            for (const h of refreshed.document.hunks) {
+              if (h.hasUncommittedChanges) {
+                appendProvenanceEntry(repoRootForJob, {
+                  file: h.file,
+                  actorKind: 'ai-bot',
+                  actorName: botActorLabel,
+                  summary: job.comment.slice(0, 100),
+                  oldSnippet: h.oldText,
+                  newSnippet: h.newText,
+                  lineHint: h.newStart
+                })
+              }
+            }
             const snaps = refreshed.document.recentSnapshots ?? []
             const targetSnap = snaps.find((s) => s.snapshotId === job.snapshotId || s.ref === job.snapshotRef)
             if (targetSnap) {
@@ -1563,8 +1972,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             (h) => h.latestProposal && !h.latestProposal.appliedAt && !h.latestProposal.discarded
           ).length
 
-          const includeInWorktreeList =
-            !b.isDefault || b.isDirty || Boolean(existing) || info.branches.length === 1
+          const includeInWorktreeList = Boolean(b.worktreePath) || !b.isDefault || b.isDirty || Boolean(existing)
           if (includeInWorktreeList && !seenWorktreePaths.has(b.worktreePath)) {
             seenWorktreePaths.add(b.worktreePath)
             const bTag = sanitizeBranchFileTag(b.name)
@@ -1953,6 +2361,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
     if (!document.customTargetRef) {
       activeReviewFiles.set(path.resolve(document.worktreePath), reviewFilePath)
+      void maybeAutoConnectLiveCloud(document).catch(() => {})
     }
     const cleanDoc = toCleanJson(document)
     const opened = await openInWideEditor(document.worktreePath, reviewFilePath)
@@ -2125,6 +2534,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
     if (!document.customTargetRef) {
       activeReviewFiles.set(path.resolve(document.worktreePath), reviewFilePath)
+      void maybeAutoConnectLiveCloud(document).catch(() => {})
     }
     const cleanDoc = toCleanJson(document)
     orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
@@ -2337,6 +2747,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       hunk.newLines = nextLines
       hunk.wordDiff = computeWordDiff(hunk.oldText, normalized)
       hunk.reopenedAfterEdit = undefined
+      hunk.actorKind = 'local-author'
+      hunk.actorName = '我（手动编辑）'
+      hunk.actorTimestamp = Date.now()
+      appendProvenanceEntry(existing.doc.repoRoot || existing.doc.worktreePath, {
+        file: hunk.file,
+        actorKind: 'local-author',
+        actorName: '我（手动编辑）',
+        summary: `手动编辑 ${hunk.hunkId}`,
+        oldSnippet: expectedText,
+        newSnippet: normalized,
+        lineHint: hunk.newStart
+      })
       if (hunk.status === 'reverted') {
         hunk.status = 'pending'
       }
@@ -2924,7 +3346,16 @@ export default function activate(orca: OrcaWorkerApi): void {
                 }
               }
             }
-            scheduler.markApplied(item.hunk.latestProposal.jobId)
+              scheduler.markApplied(item.hunk.latestProposal.jobId)
+              appendProvenanceEntry(existing.doc.repoRoot || existing.doc.worktreePath, {
+                file: item.hunk.file,
+                actorKind: 'ai-bot',
+                actorName: aiNote.runner === 'orca-bot' ? 'AI Bot' : aiNote.runner,
+                summary: (aiNote.comment || aiNote.rationale || 'AI 提案应用').slice(0, 100),
+                oldSnippet: item.patch.expectedText,
+                newSnippet: nextText,
+                lineHint: item.hunk.newStart
+              })
           }
         }
       }
@@ -3366,6 +3797,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           'HEAD',
           cleanLabel || undefined
         )
+        stampPendingProvenanceToMilestone(
+          existing.doc.repoRoot || existing.doc.worktreePath,
+          checkpoint.tag
+        )
         const nextBaseMode: BaseRefMode = switchBaseToCheckpoint ? 'last-pass' : existing.doc.baseMode
         const rebuilt = await buildReviewDocument(existing.doc.worktreePath, {
           preserveExisting: true,
@@ -3613,6 +4048,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (existing) {
         existing.doc.remoteBinding = binding
         writeReviewFileAtomic(existing.path, existing.doc)
+        void maybeAutoConnectLiveCloud(existing.doc).catch(() => {})
         cleanDoc = toCleanJson(existing.doc)
         orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
       }
@@ -3756,6 +4192,21 @@ export default function activate(orca: OrcaWorkerApi): void {
             ...(existing.doc.recentSnapshots ?? [])
           ].slice(0, 12)
           writeReviewFileAtomic(existing.path, existing.doc)
+        }
+        if (mergeRes.checkpoint) {
+          const repoRootForMerge = existing.doc.repoRoot || existing.doc.worktreePath
+          const changedList = existing.doc.remoteMirror?.changedFiles ?? [existing.doc.mainTex]
+          for (const cf of changedList.slice(0, 10)) {
+            if (!cf) continue
+            appendProvenanceEntry(repoRootForMerge, {
+              file: cf,
+              actorKind: 'cloud-collaborator',
+              actorName: '线上修改',
+              summary: mergeRes.checkpoint.label,
+              newSnippet: mergeRes.checkpoint.label,
+              milestoneTag: mergeRes.checkpoint.tag
+            })
+          }
         }
         const nextBaseMode =
           mergeRes.checkpoint && switchBaseToCheckpoint ? 'last-pass' : existing.doc.baseMode
@@ -4033,6 +4484,602 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
 
+  orca.panels.handle('studio.connectLiveCloud', async ({ worktreePath, enabled = true }) => {
+    const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+    if (remoteEnv) {
+      return toCleanJson(
+        await relay.request(remoteEnv, 'studio.connectLiveCloud', { worktreePath, enabled }, 30_000)
+      )
+    }
+
+    const existing = readSessionFile(worktreePath)
+    const repoRoot = existing?.doc.repoRoot || path.resolve(worktreePath)
+    const repoKey = canonicalPath(repoRoot)
+    const paperSlug = existing?.doc.paperSlug || detectPaperInfo(repoRoot, repoRoot).paperSlug
+
+    if (!enabled) {
+      liveDisabledRepos.add(repoKey)
+      liveCollab.stopRepo(repoRoot)
+      const rebuilt = existing
+        ? await buildReviewDocument(existing.doc.worktreePath, {
+            preserveExisting: true,
+            targetBranch: existing.doc.branch,
+            baseMode: existing.doc.baseMode,
+            customBaseRef: existing.doc.customBaseRef,
+            reviewFilePathOverride: existing.path
+          })
+        : null
+      const cleanDoc = rebuilt ? toCleanJson(rebuilt.document) : undefined
+      if (cleanDoc) {
+        orca.panels.post('studio.sessionUpdated', {
+          worktreePath: cleanDoc.worktreePath,
+          document: cleanDoc
+        })
+      }
+      return toCleanJson({ ok: true, liveCloud: null, ...(cleanDoc ? { document: cleanDoc } : {}) })
+    }
+
+    liveDisabledRepos.delete(repoKey)
+    const { binding, platform } = await resolveProjectBinding(orca, repoRoot, paperSlug)
+    if (!binding) {
+      return {
+        ok: false,
+        liveCloud: null,
+        error: '尚未绑定 Overleaf / 在线 LaTeX 项目链接，请先在云端同步设置中粘贴项目链接。'
+      }
+    }
+    const { cookie, error: cookieErr } = await resolveActiveCookie(orca, platform)
+    if (!cookie) {
+      return {
+        ok: false,
+        liveCloud: null,
+        error: cookieErr || '尚未配置有效 Cookie，请先在云端同步设置中保存凭据。'
+      }
+    }
+
+    liveCollab.ensureStarted({
+      repoRoot,
+      baseUrl: binding.baseUrl,
+      projectId: binding.projectId,
+      projectUrl: binding.projectUrl,
+      platformLabel: binding.platformLabel,
+      cookie
+    })
+
+    // Wait up to 12s for initial joinProject + joinDoc snapshot so caller receives live state right away
+    const deadline = Date.now() + 12_000
+    while (Date.now() < deadline) {
+      const st = liveCollab.getState(repoRoot)
+      if (!st || st.connected || (!st.connecting && st.error)) break
+      await new Promise((r) => setTimeout(r, 120))
+    }
+
+    const finalState = liveCollab.getState(repoRoot)
+    const rebuilt = existing
+      ? await buildReviewDocument(existing.doc.worktreePath, {
+          preserveExisting: true,
+          targetBranch: existing.doc.branch,
+          baseMode: existing.doc.baseMode === 'custom' ? 'merge-base' : existing.doc.baseMode,
+          reviewFilePathOverride: existing.path
+        })
+      : null
+    const cleanDoc = rebuilt ? toCleanJson(rebuilt.document) : undefined
+    if (cleanDoc) {
+      orca.panels.post('studio.sessionUpdated', {
+        worktreePath: cleanDoc.worktreePath,
+        document: cleanDoc
+      })
+    }
+    return toCleanJson({
+      ok: Boolean(finalState?.connected),
+      liveCloud: finalState,
+      ...(cleanDoc ? { document: cleanDoc } : {}),
+      ...(finalState?.error ? { error: finalState.error } : {})
+    })
+  })
+
+  orca.panels.handle('studio.absorbCloudHunk', async ({ worktreePath, hunkId, allUntouched }) => {
+    const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+    if (remoteEnv) {
+      return toCleanJson(
+        await relay.request(
+          remoteEnv,
+          'studio.absorbCloudHunk',
+          { worktreePath, hunkId, allUntouched },
+          30_000
+        )
+      )
+    }
+
+    const existing = readSessionFile(worktreePath)
+    if (!existing) return { ok: false, absorbedCount: 0, error: '未找到审阅会话文件，请先刷新' }
+    if (existing.doc.isReadOnly) {
+      return { ok: false, absorbedCount: 0, error: '只读预览模式不支持写入本地文件' }
+    }
+    const repoRoot = existing.doc.repoRoot || existing.doc.worktreePath
+    const cloudDocs = liveCollab.getAllCloudDocs(repoRoot)
+    if (!cloudDocs) {
+      return { ok: false, absorbedCount: 0, error: '实时云端尚未连接，请先连接云端' }
+    }
+
+    return await withWriteLock(existing.doc.worktreePath, async () => {
+      let absorbedCount = 0
+
+      if (hunkId && !allUntouched) {
+        const hunk = existing.doc.hunks.find((h) => h.hunkId === hunkId)
+        if (!hunk) return { ok: false, absorbedCount: 0, error: `未找到改动块 ${hunkId}` }
+        const absLocal = path.join(existing.doc.worktreePath, hunk.file)
+        const cDoc = cloudDocs.get(hunk.file)
+        if (!cDoc) return { ok: false, absorbedCount: 0, error: `云端未找到文档 ${hunk.file}` }
+
+        if (!fs.existsSync(absLocal)) {
+          fs.mkdirSync(path.dirname(absLocal), { recursive: true })
+          fs.writeFileSync(absLocal, cDoc.text, 'utf8')
+          writeSyncedAnchorText(repoRoot, hunk.file, cDoc.text)
+          absorbedCount = 1
+        } else {
+          const curLocal = fs.readFileSync(absLocal, 'utf8')
+          const patched = applyHunkPatchesToText(curLocal, [
+            {
+              hunkId: hunk.hunkId,
+              expectedText: hunk.newText,
+              replacementText: hunk.oldText,
+              hintLine: hunk.newStart,
+              contextBefore: hunk.contextBefore,
+              contextAfter: hunk.contextAfter,
+              allowAnchoredFallback: true
+            }
+          ])
+          if (patched.applied.length > 0) {
+            fs.writeFileSync(absLocal, patched.nextContent, 'utf8')
+            const baseText = await ensureSyncedAnchorForFile({
+              repoRoot,
+              gitCwd: existing.doc.worktreePath,
+              baseCommit: existing.doc.baseCommit,
+              relFile: hunk.file,
+              cloudText: cDoc.text,
+              localText: patched.nextContent
+            })
+            const rec = reconcileThreeWayDocument({
+              baseText,
+              cloudText: cDoc.text,
+              localText: patched.nextContent,
+              autoAbsorbUntouched: false
+            })
+            writeSyncedAnchorText(repoRoot, hunk.file, rec.nextBaseText)
+            absorbedCount = 1
+          } else {
+            // Fallback to full untouched paragraph reconcile on that file
+            const baseText = await ensureSyncedAnchorForFile({
+              repoRoot,
+              gitCwd: existing.doc.worktreePath,
+              baseCommit: existing.doc.baseCommit,
+              relFile: hunk.file,
+              cloudText: cDoc.text,
+              localText: curLocal
+            })
+            const rec = reconcileThreeWayDocument({
+              baseText,
+              cloudText: cDoc.text,
+              localText: curLocal,
+              autoAbsorbUntouched: true
+            })
+            if (rec.localModified) {
+              fs.writeFileSync(absLocal, rec.nextLocalText, 'utf8')
+              writeSyncedAnchorText(repoRoot, hunk.file, rec.nextBaseText)
+              absorbedCount = Math.max(1, rec.absorbed.length)
+            }
+          }
+        }
+      } else {
+        for (const [relFile, cDoc] of cloudDocs.entries()) {
+          const absLocal = path.join(existing.doc.worktreePath, relFile)
+          if (!fs.existsSync(absLocal)) continue
+          const curLocal = fs.readFileSync(absLocal, 'utf8')
+          const baseText = await ensureSyncedAnchorForFile({
+            repoRoot,
+            gitCwd: existing.doc.worktreePath,
+            baseCommit: existing.doc.baseCommit,
+            relFile,
+            cloudText: cDoc.text,
+            localText: curLocal
+          })
+          const rec = reconcileThreeWayDocument({
+            baseText,
+            cloudText: cDoc.text,
+            localText: curLocal,
+            autoAbsorbUntouched: true
+          })
+          if (rec.localModified) {
+            fs.writeFileSync(absLocal, rec.nextLocalText, 'utf8')
+            writeSyncedAnchorText(repoRoot, relFile, rec.nextBaseText)
+            absorbedCount += Math.max(1, rec.absorbed.length)
+          }
+        }
+      }
+
+      const rebuilt = await buildReviewDocument(existing.doc.worktreePath, {
+        preserveExisting: true,
+        targetBranch: existing.doc.branch,
+        baseMode: existing.doc.baseMode,
+        customBaseRef: existing.doc.customBaseRef,
+        reviewFilePathOverride: existing.path
+      })
+      const cleanDoc = toCleanJson(rebuilt.document)
+      orca.panels.post('studio.sessionUpdated', {
+        worktreePath: cleanDoc.worktreePath,
+        document: cleanDoc
+      })
+      return toCleanJson({
+        ok: true,
+        absorbedCount,
+        summary: `已同步 ${absorbedCount} 处云端改动到本地工作稿`,
+        document: cleanDoc
+      })
+    })
+  })
+
+  orca.panels.handle(
+    'studio.pushHunksToCloud',
+    async ({ worktreePath, hunkIds = [], imageIds = [], conflictResolution }) => {
+      const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+      if (remoteEnv) {
+        return toCleanJson(
+          await relay.request(
+            remoteEnv,
+            'studio.pushHunksToCloud',
+            { worktreePath, hunkIds, imageIds, conflictResolution },
+            60_000
+          )
+        )
+      }
+
+      const existing = readSessionFile(worktreePath)
+      if (!existing) {
+        return {
+          ok: false,
+          pushedHunks: 0,
+          pushedImages: 0,
+          failed: [],
+          summary: '未找到审阅会话文件',
+          error: '未找到审阅会话文件，请先刷新'
+        }
+      }
+      if (existing.doc.isReadOnly) {
+        return {
+          ok: false,
+          pushedHunks: 0,
+          pushedImages: 0,
+          failed: [],
+          summary: '只读预览模式无法推送到云端',
+          error: '请先返回实时协作或切换到可编辑工作树'
+        }
+      }
+
+      // Conflict resolution: adopt cloud version locally (`use-cloud`)
+      if (conflictResolution === 'use-cloud' && hunkIds.length > 0) {
+        return await withWriteLock(existing.doc.worktreePath, async () => {
+          const repoRoot = existing.doc.repoRoot || existing.doc.worktreePath
+          let resolved = 0
+          const failed: { id: string; error: string }[] = []
+          for (const hid of hunkIds) {
+            const hunk = existing.doc.hunks.find((h) => h.hunkId === hid)
+            if (!hunk) {
+              failed.push({ id: hid, error: '未找到该改动块' })
+              continue
+            }
+            const absLocal = path.join(existing.doc.worktreePath, hunk.file)
+            if (!fs.existsSync(absLocal)) {
+              failed.push({ id: hid, error: `本地文件不存在：${hunk.file}` })
+              continue
+            }
+            const curLocal = fs.readFileSync(absLocal, 'utf8')
+            const patched = applyHunkPatchesToText(curLocal, [
+              {
+                hunkId: hunk.hunkId,
+                expectedText: hunk.newText,
+                replacementText: hunk.oldText,
+                hintLine: hunk.newStart,
+                contextBefore: hunk.contextBefore,
+                contextAfter: hunk.contextAfter,
+                allowAnchoredFallback: true
+              }
+            ])
+            if (patched.applied.length === 0) {
+              failed.push({ id: hid, error: patched.skipped[0]?.reason || '无法替换本地段落' })
+              continue
+            }
+            fs.writeFileSync(absLocal, patched.nextContent, 'utf8')
+            const cloudText = liveCollab.getCloudDocText(repoRoot, hunk.file) ?? patched.nextContent
+            const baseText = await ensureSyncedAnchorForFile({
+              repoRoot,
+              gitCwd: existing.doc.worktreePath,
+              baseCommit: existing.doc.baseCommit,
+              relFile: hunk.file,
+              cloudText,
+              localText: patched.nextContent
+            })
+            const rec = reconcileThreeWayDocument({
+              baseText,
+              cloudText,
+              localText: patched.nextContent,
+              autoAbsorbUntouched: false
+            })
+            writeSyncedAnchorText(repoRoot, hunk.file, rec.nextBaseText)
+            resolved += 1
+          }
+          const rebuilt = await buildReviewDocument(existing.doc.worktreePath, {
+            preserveExisting: true,
+            targetBranch: existing.doc.branch,
+            baseMode: existing.doc.baseMode,
+            customBaseRef: existing.doc.customBaseRef,
+            reviewFilePathOverride: existing.path
+          })
+          const cleanDoc = toCleanJson(rebuilt.document)
+          orca.panels.post('studio.sessionUpdated', {
+            worktreePath: cleanDoc.worktreePath,
+            document: cleanDoc
+          })
+          return toCleanJson({
+            ok: failed.length === 0 && resolved > 0,
+            pushedHunks: resolved,
+            pushedImages: 0,
+            failed,
+            summary: `已采用 ${resolved} 处云端版本并更新本地工作稿`,
+            document: cleanDoc
+          })
+        })
+      }
+
+      const repoRoot = existing.doc.repoRoot || existing.doc.worktreePath
+      const { binding, platform } = await resolveProjectBinding(orca, repoRoot, existing.doc.paperSlug)
+      if (!binding) {
+        return {
+          ok: false,
+          pushedHunks: 0,
+          pushedImages: 0,
+          failed: [],
+          summary: '尚未绑定云端项目链接',
+          error: '请先在云端同步设置中绑定 Overleaf 项目链接与 Cookie。'
+        }
+      }
+      const { cookie, error: cookieErr } = await resolveActiveCookie(orca, platform)
+      if (!cookie) {
+        return {
+          ok: false,
+          pushedHunks: 0,
+          pushedImages: 0,
+          failed: [],
+          summary: '缺少云端 Cookie 凭据',
+          error: cookieErr || '请先在云端同步设置中配置有效 Cookie。'
+        }
+      }
+
+      // Ensure live Socket.IO session is connected for surgical OT push
+      if (hunkIds.length > 0 && !liveCollab.getState(repoRoot)?.connected) {
+        liveDisabledRepos.delete(canonicalPath(repoRoot))
+        liveCollab.ensureStarted({
+          repoRoot,
+          baseUrl: binding.baseUrl,
+          projectId: binding.projectId,
+          projectUrl: binding.projectUrl,
+          platformLabel: binding.platformLabel,
+          cookie
+        })
+        const deadline = Date.now() + 12_000
+        while (Date.now() < deadline) {
+          const st = liveCollab.getState(repoRoot)
+          if (!st || st.connected || (!st.connecting && st.error)) break
+          await new Promise((r) => setTimeout(r, 120))
+        }
+      }
+
+      return await withWriteLock(existing.doc.worktreePath, async () => {
+        let pushedHunks = 0
+        let pushedImages = 0
+        const failed: { id: string; error: string }[] = []
+
+        // Sort selected hunks bottom-to-top per file so earlier line numbers stay invariant
+        const targetHunks = hunkIds
+          .map((id) => existing.doc.hunks.find((h) => h.hunkId === id))
+          .filter((h): h is ReviewHunk => Boolean(h))
+          .sort((a, b) => (a.file === b.file ? b.oldStart - a.oldStart : a.file.localeCompare(b.file)))
+
+        for (const hunk of targetHunks) {
+          const res = await liveCollab.pushSingleHunk({
+            repoRoot,
+            file: hunk.file,
+            oldText: hunk.oldText,
+            newText: hunk.newText,
+            contextBefore: hunk.contextBefore,
+            contextAfter: hunk.contextAfter,
+            oldStart: hunk.oldStart
+          })
+          if (!res.ok) {
+            failed.push({ id: hunk.hunkId, error: res.error || '单条 OT 推送失败' })
+            continue
+          }
+          pushedHunks += 1
+          hunk.status = 'accepted'
+          hunk.acceptedText = hunk.newText
+          hunk.acceptedAt = Date.now()
+
+          // Advance 3-way anchor ONLY for this pushed hunk so unpushed sibling hunks stay pending
+          const absLocal = path.join(existing.doc.worktreePath, hunk.file)
+          const curLocal = fs.existsSync(absLocal) ? fs.readFileSync(absLocal, 'utf8') : hunk.newText
+          const curCloud = res.cloudText ?? liveCollab.getCloudDocText(repoRoot, hunk.file) ?? curLocal
+          const prevAnchor = await ensureSyncedAnchorForFile({
+            repoRoot,
+            gitCwd: existing.doc.worktreePath,
+            baseCommit: existing.doc.baseCommit,
+            relFile: hunk.file,
+            cloudText: curCloud,
+            localText: curLocal
+          })
+          const patchedAnchorRes = applyHunkPatchesToText(prevAnchor, [
+            {
+              hunkId: hunk.hunkId,
+              expectedText: hunk.oldText,
+              replacementText: hunk.newText,
+              hintLine: hunk.oldStart,
+              contextBefore: hunk.contextBefore,
+              contextAfter: hunk.contextAfter,
+              allowAnchoredFallback: true
+            }
+          ])
+          const intermediateAnchor =
+            patchedAnchorRes.applied.length > 0 ? patchedAnchorRes.nextContent : prevAnchor
+          const rec = reconcileThreeWayDocument({
+            baseText: intermediateAnchor,
+            cloudText: curCloud,
+            localText: curLocal,
+            autoAbsorbUntouched: false
+          })
+          writeSyncedAnchorText(repoRoot, hunk.file, rec.nextBaseText)
+        }
+
+        if (imageIds.length > 0) {
+          const targetImgs = imageIds
+            .map((id) => (existing.doc.imageChanges ?? []).find((im) => im.imageId === id))
+            .filter((im): im is ReviewImageChange => Boolean(im))
+          if (targetImgs.length > 0) {
+            const imgPush = await executeRemoteSyncPush({
+              orca,
+              doc: existing.doc,
+              selectedFiles: targetImgs.map((im) => im.file),
+              allowDelete: true
+            })
+            const failedFileSet = new Set(imgPush.failedFiles.map((f) => f.file))
+            for (const im of targetImgs) {
+              if (failedFileSet.has(im.file)) {
+                const f = imgPush.failedFiles.find((x) => x.file === im.file)
+                failed.push({ id: im.imageId, error: f?.error || imgPush.error || '图片上传失败' })
+              } else if (imgPush.ok || imgPush.pushedCount > 0) {
+                im.status = 'accepted'
+                pushedImages += 1
+              } else {
+                failed.push({ id: im.imageId, error: imgPush.error || '图片上传失败' })
+              }
+            }
+          }
+        }
+
+        writeReviewFileAtomic(existing.path, existing.doc)
+        const rebuilt = await buildReviewDocument(existing.doc.worktreePath, {
+          preserveExisting: true,
+          targetBranch: existing.doc.branch,
+          baseMode: existing.doc.baseMode,
+          customBaseRef: existing.doc.customBaseRef,
+          reviewFilePathOverride: existing.path
+        })
+        const cleanDoc = toCleanJson(rebuilt.document)
+        orca.panels.post('studio.sessionUpdated', {
+          worktreePath: cleanDoc.worktreePath,
+          document: cleanDoc
+        })
+
+        const parts: string[] = []
+        if (pushedHunks > 0) parts.push(`已实时推送 ${pushedHunks} 处改动到云端`)
+        if (pushedImages > 0) parts.push(`已上传 ${pushedImages} 张图表`)
+        if (failed.length > 0) parts.push(`${failed.length} 项未成功（${failed[0].error}）`)
+
+        return toCleanJson({
+          ok: failed.length === 0 && pushedHunks + pushedImages > 0,
+          pushedHunks,
+          pushedImages,
+          failed,
+          summary: parts.join('，') || '没有可推送的改动项',
+          ...(failed.length > 0 ? { error: failed[0].error } : {}),
+          document: cleanDoc
+        })
+      })
+    }
+  )
+
+  orca.panels.handle('studio.getFullManuscriptCompare', async ({ worktreePath, file }) => {
+    const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+    if (remoteEnv) {
+      return toCleanJson(
+        await relay.request(remoteEnv, 'studio.getFullManuscriptCompare', { worktreePath, file }, 30_000)
+      )
+    }
+
+    const existing =
+      readSessionFile(worktreePath) ?? (await buildReviewDocument(worktreePath, true).then((r) => ({ path: r.reviewFilePath, doc: r.document })))
+    const doc = existing.doc
+    const repoRoot = doc.repoRoot || doc.worktreePath
+    const cloudDocs = liveCollab.getAllCloudDocs(repoRoot)
+    const liveState = liveCollab.getState(repoRoot)
+
+    const fileSet = new Set<string>()
+    if (doc.mainTex) fileSet.add(doc.mainTex)
+    if (cloudDocs) {
+      for (const f of cloudDocs.keys()) fileSet.add(f)
+    }
+    for (const h of doc.hunks) fileSet.add(h.file)
+    const availableFiles = [...fileSet]
+    const targetFile = file && fileSet.has(file) ? file : (doc.mainTex || availableFiles[0] || 'main.tex')
+
+    const isLive = Boolean(
+      doc.isLiveCloudBaseline &&
+        !doc.isReadOnly &&
+        !doc.customTargetRef &&
+        cloudDocs &&
+        cloudDocs.has(targetFile)
+    )
+
+    let leftText = ''
+    let rightText = ''
+    let leftTitle = ''
+    let rightTitle = ''
+
+    if (isLive && cloudDocs) {
+      leftText = cloudDocs.get(targetFile)?.text ?? ''
+      const absLocal = path.join(doc.worktreePath, targetFile)
+      rightText = fs.existsSync(absLocal) ? fs.readFileSync(absLocal, 'utf8') : ''
+      leftTitle = `🟢 云端实时原稿 (${doc.remoteBinding?.platformLabel || 'Overleaf'})`
+      rightTitle = `✍️ 本地工作稿 (${doc.branch})`
+    } else {
+      leftText = await runGit(doc.worktreePath, ['show', `${doc.baseCommit}:${targetFile}`]).catch(() => '')
+      if (doc.customTargetRef || doc.isReadOnly) {
+        const tRef = doc.targetRef || doc.customTargetRef || doc.branch
+        rightText = await runGit(doc.worktreePath, ['show', `${tRef}:${targetFile}`]).catch(() => '')
+      } else {
+        const absLocal = path.join(doc.worktreePath, targetFile)
+        rightText = fs.existsSync(absLocal) ? fs.readFileSync(absLocal, 'utf8') : ''
+      }
+      leftTitle = `基准：${doc.baseLabel || doc.baseCommit.slice(0, 7)}`
+      rightTitle = doc.targetLabel ? `对比：${doc.targetLabel}` : `工作稿：${doc.branch}`
+    }
+
+    return toCleanJson({
+      ok: true,
+      file: targetFile,
+      availableFiles,
+      leftTitle,
+      rightTitle,
+      isLiveCloud: isLive,
+      isReadOnly: Boolean(doc.isReadOnly),
+      leftText,
+      rightText,
+      collaborators: liveState?.collaborators ?? [],
+      recentCloudEdits: (liveState?.recentCloudEdits ?? []).filter((e) => e.file === targetFile)
+    } satisfies FullManuscriptComparePayload)
+  })
+
+  orca.panels.handle('studio.updateLocalCursor', async ({ worktreePath, file, row, column }) => {
+    const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+    if (remoteEnv) {
+      return toCleanJson(
+        await relay.request(remoteEnv, 'studio.updateLocalCursor', { worktreePath, file, row, column }, 8_000)
+      )
+    }
+    const existing = readSessionFile(worktreePath)
+    const repoRoot = existing?.doc.repoRoot || path.resolve(worktreePath)
+    liveCollab.updateLocalCursor({ repoRoot, file, row, column })
+    return { ok: true }
+  })
+
   orca.commands.register('latex-revise-studio.openReview', async () => {
     const worktrees = await discoverWorktrees()
     if (worktrees.length === 0) {
@@ -4054,13 +5101,19 @@ export function deactivate(): void {
     }
   }
   activeFsWatchers.clear()
+  for (const t of liveAutoAbsorbTimers.values()) clearTimeout(t)
+  liveAutoAbsorbTimers.clear()
   for (const t of activeDebounceTimers) clearTimeout(t)
   activeDebounceTimers.clear()
   for (const t of activeRemoteTimers) clearInterval(t)
   activeRemoteTimers.clear()
+  activeLiveCollab?.stopAll()
+  activeLiveCollab = null
+  activeWorktreeByRepo.clear()
   activeScheduler?.dispose()
   activeScheduler = null
   activePdfBridge?.clear()
   activePdfBridge = null
   activeStorageApi = null
+  activeOrcaApi = null
 }
