@@ -356,6 +356,36 @@ export type RemoteSyncFileAction = {
   sizeBytes?: number
 }
 
+export type RemoteMirrorStatus = {
+  /** Read-only Git ref storing the latest pulled online mirror (never mutates main) */
+  ref: string
+  commit: string
+  shortCommit: string
+  /** Ancestor commit against which incoming online edits are diffed */
+  baseCommit: string
+  syncedAt?: string
+  summary?: string
+  /** True when the online mirror has manuscript changes not yet integrated into this branch/worktree */
+  hasUpdates: boolean
+  /** Manuscript files that differ between the online mirror and this branch/worktree */
+  changedFiles: string[]
+}
+
+export type MergeOnlineUpdatesResult = {
+  ok: boolean
+  mergedCommit?: string
+  checkpoint?: BranchCheckpoint
+  snapshotId?: string
+  snapshot?: WorktreeSnapshot
+  hasConflicts?: boolean
+  conflictedFiles?: string[]
+  requiresCleanWorktree?: boolean
+  alreadyUpToDate?: boolean
+  summary?: string
+  document?: ReviewDocument
+  error?: string
+}
+
 export type RemoteSyncPreflightResult = {
   ok: boolean
   blocked: boolean
@@ -367,6 +397,9 @@ export type RemoteSyncPreflightResult = {
   pendingHunksCount: number
   pendingImagesCount: number
   actions: RemoteSyncFileAction[]
+  mirrorCommit?: string
+  mirrorRef?: string
+  mirrorBaseCommit?: string
   error?: string
 }
 
@@ -416,6 +449,12 @@ export type ReviewDocument = {
   repoRoot?: string
   defaultBranch?: string
   targetRef?: string
+  /** Optional explicit right-hand Git ref (tag/commit/mirror) for read-only A -> B stage comparison */
+  customTargetRef?: string
+  /** Human-readable label for `customTargetRef` */
+  targetLabel?: string
+  /** Underlying writable worktree path of `branch`, preserved while inspecting a read-only stage */
+  liveWorktreePath?: string
   isReadOnly?: boolean
   baseMode?: BaseRefMode
   baseLabel?: string
@@ -423,6 +462,8 @@ export type ReviewDocument = {
   availableBranches?: PaperBranchInfo[]
   otherFiles?: OtherFileChange[]
   worktreeFingerprint?: string
+  /** Read-only online mirror status (detects incoming online edits without mutating main) */
+  remoteMirror?: RemoteMirrorStatus | null
   /** Manual PDF ownership & staleness tracking */
   pdfBuiltForBranch?: string | null
   pdfBuiltForBase?: string | null

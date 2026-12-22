@@ -31,12 +31,14 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 
@@ -313,13 +315,24 @@ def _extract_zip_safely(zip_bytes: bytes, target_dir: Path) -> list[str]:
     return written
 
 
-def _run_git(cwd: str, args: list[str], check: bool = True) -> subprocess.CompletedProcess:
+def _run_git(
+    cwd: str,
+    args: list[str],
+    check: bool = True,
+    env_extra: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"):
+        env.pop(k, None)
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
         ["git", "-C", cwd, *args],
         capture_output=True,
         text=True,
         check=check,
         timeout=30,
+        env=env,
     )
 
 
@@ -327,54 +340,122 @@ def _detect_source_subdir(repo_root: Path) -> bool:
     return (repo_root / "source").is_dir()
 
 
+REMOTE_MIRROR_REF = "refs/revise-studio/remote-sync"
+
+
+def _resolve_mirror_parent(repo_root: Path, default_branch: str) -> tuple[str | None, str | None]:
+    """Return (parent_sha, mirror_branch_ref_to_keep_in_sync) without touching `main`."""
+    candidates: list[tuple[int, str, str]] = []
+    for ref in (REMOTE_MIRROR_REF, "refs/heads/overleaf/live"):
+        res = _run_git(str(repo_root), ["log", "-1", "--format=%ct %H", ref], check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            parts = res.stdout.strip().split()
+            if len(parts) == 2 and parts[0].isdigit():
+                candidates.append((int(parts[0]), ref, parts[1]))
+    if candidates:
+        candidates.sort(key=lambda x: (x[0], 1 if x[1] == REMOTE_MIRROR_REF else 0), reverse=True)
+        _, best_ref, best_sha = candidates[0]
+        live_branch_sync = "refs/heads/overleaf/live" if best_ref == "refs/heads/overleaf/live" else None
+        return best_sha, live_branch_sync
+
+    def_res = _run_git(str(repo_root), ["rev-parse", "--verify", f"refs/heads/{default_branch}^{{commit}}"], check=False)
+    if def_res.returncode == 0 and def_res.stdout.strip():
+        return def_res.stdout.strip(), None
+    return None, None
+
+
 def cmd_pull_check(req: dict) -> dict:
+    """Pull remote ZIP + threads into read-only `refs/revise-studio/remote-sync` via Git plumbing.
+
+    Never modifies `main` or its checked-out working tree, so pulls are safe even when
+    `main` has local edits or another branch is checked out.
+    """
     base_url = str(req["baseUrl"])
     project_id = str(req["projectId"])
     cookie = str(req["cookie"])
     repo_root = Path(req["repoRoot"])
     default_branch = str(req.get("defaultBranch") or "main")
 
-    # Refuse to touch main checkout if it has uncommitted edits
-    dirty = _run_git(str(repo_root), ["status", "--porcelain"]).stdout.strip()
-    if dirty:
-        return {
-            "ok": False,
-            "error": "本地主仓存在未提交修改，无法安全执行线上只读拉取，请先清理或提交主仓改动。",
-        }
-    cur_branch = _run_git(str(repo_root), ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
-    if cur_branch != default_branch:
-        return {
-            "ok": False,
-            "error": f"主仓当前检出在 {cur_branch} 而非 {default_branch}，请切回 {default_branch} 后再同步。",
-        }
-
     client = OverleafHttpClient(base_url, cookie)
     zip_bytes = client.fetch_project_zip(project_id)
     threads = client.fetch_threads(project_id)
 
+    parent_sha, sync_live_branch = _resolve_mirror_parent(repo_root, default_branch)
+    git_dir_res = _run_git(str(repo_root), ["rev-parse", "--absolute-git-dir"], check=True)
+    git_dir = git_dir_res.stdout.strip()
     use_source_dir = _detect_source_subdir(repo_root)
-    if use_source_dir:
-        _extract_zip_safely(zip_bytes, repo_root / "source")
-    else:
-        # Preserve .git and review_history when flat layout
-        tmp_extract = repo_root / ".lrs_pull_tmp"
-        try:
-            rels = _extract_zip_safely(zip_bytes, tmp_extract)
-            for item in list(repo_root.iterdir()):
-                if item.name in (".git", "review_history", ".lrs_pull_tmp") or item.name.endswith(".revise-review.json"):
-                    continue
-                if item.is_dir():
-                    shutil.rmtree(item)
-                else:
-                    item.unlink()
-            for rel in rels:
-                src = tmp_extract / rel
-                dst = repo_root / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(src), str(dst))
-        finally:
-            if tmp_extract.exists():
-                shutil.rmtree(tmp_extract, ignore_errors=True)
+
+    stage_root = Path(tempfile.mkdtemp(prefix="lrs-remote-mirror-"))
+    idx_fd, idx_path = tempfile.mkstemp(prefix="lrs-remote-idx-")
+    os.close(idx_fd)
+    os.unlink(idx_path)
+
+    committed = False
+    mirror_sha = parent_sha or ""
+    try:
+        # Preserve non-manuscript repo metadata (.gitignore, review_history) from parent mirror commit
+        # so diffs against local branches stay clean and never show spurious deletions.
+        if parent_sha:
+            for keep_name in (".gitignore",):
+                blob = _run_git(str(repo_root), ["show", f"{parent_sha}:{keep_name}"], check=False)
+                if blob.returncode == 0:
+                    (stage_root / keep_name).write_text(blob.stdout, encoding="utf-8")
+            rh_list = _run_git(str(repo_root), ["ls-tree", "-r", "--name-only", parent_sha, "review_history"], check=False)
+            if rh_list.returncode == 0:
+                for rel_rh in (ln.strip() for ln in rh_list.stdout.splitlines() if ln.strip()):
+                    raw_blob = subprocess.run(
+                        ["git", "-C", str(repo_root), "show", f"{parent_sha}:{rel_rh}"],
+                        capture_output=True,
+                        check=False,
+                        timeout=15,
+                    )
+                    if raw_blob.returncode == 0:
+                        dest = stage_root / rel_rh
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(raw_blob.stdout)
+
+        if use_source_dir:
+            _extract_zip_safely(zip_bytes, stage_root / "source")
+        else:
+            _extract_zip_safely(zip_bytes, stage_root)
+
+        plumb_env = {
+            "GIT_DIR": git_dir,
+            "GIT_WORK_TREE": str(stage_root),
+            "GIT_INDEX_FILE": idx_path,
+        }
+        _run_git(str(repo_root), ["add", "-A"], env_extra=plumb_env)
+        tree_sha = _run_git(str(repo_root), ["write-tree"], env_extra=plumb_env).stdout.strip()
+
+        parent_tree = ""
+        if parent_sha:
+            pt_res = _run_git(str(repo_root), ["rev-parse", f"{parent_sha}^{{tree}}"], check=False)
+            if pt_res.returncode == 0:
+                parent_tree = pt_res.stdout.strip()
+
+        if tree_sha != parent_tree or not parent_sha:
+            now_label = datetime.now().strftime("%Y-%m-%d %H:%M")
+            commit_args = ["commit-tree", tree_sha, "-m", f"Online sync {now_label} ({project_id[:8]})"]
+            if parent_sha:
+                commit_args.extend(["-p", parent_sha])
+            commit_env = dict(plumb_env)
+            commit_env.setdefault("GIT_AUTHOR_NAME", "Online Sync Mirror")
+            commit_env.setdefault("GIT_AUTHOR_EMAIL", "online-sync@local")
+            commit_env.setdefault("GIT_COMMITTER_NAME", "Online Sync Mirror")
+            commit_env.setdefault("GIT_COMMITTER_EMAIL", "online-sync@local")
+            mirror_sha = _run_git(str(repo_root), commit_args, env_extra=commit_env).stdout.strip()
+            committed = True
+        else:
+            mirror_sha = parent_sha
+
+        if mirror_sha:
+            _run_git(str(repo_root), ["update-ref", REMOTE_MIRROR_REF, mirror_sha])
+            if sync_live_branch and committed:
+                _run_git(str(repo_root), ["update-ref", sync_live_branch, mirror_sha], check=False)
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
+        if os.path.exists(idx_path):
+            os.unlink(idx_path)
 
     if threads is not None:
         comments_cache = str(req.get("commentsCachePath") or "").strip()
@@ -402,15 +483,12 @@ def cmd_pull_check(req: dict) -> dict:
                 merged[tid] = entry
         existing_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    _run_git(str(repo_root), ["add", "-A"])
-    # Never commit studio session files
-    _run_git(str(repo_root), ["reset", "-q", "--", "*.revise-review.json"], check=False)
-    diff_rc = _run_git(str(repo_root), ["diff", "--cached", "--quiet"], check=False).returncode
-    committed = False
-    if diff_rc != 0:
-        _run_git(str(repo_root), ["commit", "-q", "-m", f"Overleaf pre-push pull sync ({project_id[:8]})"])
-        committed = True
-    return {"ok": True, "committed": committed}
+    return {
+        "ok": True,
+        "committed": committed,
+        "mirrorCommit": mirror_sha,
+        "mirrorRef": REMOTE_MIRROR_REF,
+    }
 
 
 def _walk_root_folder(folder: dict) -> tuple[dict[str, str], dict[str, tuple[str, str]], str]:

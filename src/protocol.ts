@@ -14,6 +14,7 @@ import type {
   LatexEngineSetting,
   NonGitFolderHint,
   PaperRepoSummary,
+  MergeOnlineUpdatesResult,
   PdfChunkResult,
   PdfInfoResult,
   PdfPageResult,
@@ -21,6 +22,7 @@ import type {
   PlatformCredentialConfig,
   PlatformKind,
   RefinementJob,
+  RemoteMirrorStatus,
   RemoteProjectBinding,
   RemoteSyncPreflightResult,
   RemoteSyncPushResult,
@@ -118,6 +120,7 @@ declare module 'orca' {
         targetBranch?: string
         baseMode?: BaseRefMode
         customBaseRef?: string
+        customTargetRef?: string | null
       }
       output: {
         opened: boolean
@@ -134,6 +137,7 @@ declare module 'orca' {
         targetWorktreePath?: string | null
         baseMode?: BaseRefMode
         customBaseRef?: string
+        customTargetRef?: string | null
       }
       output: {
         ok: boolean
@@ -167,6 +171,7 @@ declare module 'orca' {
         targetBranch?: string
         baseMode?: BaseRefMode
         customBaseRef?: string
+        customTargetRef?: string | null
       }
       output: {
         document: ReviewDocument
@@ -387,6 +392,26 @@ declare module 'orca' {
     'studio.remoteSyncPreflight': {
       input: { worktreePath: string }
       output: RemoteSyncPreflightResult
+    }
+    'studio.checkOnlineUpdates': {
+      input: { worktreePath: string }
+      output: {
+        ok: boolean
+        pulledFresh: boolean
+        remoteMirror: RemoteMirrorStatus | null
+        newCommentsCount: number
+        document?: ReviewDocument
+        summary?: string
+        error?: string
+      }
+    }
+    'studio.mergeOnlineUpdates': {
+      input: {
+        worktreePath: string
+        allowConflictMarkers?: boolean
+        switchBaseToCheckpoint?: boolean
+      }
+      output: MergeOnlineUpdatesResult
     }
     'studio.remoteSyncPush': {
       input: {

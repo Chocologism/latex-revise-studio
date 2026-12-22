@@ -129,12 +129,30 @@ async function loadBaseCommitComments(
   }
 }
 
+async function loadMirrorComments(
+  repoRoot: string | undefined,
+  worktreePath: string
+): Promise<Record<string, RawThread> | null> {
+  const cwd = repoRoot || worktreePath
+  for (const ref of ['refs/revise-studio/remote-sync', 'refs/heads/overleaf/live']) {
+    try {
+      const raw = await git(cwd, ['show', `${ref}:review_history/comments.json`])
+      const parsed = JSON.parse(raw) as Record<string, RawThread>
+      if (parsed && typeof parsed === 'object') return parsed
+    } catch {
+      // try next mirror ref
+    }
+  }
+  return null
+}
+
 export async function loadReviewComments(
   doc: ReviewDocument
 ): Promise<{ sourcePath: string | null; comments: ReviewComment[] }> {
-  const [sourcePath, baseRaw] = await Promise.all([
+  const [sourcePath, baseRaw, mirrorRaw] = await Promise.all([
     findCommentsFile(doc.worktreePath, doc.repoRoot),
-    loadBaseCommitComments(doc.worktreePath, doc.baseCommit)
+    loadBaseCommitComments(doc.worktreePath, doc.baseCommit),
+    loadMirrorComments(doc.repoRoot, doc.worktreePath)
   ])
   let latestRaw: Record<string, RawThread> | null = null
   if (sourcePath) {
@@ -143,6 +161,9 @@ export async function loadReviewComments(
     } catch {
       latestRaw = null
     }
+  }
+  if (!latestRaw && mirrorRaw) {
+    latestRaw = mirrorRaw
   }
   if (!latestRaw && !baseRaw) return { sourcePath, comments: [] }
 

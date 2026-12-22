@@ -52,10 +52,13 @@ import {
   unrevertImageInWorktree
 } from './lib/image-diff'
 import {
+  checkOnlineUpdates,
   commitWorktreeChanges,
+  detectRemoteMirrorStatus,
   executeRemoteSyncPush,
   loadPlatformConfigs,
   mergeBranchIntoDefault,
+  mergeOnlineUpdatesIntoWorktree,
   resolveProjectBinding,
   runRemoteSyncPreflight,
   savePlatformConfig,
@@ -541,8 +544,17 @@ type BuildReviewOptions = {
   targetBranch?: string
   baseMode?: BaseRefMode
   customBaseRef?: string
+  customTargetRef?: string | null
   reviewFilePathOverride?: string | null
   workspaceMap?: Map<string, string>
+}
+
+function formatShortMirrorTime(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
 async function buildReviewDocument(
@@ -581,6 +593,7 @@ async function buildReviewDocument(
     isReadOnly = false
   }
 
+  const liveWorktreePath = targetWorktreePath
   const gitCwd = targetWorktreePath ?? repoRoot
   const { paperSlug } = detectPaperInfo(gitCwd, repoRoot)
   touchRepoCacheMeta(repoRoot)
@@ -593,6 +606,53 @@ async function buildReviewDocument(
     gitCwd
   )
 
+  const checkpoints = await listBranchCheckpoints(gitCwd, targetBranch || defaultBranch)
+
+  // Always check read-only online mirror status against the real branch worktree
+  const remoteMirror = await detectRemoteMirrorStatus({
+    storage: activeStorageApi,
+    repoRoot,
+    worktreePath: gitCwd,
+    targetRef: isReadOnly ? targetBranch : 'HEAD',
+    mainTex,
+    isReadOnly
+  }).catch(() => null)
+
+  // Optional explicit right-hand Git ref (tag / commit / online mirror) for read-only A -> B history review
+  const customTargetRef =
+    typeof opts.customTargetRef === 'string' && opts.customTargetRef.trim()
+      ? opts.customTargetRef.trim()
+      : undefined
+  let resolvedTargetSha: string | null = null
+  let targetLabel: string | undefined
+  if (customTargetRef) {
+    try {
+      resolvedTargetSha = (
+        await runGit(gitCwd, ['rev-parse', '--verify', `${customTargetRef}^{commit}`])
+      ).trim()
+    } catch {
+      throw new Error(`无法解析目标版本：${customTargetRef}`)
+    }
+    isReadOnly = true
+    const matchedCp = checkpoints.find(
+      (c) => c.tag === customTargetRef || c.commit === resolvedTargetSha
+    )
+    if (matchedCp) {
+      targetLabel = `#${matchedCp.passNumber} · ${matchedCp.label}`
+    } else if (
+      remoteMirror &&
+      (customTargetRef === remoteMirror.ref || resolvedTargetSha === remoteMirror.commit)
+    ) {
+      const stamp = formatShortMirrorTime(remoteMirror.syncedAt)
+      targetLabel = stamp ? `线上版 (${stamp})` : `线上版 (${remoteMirror.shortCommit})`
+    } else {
+      const cleanRef = customTargetRef.replace(/^refs\/(heads|tags)\//, '')
+      targetLabel = `${cleanRef} (${resolvedTargetSha.slice(0, 7)})`
+    }
+  }
+
+  const effectiveTargetRef = resolvedTargetSha ?? (isReadOnly ? targetBranch : 'HEAD')
+
   // Check cached compiled PDFs for this exact repo + branch
   const branchOutDir = getBranchOutputDir(repoRoot, targetBranch)
   const cachedCleanPdf = path.join(branchOutDir, `${branchTag}_clean.pdf`)
@@ -603,7 +663,9 @@ async function buildReviewDocument(
   const round = changelogSource.loadedFiles.length > 0 ? parsed.round : branchTag
 
   const defaultReviewPath = getReviewFilePath(repoRoot, targetBranch, { isReadOnly })
-  const reviewFilePath = opts.reviewFilePathOverride || defaultReviewPath
+  // CRITICAL: Never overwrite the live writable session JSON when inspecting a read-only A -> B historical target
+  const reviewFilePath =
+    customTargetRef ? defaultReviewPath : opts.reviewFilePathOverride || defaultReviewPath
 
   let existing = preserveExisting ? readExistingReviewFile(gitCwd, reviewFilePath) : null
   if (preserveExisting && !isReadOnly) {
@@ -620,6 +682,7 @@ async function buildReviewDocument(
   }
   const sameComparisonTarget = Boolean(
     existing &&
+      !customTargetRef &&
       existing.doc.branch === targetBranch &&
       Boolean(existing.doc.isReadOnly) === isReadOnly
   )
@@ -635,23 +698,40 @@ async function buildReviewDocument(
 
   let headCommit = ''
   try {
-    headCommit = (await runGit(gitCwd, ['rev-parse', '--short', isReadOnly ? targetBranch : 'HEAD'])).trim()
+    headCommit = resolvedTargetSha
+      ? resolvedTargetSha.slice(0, 7)
+      : (await runGit(gitCwd, ['rev-parse', '--short', isReadOnly ? targetBranch : 'HEAD'])).trim()
   } catch {
     headCommit = ''
   }
 
-  const checkpoints = await listBranchCheckpoints(gitCwd, targetBranch || defaultBranch)
-
   const resolvedBase = await resolveBaseCommit({
     cwd: gitCwd,
     defaultBranch,
-    targetRef: isReadOnly ? targetBranch : 'HEAD',
+    targetRef: effectiveTargetRef,
     baseMode: desiredBaseMode,
     customBaseRef: desiredCustomBase,
     changelogBaseCommit: parsed.baseCommit,
     latestCheckpoint: checkpoints[0] ?? null
   })
   const baseCommit = resolvedBase.baseCommit
+  let friendlyBaseLabel = resolvedBase.baseLabel
+  if (resolvedBase.baseMode === 'custom') {
+    const matchedBaseCp = checkpoints.find(
+      (c) => (desiredCustomBase && c.tag === desiredCustomBase) || c.commit === baseCommit
+    )
+    if (matchedBaseCp) {
+      friendlyBaseLabel = `#${matchedBaseCp.passNumber} · ${matchedBaseCp.label} (${baseCommit.slice(0, 7)})`
+    } else if (
+      remoteMirror &&
+      ((desiredCustomBase && desiredCustomBase === remoteMirror.ref) || baseCommit === remoteMirror.commit)
+    ) {
+      const stamp = formatShortMirrorTime(remoteMirror.syncedAt)
+      friendlyBaseLabel = stamp
+        ? `线上版 (${stamp} · ${baseCommit.slice(0, 7)})`
+        : `线上版 (${baseCommit.slice(0, 7)})`
+    }
+  }
   const sameBaseAsPrev = Boolean(existing && sameComparisonTarget && existing.doc.baseCommit === baseCommit)
 
   // Snapshot all existing hunks/images into the durable branch ledger BEFORE rebuilding
@@ -727,7 +807,7 @@ async function buildReviewDocument(
   const collected = await collectAllChanges({
     cwd: gitCwd,
     baseCommit,
-    targetRef: isReadOnly ? targetBranch : 'HEAD',
+    targetRef: effectiveTargetRef,
     isReadOnly,
     mainTex,
     previousImages: prevImageMap,
@@ -745,7 +825,7 @@ async function buildReviewDocument(
   const provenance = await collectProvenanceForDiff({
     cwd: gitCwd,
     baseCommit,
-    targetRef: isReadOnly ? targetBranch : 'HEAD',
+    targetRef: effectiveTargetRef,
     isReadOnly,
     hunks: metaHunks,
     images: metaImages,
@@ -760,7 +840,7 @@ async function buildReviewDocument(
   const worktreeFingerprint = await computeWorktreeFingerprint({
     cwd: gitCwd,
     baseCommit,
-    targetRef: isReadOnly ? targetBranch : 'HEAD',
+    targetRef: effectiveTargetRef,
     isReadOnly,
     mainTex
   })
@@ -807,10 +887,13 @@ async function buildReviewDocument(
     worktreePath: gitCwd,
     repoRoot,
     defaultBranch,
-    targetRef: targetBranch,
+    targetRef: resolvedTargetSha ?? targetBranch,
+    ...(customTargetRef ? { customTargetRef } : {}),
+    ...(targetLabel ? { targetLabel } : {}),
+    ...(liveWorktreePath ? { liveWorktreePath } : {}),
     isReadOnly,
     baseMode: resolvedBase.baseMode,
-    baseLabel: resolvedBase.baseLabel,
+    baseLabel: friendlyBaseLabel,
     ...(desiredCustomBase ? { customBaseRef: desiredCustomBase } : {}),
     availableBranches: repoInfo.branches,
     revisionsDir: '',
@@ -843,6 +926,7 @@ async function buildReviewDocument(
     recentSnapshots: sameComparisonTarget ? existing?.doc.recentSnapshots : undefined,
     checkpoints,
     remoteBinding: existing?.doc.remoteBinding,
+    remoteMirror,
     ...(carriedHunkLedger ? { savedHunkStates: carriedHunkLedger } : {}),
     ...(carriedImageLedger ? { savedImageStates: carriedImageLedger } : {})
   }
@@ -1825,7 +1909,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
 
-  orca.panels.handle('studio.openReview', async ({ worktreePath, regenerate, targetBranch, baseMode, customBaseRef }) => {
+  orca.panels.handle('studio.openReview', async ({ worktreePath, regenerate, targetBranch, baseMode, customBaseRef, customTargetRef }) => {
     const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
     if (remoteEnv) {
       const refreshed = await relay.request<{ document: ReviewDocument; jobs: RefinementJob[] }>(
@@ -1836,7 +1920,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           preserveDecisions: !regenerate,
           ...(targetBranch ? { targetBranch } : {}),
           ...(baseMode ? { baseMode } : {}),
-          ...(customBaseRef ? { customBaseRef } : {})
+          ...(customBaseRef ? { customBaseRef } : {}),
+          ...(customTargetRef !== undefined ? { customTargetRef } : {})
         },
         30_000
       )
@@ -1863,9 +1948,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       preserveExisting: !regenerate,
       targetBranch,
       baseMode,
-      customBaseRef
+      customBaseRef,
+      customTargetRef
     })
-    activeReviewFiles.set(path.resolve(document.worktreePath), reviewFilePath)
+    if (!document.customTargetRef) {
+      activeReviewFiles.set(path.resolve(document.worktreePath), reviewFilePath)
+    }
     const cleanDoc = toCleanJson(document)
     const opened = await openInWideEditor(document.worktreePath, reviewFilePath)
     orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
@@ -1874,7 +1962,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle(
     'studio.switchComparison',
-    async ({ worktreePath, reviewFilePath, targetBranch, targetWorktreePath, baseMode, customBaseRef }) => {
+    async ({ worktreePath, reviewFilePath, targetBranch, targetWorktreePath, baseMode, customBaseRef, customTargetRef }) => {
       const remoteEnv = await relay.resolveRemoteEnvForPath(targetWorktreePath || worktreePath)
       if (remoteEnv) {
         const res = await relay.request<{
@@ -1885,7 +1973,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }>(
           remoteEnv,
           'studio.switchComparison',
-          { worktreePath, reviewFilePath, targetBranch, targetWorktreePath, baseMode, customBaseRef },
+          { worktreePath, reviewFilePath, targetBranch, targetWorktreePath, baseMode, customBaseRef, customTargetRef },
           30_000
         )
         if (res.document) {
@@ -1904,17 +1992,22 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       try {
         const sourcePath = targetWorktreePath || worktreePath
+        const hasCustomTarget = typeof customTargetRef === 'string' && Boolean(customTargetRef.trim())
         const { reviewFilePath: nextPath, document } = await buildReviewDocument(sourcePath, {
           preserveExisting: true,
           targetBranch,
           baseMode,
           customBaseRef,
+          customTargetRef,
           reviewFilePathOverride:
-            !targetWorktreePath || path.resolve(targetWorktreePath) === path.resolve(worktreePath)
+            !hasCustomTarget &&
+            (!targetWorktreePath || path.resolve(targetWorktreePath) === path.resolve(worktreePath))
               ? reviewFilePath
               : undefined
         })
-        activeReviewFiles.set(path.resolve(document.worktreePath), nextPath)
+        if (!hasCustomTarget) {
+          activeReviewFiles.set(path.resolve(document.worktreePath), nextPath)
+        }
         const cleanDoc = toCleanJson(document)
         orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
         return toCleanJson({ ok: true, document: cleanDoc, reviewFilePath: nextPath })
@@ -1989,13 +2082,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true }
   })
 
-  orca.panels.handle('studio.refreshSession', async ({ worktreePath, preserveDecisions = true, targetBranch, baseMode, customBaseRef }) => {
+  orca.panels.handle('studio.refreshSession', async ({ worktreePath, preserveDecisions = true, targetBranch, baseMode, customBaseRef, customTargetRef }) => {
     const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
     if (remoteEnv) {
       const res = await relay.request<{ document: ReviewDocument; jobs: RefinementJob[] }>(
         remoteEnv,
         'studio.refreshSession',
-        { worktreePath, preserveDecisions, targetBranch, baseMode, customBaseRef },
+        { worktreePath, preserveDecisions, targetBranch, baseMode, customBaseRef, customTargetRef },
         30_000
       )
       const doc = res.document
@@ -2027,9 +2120,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       targetBranch: targetBranch ?? (prev?.doc.isReadOnly ? prev.doc.branch : undefined),
       baseMode: baseMode ?? prev?.doc.baseMode,
       customBaseRef: customBaseRef ?? prev?.doc.customBaseRef,
-      reviewFilePathOverride: prev?.path
+      customTargetRef,
+      reviewFilePathOverride: customTargetRef ? undefined : prev?.path
     })
-    activeReviewFiles.set(path.resolve(document.worktreePath), reviewFilePath)
+    if (!document.customTargetRef) {
+      activeReviewFiles.set(path.resolve(document.worktreePath), reviewFilePath)
+    }
     const cleanDoc = toCleanJson(document)
     orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
     return toCleanJson({ document: cleanDoc, jobs: scheduler.listJobs(cleanDoc.worktreePath) })
@@ -3554,6 +3650,128 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     )
   })
+
+  orca.panels.handle('studio.checkOnlineUpdates', async ({ worktreePath }) => {
+    const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+    if (remoteEnv) {
+      const res = await relay.request<{
+        ok: boolean
+        pulledFresh: boolean
+        remoteMirror: ReviewDocument['remoteMirror']
+        newCommentsCount: number
+        document?: ReviewDocument
+        summary?: string
+        error?: string
+      }>(remoteEnv, 'studio.checkOnlineUpdates', { worktreePath }, 120_000)
+      if (res.document) {
+        orca.panels.post(
+          'studio.sessionUpdated',
+          toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
+        )
+      }
+      return toCleanJson(res)
+    }
+
+    const existing = readSessionFile(worktreePath)
+    if (!existing) {
+      return {
+        ok: false,
+        pulledFresh: false,
+        remoteMirror: null,
+        newCommentsCount: 0,
+        error: 'Review session not found. Please refresh.'
+      }
+    }
+    const checkRes = await checkOnlineUpdates({ orca, doc: existing.doc })
+    if (!checkRes.ok) {
+      return toCleanJson(checkRes)
+    }
+    const rebuilt = await buildReviewDocument(existing.doc.worktreePath, {
+      preserveExisting: true,
+      targetBranch: existing.doc.branch,
+      baseMode: existing.doc.baseMode,
+      customBaseRef: existing.doc.customBaseRef,
+      reviewFilePathOverride: existing.path
+    })
+    const cleanDoc = toCleanJson(rebuilt.document)
+    orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+    return toCleanJson({ ...checkRes, document: cleanDoc })
+  })
+
+  orca.panels.handle(
+    'studio.mergeOnlineUpdates',
+    async ({ worktreePath, allowConflictMarkers = false, switchBaseToCheckpoint = true }) => {
+      const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+      if (remoteEnv) {
+        const res = await relay.request<{
+          ok: boolean
+          mergedCommit?: string
+          checkpoint?: ReviewDocument['checkpoints'] extends Array<infer T> ? T : never
+          snapshotId?: string
+          hasConflicts?: boolean
+          conflictedFiles?: string[]
+          requiresCleanWorktree?: boolean
+          alreadyUpToDate?: boolean
+          summary?: string
+          document?: ReviewDocument
+          error?: string
+        }>(
+          remoteEnv,
+          'studio.mergeOnlineUpdates',
+          { worktreePath, allowConflictMarkers, switchBaseToCheckpoint },
+          120_000
+        )
+        if (res.document) {
+          orca.panels.post(
+            'studio.sessionUpdated',
+            toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
+          )
+        }
+        return toCleanJson(res)
+      }
+
+      const existing = readSessionFile(worktreePath)
+      if (!existing) {
+        return { ok: false, error: 'Review session not found. Please refresh.' }
+      }
+      if (existing.doc.isReadOnly) {
+        return { ok: false, error: '只读对比模式不支持直接合入，请先返回可编辑工作树。' }
+      }
+
+      return await withWriteLock(existing.doc.worktreePath, async () => {
+        const mergeRes = await mergeOnlineUpdatesIntoWorktree({
+          orca,
+          repoRoot: existing.doc.repoRoot || existing.doc.worktreePath,
+          worktreePath: existing.doc.worktreePath,
+          branch: existing.doc.branch,
+          mainTex: existing.doc.mainTex,
+          allowConflictMarkers
+        })
+        if (!mergeRes.ok) {
+          return toCleanJson(mergeRes)
+        }
+        if (mergeRes.snapshot) {
+          existing.doc.recentSnapshots = [
+            mergeRes.snapshot,
+            ...(existing.doc.recentSnapshots ?? [])
+          ].slice(0, 12)
+          writeReviewFileAtomic(existing.path, existing.doc)
+        }
+        const nextBaseMode =
+          mergeRes.checkpoint && switchBaseToCheckpoint ? 'last-pass' : existing.doc.baseMode
+        const rebuilt = await buildReviewDocument(existing.doc.worktreePath, {
+          preserveExisting: true,
+          targetBranch: existing.doc.branch,
+          baseMode: nextBaseMode,
+          customBaseRef: nextBaseMode === 'last-pass' ? undefined : existing.doc.customBaseRef,
+          reviewFilePathOverride: existing.path
+        })
+        const cleanDoc = toCleanJson(rebuilt.document)
+        orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+        return toCleanJson({ ...mergeRes, document: cleanDoc })
+      })
+    }
+  )
 
   orca.panels.handle('studio.remoteSyncPush', async ({ worktreePath, selectedFiles, allowDelete, mergeToMainAfter }) => {
     const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)

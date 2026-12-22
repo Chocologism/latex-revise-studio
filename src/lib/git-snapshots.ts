@@ -184,6 +184,9 @@ export async function restoreWorktreeSnapshot(
   }
 
   try {
+    // 0. Clear any in-progress merge state (e.g. conflict-marker online merge) before restoring files
+    await gitWithEnv(absWt, ['merge', '--abort']).catch(() => {})
+
     // 1. List files present in snapshot tree vs current worktree (tracked + non-ignored untracked)
     const snapFilesRaw = await gitWithEnv(absWt, ['ls-tree', '-r', '-z', '--name-only', `${snapCommit}^{tree}`])
     const snapFiles = new Set(snapFilesRaw.split('\0').filter(Boolean))

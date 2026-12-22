@@ -1129,3 +1129,137 @@ test('stale proposals are auto-invalidated on external edits and hard-blocked in
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('arbitrary A -> B historical stage comparison isolates pass increments read-only without overwriting live session', async () => {
+  const { root, wt } = createSyntheticWorktree()
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  const testCache = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = testCache
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    // Prepare multi-paragraph manuscript across 3 passes
+    const writeDoc = (p1: string, p2: string, p3: string) => {
+      fs.writeFileSync(
+        path.join(wt, 'source', 'main.tex'),
+        [
+          '\\documentclass{article}',
+          '\\begin{document}',
+          p1,
+          'Spacer A1.',
+          'Spacer A2.',
+          'Spacer A3.',
+          'Spacer A4.',
+          p2,
+          'Spacer B1.',
+          'Spacer B2.',
+          'Spacer B3.',
+          'Spacer B4.',
+          p3,
+          '\\end{document}',
+          ''
+        ].join('\n'),
+        'utf8'
+      )
+    }
+
+    // Pass 1: edit P1 and checkpoint
+    writeDoc('Pass 1 revised paragraph one.', 'Original paragraph two.', 'Original paragraph three.')
+    const opened = await worker.request('studio.openReview', { worktreePath: wt })
+    const liveSessionPath = opened.reviewFilePath
+    const cp1 = await worker.request('studio.checkpointPass', {
+      worktreePath: wt,
+      label: 'Pass 1 edits',
+      switchBaseToPass: true
+    })
+    assert.equal(cp1.ok, true)
+    assert.ok(cp1.checkpoint)
+
+    // Pass 2: edit P2 and checkpoint
+    writeDoc('Pass 1 revised paragraph one.', 'Pass 2 revised paragraph two.', 'Original paragraph three.')
+    const cp2 = await worker.request('studio.checkpointPass', {
+      worktreePath: wt,
+      label: 'Pass 2 edits',
+      switchBaseToPass: true
+    })
+    assert.equal(cp2.ok, true)
+    assert.ok(cp2.checkpoint)
+
+    // Pass 3 (uncommitted live edit): edit P3 and accept H01 in live session
+    writeDoc('Pass 1 revised paragraph one.', 'Pass 2 revised paragraph two.', 'Pass 3 live uncommitted edit.')
+    const liveRefreshed = await worker.request('studio.refreshSession', {
+      worktreePath: wt,
+      preserveDecisions: true
+    })
+    assert.equal(liveRefreshed.document.hunks.length, 1)
+    assert.ok(liveRefreshed.document.hunks[0].newText.includes('Pass 3 live uncommitted edit.'))
+    const accepted = await worker.request('studio.setHunkStatus', {
+      worktreePath: wt,
+      hunkId: liveRefreshed.document.hunks[0].hunkId,
+      status: 'accepted'
+    })
+    assert.equal(accepted.ok, true)
+
+    // Switch to arbitrary historical A -> B stage compare: Pass #1 -> Pass #2
+    const stageView = await worker.request('studio.switchComparison', {
+      worktreePath: wt,
+      targetBranch: 'revise/R1',
+      targetWorktreePath: wt,
+      baseMode: 'custom',
+      customBaseRef: cp1.checkpoint!.tag,
+      customTargetRef: cp2.checkpoint!.tag
+    })
+    assert.equal(stageView.ok, true)
+    assert.ok(stageView.document)
+    assert.equal(stageView.document!.isReadOnly, true)
+    assert.equal(stageView.document!.customTargetRef, cp2.checkpoint!.tag)
+    assert.equal(fs.realpathSync(stageView.document!.liveWorktreePath!), fs.realpathSync(wt))
+    assert.ok(stageView.document!.targetLabel?.includes('#2'))
+    assert.ok(stageView.document!.baseLabel?.includes('#1'))
+    // Must show ONLY Pass #2's change (not Pass #1 and not uncommitted Pass #3)
+    assert.equal(stageView.document!.hunks.length, 1)
+    assert.ok(stageView.document!.hunks[0].newText.includes('Pass 2 revised paragraph two.'))
+    assert.equal(
+      stageView.document!.hunks.some((h) => h.newText.includes('Pass 3')),
+      false
+    )
+
+    // CRITICAL: Live writable session JSON on disk MUST NOT be overwritten by read-only stage review
+    const diskLiveDoc = JSON.parse(fs.readFileSync(liveSessionPath, 'utf8')) as ReviewDocument
+    assert.equal(Boolean(diskLiveDoc.isReadOnly), false)
+    assert.equal(diskLiveDoc.customTargetRef, undefined)
+    assert.equal(diskLiveDoc.hunks[0].status, 'accepted')
+
+    // Return to live editable worktree cleanly
+    const backLive = await worker.request('studio.switchComparison', {
+      worktreePath: wt,
+      targetBranch: 'revise/R1',
+      targetWorktreePath: wt,
+      baseMode: 'last-pass',
+      customTargetRef: null
+    })
+    assert.equal(backLive.ok, true)
+    assert.equal(backLive.document!.isReadOnly, false)
+    assert.equal(backLive.document!.customTargetRef, undefined)
+    assert.equal(backLive.document!.hunks.length, 1)
+    assert.equal(backLive.document!.hunks[0].status, 'accepted')
+  } finally {
+    await worker.deactivate()
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

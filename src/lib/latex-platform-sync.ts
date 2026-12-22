@@ -4,15 +4,18 @@ import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
+  MergeOnlineUpdatesResult,
   PlatformCredentialConfig,
   PlatformKind,
+  RemoteMirrorStatus,
   RemoteProjectBinding,
   RemoteSyncFileAction,
   RemoteSyncPreflightResult,
   RemoteSyncPushResult,
   ReviewDocument
 } from '../types'
-import { collectAllChanges, isIgnoredArtifact, runGit } from './git-repo'
+import { collectAllChanges, createPassCheckpointTag, isIgnoredArtifact, runGit } from './git-repo'
+import { createWorktreeSnapshot, restoreWorktreeSnapshot } from './git-snapshots'
 import { resolvePythonBin } from './pdf-bridge'
 import {
   expandHome,
@@ -24,7 +27,11 @@ import {
 const BRIDGE_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'overleaf_sync_bridge.py')
 const PLATFORMS_STORAGE_KEY = 'reviseStudio.platforms.v2'
 const BINDINGS_STORAGE_KEY = 'reviseStudio.projectBindings.v1'
+const LAST_PUSH_STORAGE_KEY = 'reviseStudio.lastPushedBlobs.v1'
 const SECRET_KEY_PREFIX = 'reviseStudio.cookie.'
+
+export const REMOTE_MIRROR_REF = 'refs/revise-studio/remote-sync'
+const ALT_MIRROR_BRANCH_REF = 'refs/heads/overleaf/live'
 
 export function defaultPlatforms(): PlatformCredentialConfig[] {
   return [
@@ -418,22 +425,220 @@ function mapLocalToRemotePath(localRel: string, hasSourceSubdir: boolean): strin
   return norm
 }
 
+type LastPushedRecord = {
+  pushedAt: number
+  fileBlobHashes: Record<string, string>
+}
+
+async function readLastPushedBlobs(
+  storage: OrcaWorkerApi['storage'] | undefined | null,
+  repoRoot: string
+): Promise<Record<string, string>> {
+  if (!storage) return {}
+  try {
+    const raw = (await storage.get(LAST_PUSH_STORAGE_KEY)) as Record<string, LastPushedRecord> | undefined
+    const key = path.resolve(repoRoot)
+    return raw?.[key]?.fileBlobHashes ?? {}
+  } catch {
+    return {}
+  }
+}
+
+async function recordLastPushedBlobs(
+  orca: OrcaWorkerApi | undefined,
+  repoRoot: string,
+  worktreePath: string,
+  files: string[]
+): Promise<void> {
+  if (!orca || files.length === 0) return
+  try {
+    const key = path.resolve(repoRoot)
+    const raw = ((await orca.storage.get(LAST_PUSH_STORAGE_KEY)) as Record<string, LastPushedRecord> | undefined) ?? {}
+    const existing = raw[key]?.fileBlobHashes ?? {}
+    const nextHashes: Record<string, string> = { ...existing }
+    for (const rel of files) {
+      const abs = path.join(worktreePath, rel)
+      if (!fs.existsSync(abs)) {
+        delete nextHashes[rel]
+        continue
+      }
+      try {
+        const blob = (await runGit(worktreePath, ['hash-object', abs])).trim()
+        if (blob) nextHashes[rel] = blob
+      } catch {
+        // ignore single file failure
+      }
+    }
+    raw[key] = { pushedAt: Date.now(), fileBlobHashes: nextHashes }
+    await orca.storage.set(LAST_PUSH_STORAGE_KEY, raw)
+  } catch {
+    // non-fatal storage failure
+  }
+}
+
+export async function resolveRemoteMirrorRef(repoRoot: string): Promise<{
+  ref: string
+  commit: string
+  syncedAt?: string
+  summary?: string
+} | null> {
+  const candidates: Array<{ ref: string; commit: string; ct: number; syncedAt?: string; summary?: string }> = []
+  for (const ref of [REMOTE_MIRROR_REF, ALT_MIRROR_BRANCH_REF]) {
+    try {
+      const out = (
+        await runGit(repoRoot, ['log', '-1', '--format=%ct%x09%H%x09%cI%x09%s', ref], 8_000)
+      ).trim()
+      if (!out) continue
+      const parts = out.split('\t')
+      const ct = Number(parts[0] || 0)
+      const commit = (parts[1] || '').trim()
+      if (!commit) continue
+      candidates.push({
+        ref,
+        commit,
+        ct: Number.isFinite(ct) ? ct : 0,
+        syncedAt: (parts[2] || '').trim() || undefined,
+        summary: parts.slice(3).join('\t').trim() || undefined
+      })
+    } catch {
+      // ref does not exist
+    }
+  }
+  if (candidates.length === 0) return null
+  candidates.sort((a, b) => {
+    if (b.ct !== a.ct) return b.ct - a.ct
+    return a.ref === REMOTE_MIRROR_REF ? -1 : 1
+  })
+  const best = candidates[0]
+  return { ref: best.ref, commit: best.commit, syncedAt: best.syncedAt, summary: best.summary }
+}
+
+async function filterUnmatchedMirrorFiles(opts: {
+  repoRoot: string
+  worktreePath: string
+  mirrorCommit: string
+  rawFiles: string[]
+  isReadOnly: boolean
+  lastPushedBlobs?: Record<string, string>
+}): Promise<string[]> {
+  const { repoRoot, worktreePath, mirrorCommit, rawFiles, isReadOnly, lastPushedBlobs } = opts
+  if (rawFiles.length === 0) return []
+  const unmatched: string[] = []
+  for (const rel of rawFiles) {
+    let mirrorBlob = ''
+    try {
+      mirrorBlob = (await runGit(repoRoot, ['rev-parse', '--verify', `${mirrorCommit}:${rel}`])).trim()
+    } catch {
+      mirrorBlob = ''
+    }
+    // If this exact blob was just pushed by us, do not flag our own push as an external upstream edit
+    if (mirrorBlob && lastPushedBlobs?.[rel] && lastPushedBlobs[rel] === mirrorBlob) {
+      continue
+    }
+    if (!isReadOnly) {
+      const abs = path.join(worktreePath, rel)
+      if (!mirrorBlob && !fs.existsSync(abs)) {
+        continue
+      }
+      if (mirrorBlob && fs.existsSync(abs)) {
+        try {
+          const wtBlob = (await runGit(worktreePath, ['hash-object', abs])).trim()
+          if (wtBlob && wtBlob === mirrorBlob) continue
+        } catch {
+          // fall through to treat as changed
+        }
+      }
+    }
+    unmatched.push(rel)
+  }
+  return unmatched
+}
+
+export async function detectRemoteMirrorStatus(opts: {
+  orca?: OrcaWorkerApi
+  storage?: OrcaWorkerApi['storage'] | null
+  repoRoot: string
+  worktreePath: string
+  targetRef: string
+  mainTex?: string
+  isReadOnly?: boolean
+}): Promise<RemoteMirrorStatus | null> {
+  const { orca, storage, repoRoot, worktreePath, targetRef, mainTex, isReadOnly = false } = opts
+  const mirror = await resolveRemoteMirrorRef(repoRoot)
+  if (!mirror) return null
+
+  let baseCommit = ''
+  try {
+    baseCommit = (await runGit(worktreePath, ['merge-base', mirror.commit, targetRef])).trim()
+  } catch {
+    baseCommit = ''
+  }
+  if (!baseCommit) {
+    try {
+      baseCommit = (await runGit(repoRoot, ['rev-parse', '--verify', `${mirror.commit}~1`])).trim()
+    } catch {
+      baseCommit = mirror.commit
+    }
+  }
+
+  let rawFiles: string[] = []
+  if (baseCommit && baseCommit !== mirror.commit) {
+    try {
+      const out = await runGit(repoRoot, ['diff', '--name-only', baseCommit, mirror.commit])
+      rawFiles = out
+        .split('\n')
+        .map((s) => s.trim())
+        .filter((s) => Boolean(s) && !isIgnoredArtifact(s, mainTex))
+    } catch {
+      rawFiles = []
+    }
+  }
+
+  const lastPushed = await readLastPushedBlobs(storage ?? orca?.storage, repoRoot)
+  const changedFiles = await filterUnmatchedMirrorFiles({
+    repoRoot,
+    worktreePath,
+    mirrorCommit: mirror.commit,
+    rawFiles,
+    isReadOnly,
+    lastPushedBlobs: lastPushed
+  })
+
+  return {
+    ref: mirror.ref,
+    commit: mirror.commit,
+    shortCommit: mirror.commit.slice(0, 7),
+    baseCommit,
+    syncedAt: mirror.syncedAt,
+    summary: mirror.summary,
+    hasUpdates: changedFiles.length > 0,
+    changedFiles
+  }
+}
+
 /**
  * Resolve the true Git baselines for Online Sync independently of the UI's visual
  * baseline mode (`last-pass`, historical checkpoint tag, etc.):
- * - `upstreamCheckBase`: `doc.baseCommit` only when the author explicitly switched
- *   to `default-branch` to reconcile upstream changes; otherwise `merge-base(defaultBranch, HEAD)`.
- *   This guarantees viewing `last-pass` NEVER triggers false upstream collaborator blocks!
- * - `pushDiffBase`: `defaultBranch`'s commit (on revision branches), ensuring EVERY
- *   file changed across all passes of the round relative to online `defaultBranch` is
- *   included in the push list — never omitting earlier-pass edits.
+ * - Prefers the read-only online mirror (`refs/revise-studio/remote-sync` or
+ *   `refs/heads/overleaf/live`) over `defaultBranch`, so online pulls NEVER mutate `main`.
+ * - `upstreamCheckBase`: `merge-base(remoteRef, HEAD)` on revision branches (or `doc.baseCommit`
+ *   only when the user explicitly switched to `default-branch` / mirror ref).
+ * - `pushDiffBase`: `remoteRef`'s commit, ensuring every file changed across all passes
+ *   relative to the latest online state is included in the push list.
  */
 export async function resolveSyncBaselines(opts: {
   repoRoot: string
   doc: ReviewDocument
   defaultBranch: string
-}): Promise<{ upstreamCheckBase: string; pushDiffBase: string }> {
+}): Promise<{
+  upstreamCheckBase: string
+  upstreamTargetRef: string
+  pushDiffBase: string
+  mirrorRef?: string
+}> {
   const { repoRoot, doc, defaultBranch } = opts
+  const mirror = await resolveRemoteMirrorRef(repoRoot)
+
   let defaultSha: string | null = null
   try {
     const out = (await runGit(repoRoot, ['rev-parse', '--verify', `${defaultBranch}^{commit}`])).trim()
@@ -442,26 +647,33 @@ export async function resolveSyncBaselines(opts: {
     defaultSha = null
   }
 
-  if (doc.branch !== defaultBranch && defaultSha) {
+  const remoteTargetSha = mirror?.commit || defaultSha
+  if (remoteTargetSha && (mirror || doc.branch !== defaultBranch)) {
     let mergeBase: string | null = null
     try {
-      const mb = (await runGit(doc.worktreePath, ['merge-base', defaultBranch, 'HEAD'])).trim()
+      const mb = (await runGit(doc.worktreePath, ['merge-base', remoteTargetSha, 'HEAD'])).trim()
       if (mb) mergeBase = mb
     } catch {
       mergeBase = null
     }
+    const viewingRemoteBase =
+      (doc.baseMode === 'default-branch' && !mirror) ||
+      (doc.baseMode === 'custom' &&
+        Boolean(doc.customBaseRef) &&
+        (doc.customBaseRef === mirror?.ref || doc.baseCommit === remoteTargetSha))
     const upstreamCheckBase =
-      doc.baseMode === 'default-branch' && doc.baseCommit
-        ? doc.baseCommit
-        : mergeBase || doc.baseCommit
+      viewingRemoteBase && doc.baseCommit ? doc.baseCommit : mergeBase || doc.baseCommit
     return {
       upstreamCheckBase,
-      pushDiffBase: defaultSha
+      upstreamTargetRef: remoteTargetSha,
+      pushDiffBase: remoteTargetSha,
+      ...(mirror ? { mirrorRef: mirror.ref } : {})
     }
   }
 
   return {
     upstreamCheckBase: doc.baseCommit,
+    upstreamTargetRef: defaultSha || doc.baseCommit,
     pushDiffBase: doc.baseCommit
   }
 }
@@ -558,23 +770,33 @@ export async function runRemoteSyncPreflight(opts: {
     }
   }
 
-  const { upstreamCheckBase, pushDiffBase } = await resolveSyncBaselines({
+  const { upstreamCheckBase, upstreamTargetRef, pushDiffBase, mirrorRef } = await resolveSyncBaselines({
     repoRoot,
     doc,
     defaultBranch
   })
 
-  // Detect upstream manuscript changes on defaultBranch ahead of the true fork/reconciled baseline
-  let upstreamChangedFiles: string[] = []
+  // Detect upstream manuscript changes on read-only online mirror ahead of the true fork/reconciled baseline
+  let rawUpstreamFiles: string[] = []
   try {
-    const out = await runGit(repoRoot, ['diff', '--name-only', upstreamCheckBase, defaultBranch])
-    upstreamChangedFiles = out
+    const out = await runGit(repoRoot, ['diff', '--name-only', upstreamCheckBase, upstreamTargetRef])
+    rawUpstreamFiles = out
       .split('\n')
       .map((s) => s.trim())
       .filter((s) => Boolean(s) && !isIgnoredArtifact(s, doc.mainTex))
   } catch {
-    upstreamChangedFiles = []
+    rawUpstreamFiles = []
   }
+
+  const lastPushed = await readLastPushedBlobs(orca.storage, repoRoot)
+  const upstreamChangedFiles = await filterUnmatchedMirrorFiles({
+    repoRoot,
+    worktreePath: doc.worktreePath,
+    mirrorCommit: upstreamTargetRef,
+    rawFiles: rawUpstreamFiles,
+    isReadOnly: Boolean(doc.isReadOnly),
+    lastPushedBlobs: lastPushed
+  })
 
   // Detect newly arrived/updated collaborator comments
   const commentsAfter = readOpenCommentSignatureMap(repoRoot)
@@ -659,9 +881,9 @@ export async function runRemoteSyncPreflight(opts: {
   const blocked = upstreamChangedFiles.length > 0 || newCommentsCount > 0
   let blockReason: string | undefined
   if (upstreamChangedFiles.length > 0 && newCommentsCount > 0) {
-    blockReason = `Detected ${upstreamChangedFiles.length} upstream collaborator file edit(s) and ${newCommentsCount} new/updated comment(s). Push blocked to prevent overwrites — switch Base to "${defaultBranch} HEAD" to reconcile first.`
+    blockReason = `Detected ${upstreamChangedFiles.length} online file edit(s) and ${newCommentsCount} new/updated comment(s). Push paused to prevent overwrites — review the online changes or safely merge them into this branch first.`
   } else if (upstreamChangedFiles.length > 0) {
-    blockReason = `Detected upstream collaborator edits (${upstreamChangedFiles.slice(0, 4).join(', ')}${upstreamChangedFiles.length > 4 ? '…' : ''}). Push blocked to prevent overwrites — switch Base to "${defaultBranch} HEAD" to reconcile first.`
+    blockReason = `Detected online edits (${upstreamChangedFiles.slice(0, 4).join(', ')}${upstreamChangedFiles.length > 4 ? '…' : ''}). Push paused to prevent overwrites — review the online changes or safely merge them into this branch first.`
   } else if (newCommentsCount > 0) {
     blockReason = `Pulled ${newCommentsCount} new/updated online comment(s). Push paused so you can review them first.`
   }
@@ -676,7 +898,316 @@ export async function runRemoteSyncPreflight(opts: {
     newCommentsCount,
     pendingHunksCount: effectivePendingHunksCount,
     pendingImagesCount: effectivePendingImagesCount,
-    actions
+    actions,
+    mirrorCommit: upstreamTargetRef,
+    mirrorRef: mirrorRef || REMOTE_MIRROR_REF,
+    mirrorBaseCommit: upstreamCheckBase
+  }
+}
+
+export async function checkOnlineUpdates(opts: {
+  orca: OrcaWorkerApi
+  doc: ReviewDocument
+}): Promise<{
+  ok: boolean
+  pulledFresh: boolean
+  remoteMirror: RemoteMirrorStatus | null
+  newCommentsCount: number
+  summary?: string
+  error?: string
+}> {
+  const { orca, doc } = opts
+  const repoRoot = doc.repoRoot || doc.worktreePath
+  const defaultBranch = doc.defaultBranch || 'main'
+  const { binding, platform } = await resolveProjectBinding(orca, repoRoot, doc.paperSlug)
+
+  if (!binding) {
+    const existingMirror = await detectRemoteMirrorStatus({
+      orca,
+      repoRoot,
+      worktreePath: doc.worktreePath,
+      targetRef: doc.isReadOnly ? doc.targetRef || doc.branch : 'HEAD',
+      mainTex: doc.mainTex,
+      isReadOnly: Boolean(doc.isReadOnly)
+    })
+    return {
+      ok: Boolean(existingMirror),
+      pulledFresh: false,
+      remoteMirror: existingMirror,
+      newCommentsCount: 0,
+      ...(existingMirror
+        ? { summary: existingMirror.hasUpdates ? `检测到本地线上镜像有 ${existingMirror.changedFiles.length} 个文件更新` : '本地线上镜像已是最新' }
+        : { error: '尚未绑定线上 LaTeX 项目链接，请先在「线上同步」中配置项目链接与凭据。' })
+    }
+  }
+
+  const { cookie, error: cookieErr } = await resolveActiveCookie(orca, platform)
+  if (!cookie) {
+    return {
+      ok: false,
+      pulledFresh: false,
+      remoteMirror: null,
+      newCommentsCount: 0,
+      error: cookieErr || '平台凭据未配置'
+    }
+  }
+
+  const commentsBefore = readOpenCommentSignatureMap(repoRoot)
+  const commentsCachePath = getRepoCommentsCachePath(repoRoot)
+  const pullRes = await invokeBridge({
+    cmd: 'pull_check',
+    baseUrl: binding.baseUrl,
+    projectId: binding.projectId,
+    cookie,
+    repoRoot,
+    defaultBranch,
+    commentsCachePath
+  })
+  if (!pullRes.ok) {
+    return {
+      ok: false,
+      pulledFresh: false,
+      remoteMirror: null,
+      newCommentsCount: 0,
+      error: String(pullRes.error || '线上只读检查失败')
+    }
+  }
+
+  const commentsAfter = readOpenCommentSignatureMap(repoRoot)
+  let newCommentsCount = 0
+  for (const [tid, sig] of commentsAfter.entries()) {
+    if (commentsBefore.get(tid) !== sig) newCommentsCount += 1
+  }
+
+  const remoteMirror = await detectRemoteMirrorStatus({
+    orca,
+    repoRoot,
+    worktreePath: doc.worktreePath,
+    targetRef: doc.isReadOnly ? doc.targetRef || doc.branch : 'HEAD',
+    mainTex: doc.mainTex,
+    isReadOnly: Boolean(doc.isReadOnly)
+  })
+  const summary = remoteMirror?.hasUpdates
+    ? `检测到线上新改动（${remoteMirror.changedFiles.length} 个文件）`
+    : newCommentsCount > 0
+      ? `线上源码无新变动，拉取到 ${newCommentsCount} 条新增/更新批注`
+      : '线上版本与当前分支已对齐，无新改动'
+  return {
+    ok: true,
+    pulledFresh: true,
+    remoteMirror,
+    newCommentsCount,
+    summary
+  }
+}
+
+function formatMirrorStamp(iso?: string): string {
+  const d = iso ? new Date(iso) : new Date()
+  const safe = Number.isNaN(d.getTime()) ? new Date() : d
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(safe.getMonth() + 1)}-${pad(safe.getDate())} ${pad(safe.getHours())}:${pad(safe.getMinutes())}`
+}
+
+/**
+ * Safely merge read-only online mirror updates into the current revision worktree
+ * WITHOUT touching `main` or forcing a new major round.
+ */
+export async function mergeOnlineUpdatesIntoWorktree(opts: {
+  orca?: OrcaWorkerApi
+  repoRoot: string
+  worktreePath: string
+  branch: string
+  mainTex?: string
+  allowConflictMarkers?: boolean
+}): Promise<MergeOnlineUpdatesResult> {
+  const { orca, repoRoot, worktreePath, branch, mainTex, allowConflictMarkers = false } = opts
+  const absWt = path.resolve(worktreePath)
+  const mirror = await resolveRemoteMirrorRef(repoRoot)
+  if (!mirror) {
+    return { ok: false, error: '尚未拉取到线上镜像，请先点击「检查线上更新」。' }
+  }
+
+  let alreadyAncestor = false
+  try {
+    await runGit(absWt, ['merge-base', '--is-ancestor', mirror.commit, 'HEAD'])
+    alreadyAncestor = true
+  } catch {
+    alreadyAncestor = false
+  }
+  if (alreadyAncestor) {
+    return {
+      ok: true,
+      alreadyUpToDate: true,
+      summary: '当前分支已包含最新线上版本，无需重复合入。'
+    }
+  }
+
+  const stamp = formatMirrorStamp(mirror.syncedAt)
+  const snapshot = await createWorktreeSnapshot(absWt, `合入线上同步 (${stamp}) 之前`)
+
+  const dirtyLines = (await runGit(absWt, ['status', '--porcelain=v1', '-uall']))
+    .split('\n')
+    .filter((l) => l.trim() && !l.includes('.revise-review.json'))
+  const wasDirty = dirtyLines.length > 0
+
+  let stashed = false
+  let stashRef = ''
+  if (wasDirty) {
+    try {
+      const beforeTop = await runGit(absWt, ['rev-parse', '--verify', 'refs/stash']).catch(() => '')
+      await runGit(absWt, ['stash', 'push', '--include-untracked', '-m', `lrs-online-merge-${Date.now()}`])
+      const afterTop = await runGit(absWt, ['rev-parse', '--verify', 'refs/stash']).catch(() => '')
+      if (afterTop && afterTop.trim() !== beforeTop.trim()) {
+        stashed = true
+        stashRef = 'stash@{0}'
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        snapshotId: snapshot.snapshotId,
+        error: `暂存本地未提交修改失败，已中止合入（零改动）：${err instanceof Error ? err.message : String(err)}`
+      }
+    }
+  }
+
+  let identityPrefix: string[] = []
+  try {
+    const uName = (await runGit(absWt, ['config', 'user.name'])).trim()
+    const uEmail = (await runGit(absWt, ['config', 'user.email'])).trim()
+    if (!uName || !uEmail) {
+      identityPrefix = ['-c', 'user.name=LaTeX Revise Studio', '-c', 'user.email=author@local']
+    }
+  } catch {
+    identityPrefix = ['-c', 'user.name=LaTeX Revise Studio', '-c', 'user.email=author@local']
+  }
+
+  const dropTempStash = async () => {
+    if (stashed && stashRef) {
+      await runGit(absWt, ['stash', 'drop', '-q', stashRef]).catch(() => {})
+      stashed = false
+    }
+  }
+
+  const rollbackViaSnapshot = async (tagToDelete?: string) => {
+    await runGit(absWt, ['merge', '--abort']).catch(() => {})
+    if (tagToDelete) {
+      await runGit(absWt, ['tag', '-d', tagToDelete]).catch(() => {})
+    }
+    await restoreWorktreeSnapshot(absWt, snapshot.ref)
+    await dropTempStash()
+  }
+
+  try {
+    await runGit(
+      absWt,
+      [
+        ...identityPrefix,
+        'merge',
+        '--no-ff',
+        '--no-edit',
+        '-m',
+        `Online sync merge (${stamp})`,
+        mirror.commit
+      ],
+      30_000
+    )
+  } catch {
+    let conflictedFiles: string[] = []
+    try {
+      const uOut = await runGit(absWt, ['diff', '--name-only', '--diff-filter=U'])
+      conflictedFiles = uOut
+        .split('\n')
+        .map((s) => s.trim())
+        .filter((s) => Boolean(s) && !isIgnoredArtifact(s, mainTex))
+    } catch {
+      conflictedFiles = []
+    }
+    if (!allowConflictMarkers || stashed) {
+      const blockedByDirtyWorktree = stashed
+      await rollbackViaSnapshot()
+      const fileHint = conflictedFiles.length > 0 ? `（冲突文件：${conflictedFiles.join(', ')}）` : ''
+      return {
+        ok: false,
+        hasConflicts: true,
+        conflictedFiles,
+        requiresCleanWorktree: blockedByDirtyWorktree,
+        snapshotId: snapshot.snapshotId,
+        error: blockedByDirtyWorktree
+          ? `已提交历史与线上版本存在冲突${fileHint}，且当前工作树还有未提交修改，已安全回滚未改动任何文件。请先在「轮次敲定」里提交本地改动，再合入或选择「保留冲突标记合入」。`
+          : `本地已提交改动与线上版本存在重叠冲突${fileHint}，已安全回滚未修改任何文件。可先点「查看线上改动」核对，再选择「保留冲突标记合入」手动或交由 Bot 解决。`
+      }
+    }
+    return {
+      ok: true,
+      hasConflicts: true,
+      conflictedFiles,
+      snapshotId: snapshot.snapshotId,
+      snapshot,
+      summary: `已带冲突标记合入线上版本（${conflictedFiles.length} 个文件待解决冲突），可随时一键回退快照。`
+    }
+  }
+
+  const mergedCommit = (await runGit(absWt, ['rev-parse', 'HEAD'])).trim()
+  const checkpoint = await createPassCheckpointTag(absWt, branch, mergedCommit, `线上同步 (${stamp})`)
+
+  if (stashed) {
+    try {
+      await runGit(absWt, ['stash', 'pop', '-q', stashRef], 30_000)
+      stashed = false
+    } catch {
+      let conflictedFiles: string[] = []
+      try {
+        const uOut = await runGit(absWt, ['diff', '--name-only', '--diff-filter=U'])
+        conflictedFiles = uOut
+          .split('\n')
+          .map((s) => s.trim())
+          .filter((s) => Boolean(s) && !isIgnoredArtifact(s, mainTex))
+      } catch {
+        conflictedFiles = []
+      }
+      if (!allowConflictMarkers) {
+        await rollbackViaSnapshot(checkpoint.tag)
+        const fileHint = conflictedFiles.length > 0 ? `（冲突文件：${conflictedFiles.join(', ')}）` : ''
+        return {
+          ok: false,
+          hasConflicts: true,
+          conflictedFiles,
+          snapshotId: snapshot.snapshotId,
+          error: `当前工作树未提交修改与线上新版在同一段落存在冲突${fileHint}，已安全回滚未改动任何文件。可先点「查看线上改动」比对，或点「保留冲突标记合入」后手动/让 Bot 融合。`
+        }
+      }
+      await dropTempStash()
+      return {
+        ok: true,
+        mergedCommit,
+        checkpoint,
+        snapshotId: snapshot.snapshotId,
+        snapshot,
+        hasConflicts: true,
+        conflictedFiles,
+        summary: `已合入线上版本并记为 #${checkpoint.passNumber}「${checkpoint.label}」，本地未提交改动有 ${conflictedFiles.length} 个文件需解决冲突标记（已存安全快照可一键回退）。`
+      }
+    }
+  }
+
+  if (orca) {
+    await detectRemoteMirrorStatus({
+      orca,
+      repoRoot,
+      worktreePath: absWt,
+      targetRef: 'HEAD',
+      mainTex,
+      isReadOnly: false
+    }).catch(() => null)
+  }
+
+  return {
+    ok: true,
+    mergedCommit,
+    checkpoint,
+    snapshotId: snapshot.snapshotId,
+    snapshot,
+    summary: `已无冲突合入线上版本并记为小轮里程碑 #${checkpoint.passNumber}「${checkpoint.label}」（${mergedCommit.slice(0, 7)}），本地修改完整保留。`
   }
 }
 
@@ -762,6 +1293,14 @@ export async function executeRemoteSyncPush(opts: {
     actions,
     allowDelete
   })
+
+  if (res.ok) {
+    const failedSet = new Set(
+      Array.isArray(res.failedFiles) ? (res.failedFiles as { file: string }[]).map((f) => f.file) : []
+    )
+    const pushedFiles = actions.map((a) => a.file).filter((f) => !failedSet.has(f))
+    await recordLastPushedBlobs(orca, repoRoot, doc.worktreePath, pushedFiles)
+  }
 
   return {
     ok: Boolean(res.ok),

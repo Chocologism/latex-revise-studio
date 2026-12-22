@@ -1293,3 +1293,296 @@ print(json.dumps({"ok": True}))`,
   )
   assert.equal(JSON.parse(out.trim()).ok, true)
 })
+
+test('read-only online mirror pulls without mutating main, previews delta, and safely 3-way merges preserving uncommitted edits', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-online-mirror-'))
+  const repo = path.join(root, 'mirror_paper')
+  const wt = path.join(root, 'mirror_paper-wt-R1')
+  fs.mkdirSync(path.join(repo, 'source'), { recursive: true })
+
+  const makeTex = (s1: string, s2: string, s3: string) =>
+    [
+      '\\documentclass{article}',
+      '\\begin{document}',
+      '\\section{Intro}',
+      s1,
+      'Bridge A1.',
+      'Bridge A2.',
+      'Bridge A3.',
+      'Bridge A4.',
+      'Bridge A5.',
+      '\\section{Method}',
+      s2,
+      'Bridge B1.',
+      'Bridge B2.',
+      'Bridge B3.',
+      'Bridge B4.',
+      'Bridge B5.',
+      '\\section{Discussion}',
+      s3,
+      '\\end{document}',
+      ''
+    ].join('\n')
+
+  const baseTex = makeTex('Base intro sentence.', 'Base method sentence.', 'Base discussion sentence.')
+  fs.writeFileSync(path.join(repo, 'source', 'main.tex'), baseTex, 'utf8')
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
+  const mainHeadBefore = execFileSync('git', ['-C', repo, 'rev-parse', 'main'], { encoding: 'utf8' }).trim()
+
+  // Even if main worktree has a dirty untracked note, plumbing pull MUST succeed and NEVER touch main!
+  fs.writeFileSync(path.join(repo, 'local_main_scratch.txt'), 'untouched', 'utf8')
+
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
+  // Local committed edit in Intro + uncommitted edit in Discussion
+  fs.writeFileSync(
+    path.join(wt, 'source', 'main.tex'),
+    makeTex('Local committed intro polish.', 'Base method sentence.', 'Base discussion sentence.'),
+    'utf8'
+  )
+  execFileSync('git', ['-C', wt, 'add', 'source/main.tex'])
+  execFileSync('git', ['-C', wt, 'commit', '-q', '-m', 'Local pass 1'])
+  fs.writeFileSync(
+    path.join(wt, 'source', 'main.tex'),
+    makeTex('Local committed intro polish.', 'Base method sentence.', 'Local uncommitted discussion note.'),
+    'utf8'
+  )
+
+  const cookiePath = path.join(root, 'mock.cookie')
+  fs.writeFileSync(cookiePath, 'overleaf.sid=mirror-tok-1\n', { mode: 0o600 })
+  fs.chmodSync(cookiePath, 0o600)
+
+  const projectId = '6af1234567890abcdef88881'
+  const onlineUpdatedTex = makeTex(
+    'Base intro sentence.',
+    'Online revised method paragraph.',
+    'Base discussion sentence.'
+  )
+  const mockSrv = createMockOverleafServer({
+    projectId,
+    cookieToken: 'mirror-tok-1',
+    dialect: 'classic-joinProjectResponse',
+    initialDocText: onlineUpdatedTex
+  })
+
+  await new Promise<void>((resolve) => mockSrv.server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = mockSrv.server.address() as { port: number }
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('studio.openReview', { worktreePath: wt })
+    await worker.request('studio.saveSyncConfig', {
+      worktreePath: wt,
+      projectUrl: `${baseUrl}/project/${projectId}`,
+      platformUpdate: {
+        id: 'mock-mirror',
+        kind: 'custom',
+        label: 'Mock Online',
+        baseUrl,
+        cookieMode: 'file',
+        cookieFilePath: cookiePath
+      }
+    })
+
+    // 1. Check online updates -> writes ONLY to refs/revise-studio/remote-sync, NEVER touches main
+    const chk = await worker.request('studio.checkOnlineUpdates', { worktreePath: wt })
+    assert.equal(chk.ok, true)
+    assert.equal(chk.pulledFresh, true)
+    assert.ok(chk.remoteMirror)
+    assert.equal(chk.remoteMirror!.hasUpdates, true)
+    assert.deepEqual(chk.remoteMirror!.changedFiles, ['source/main.tex'])
+    assert.equal(execFileSync('git', ['-C', repo, 'rev-parse', 'main'], { encoding: 'utf8' }).trim(), mainHeadBefore)
+    assert.equal(fs.readFileSync(path.join(repo, 'source', 'main.tex'), 'utf8'), baseTex)
+
+    // 2. Preview online changes read-only via baseCommit -> remoteMirror.ref
+    const preview = await worker.request('studio.switchComparison', {
+      worktreePath: wt,
+      targetBranch: 'revise/R1',
+      targetWorktreePath: wt,
+      baseMode: 'custom',
+      customBaseRef: chk.remoteMirror!.baseCommit,
+      customTargetRef: chk.remoteMirror!.ref
+    })
+    assert.equal(preview.ok, true)
+    assert.equal(preview.document!.isReadOnly, true)
+    assert.equal(preview.document!.hunks.length, 1)
+    assert.ok(preview.document!.hunks[0].newText.includes('Online revised method paragraph.'))
+
+    // 3. Safe 3-way merge into current branch WITHOUT touching main, preserving dirty uncommitted edits!
+    const merged = await worker.request('studio.mergeOnlineUpdates', {
+      worktreePath: wt,
+      allowConflictMarkers: false,
+      switchBaseToCheckpoint: true
+    })
+    assert.equal(merged.ok, true)
+    assert.ok(merged.mergedCommit)
+    assert.ok(merged.snapshotId)
+    assert.ok(merged.checkpoint && merged.checkpoint.label.includes('线上同步'))
+    assert.equal(execFileSync('git', ['-C', repo, 'rev-parse', 'main'], { encoding: 'utf8' }).trim(), mainHeadBefore)
+
+    const mergedDisk = fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8')
+    assert.ok(mergedDisk.includes('Local committed intro polish.'))
+    assert.ok(mergedDisk.includes('Online revised method paragraph.'))
+    assert.ok(mergedDisk.includes('Local uncommitted discussion note.'))
+
+    assert.ok(merged.document)
+    assert.equal(merged.document!.isReadOnly, false)
+    assert.equal(merged.document!.baseMode, 'last-pass')
+    assert.equal(merged.document!.remoteMirror?.hasUpdates, false)
+    // Only the uncommitted Discussion note remains pending on last-pass!
+    assert.equal(merged.document!.hunks.length, 1)
+    assert.ok(merged.document!.hunks[0].newText.includes('Local uncommitted discussion note.'))
+  } finally {
+    await worker.deactivate()
+    mockSrv.closeAll()
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('online merge auto-rolls back overlapping conflicts, supports explicit conflict markers, and suppresses self-push echoes', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-online-conflict-'))
+  const repo = path.join(root, 'conflict_paper')
+  const wt = path.join(root, 'conflict_paper-wt-R1')
+  fs.mkdirSync(path.join(repo, 'source'), { recursive: true })
+
+  const baseTex = ['\\documentclass{article}', '\\begin{document}', 'Shared original sentence.', '\\end{document}', ''].join('\n')
+  const localTex = ['\\documentclass{article}', '\\begin{document}', 'Local branch wording.', '\\end{document}', ''].join('\n')
+  const onlineConflictTex = ['\\documentclass{article}', '\\begin{document}', 'Online conflicting wording.', '\\end{document}', ''].join('\n')
+
+  fs.writeFileSync(path.join(repo, 'source', 'main.tex'), baseTex, 'utf8')
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'base'])
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', wt, '-b', 'revise/R1', 'HEAD'])
+
+  fs.writeFileSync(path.join(wt, 'source', 'main.tex'), localTex, 'utf8')
+  execFileSync('git', ['-C', wt, 'add', 'source/main.tex'])
+  execFileSync('git', ['-C', wt, 'commit', '-q', '-m', 'Local edit'])
+
+  const cookiePath = path.join(root, 'mock.cookie')
+  fs.writeFileSync(cookiePath, 'overleaf.sid=conflict-tok-2\n', { mode: 0o600 })
+  fs.chmodSync(cookiePath, 0o600)
+
+  const projectId = '6af1234567890abcdef88882'
+  const mockSrv = createMockOverleafServer({
+    projectId,
+    cookieToken: 'conflict-tok-2',
+    dialect: 'classic-joinProjectResponse',
+    initialDocText: baseTex
+  })
+
+  await new Promise<void>((resolve) => mockSrv.server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = mockSrv.server.address() as { port: number }
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('studio.openReview', { worktreePath: wt })
+    await worker.request('studio.saveSyncConfig', {
+      worktreePath: wt,
+      projectUrl: `${baseUrl}/project/${projectId}`,
+      platformUpdate: {
+        id: 'mock-conflict',
+        kind: 'custom',
+        label: 'Mock Online',
+        baseUrl,
+        cookieMode: 'file',
+        cookieFilePath: cookiePath
+      }
+    })
+
+    // Part A: Push local edit -> then pull mirror matching our push -> MUST suppress self-echo!
+    const pre = await worker.request('studio.remoteSyncPreflight', { worktreePath: wt })
+    assert.equal(pre.ok, true)
+    assert.equal(pre.blocked, false)
+    const pushRes = await worker.request('studio.remoteSyncPush', {
+      worktreePath: wt,
+      selectedFiles: ['source/main.tex'],
+      mergeToMainAfter: false
+    })
+    assert.equal(pushRes.ok, true)
+    const echoCheck = await worker.request('studio.checkOnlineUpdates', { worktreePath: wt })
+    assert.equal(echoCheck.ok, true)
+    assert.equal(echoCheck.remoteMirror?.hasUpdates, false)
+
+    // Part B: Now introduce a genuine online conflict on the same sentence
+    mockSrv.setRemoteZip(createZipBuffer({ 'main.tex': onlineConflictTex }))
+    const conflictCheck = await worker.request('studio.checkOnlineUpdates', { worktreePath: wt })
+    assert.equal(conflictCheck.ok, true)
+    assert.equal(conflictCheck.remoteMirror?.hasUpdates, true)
+
+    // Safe merge (allowConflictMarkers=false) MUST auto-rollback with zero markers
+    const blockedMerge = await worker.request('studio.mergeOnlineUpdates', {
+      worktreePath: wt,
+      allowConflictMarkers: false
+    })
+    assert.equal(blockedMerge.ok, false)
+    assert.equal(blockedMerge.hasConflicts, true)
+    assert.deepEqual(blockedMerge.conflictedFiles, ['source/main.tex'])
+    assert.ok(blockedMerge.snapshotId)
+    assert.equal(fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8'), localTex)
+
+    // Explicit allowConflictMarkers=true writes markers & snapshot restores cleanly
+    const markedMerge = await worker.request('studio.mergeOnlineUpdates', {
+      worktreePath: wt,
+      allowConflictMarkers: true
+    })
+    assert.equal(markedMerge.ok, true)
+    assert.equal(markedMerge.hasConflicts, true)
+    assert.ok(markedMerge.snapshotId)
+    const markedDisk = fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8')
+    assert.ok(markedDisk.includes('<<<<<<<') && markedDisk.includes('Online conflicting wording.'))
+
+    // Rollback snapshot restores clean local state
+    const restored = await worker.request('studio.restoreSnapshot', {
+      worktreePath: wt,
+      snapshotId: markedMerge.snapshotId!
+    })
+    assert.equal(restored.ok, true)
+    assert.equal(fs.readFileSync(path.join(wt, 'source', 'main.tex'), 'utf8'), localTex)
+  } finally {
+    await worker.deactivate()
+    mockSrv.closeAll()
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

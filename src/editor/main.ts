@@ -100,6 +100,11 @@ let isCreatingWorktree = false
 let showOtherFiles = false
 let openCompareMenu: 'base' | 'target' | null = null
 let customBaseInputDraft = ''
+let customTargetInputDraft = ''
+let isCheckingOnline = false
+let isMergingOnline = false
+let dismissedOnlineMirrorCommit: string | null = null
+let savedLiveBaseBeforePreview: { baseMode: BaseRefMode; customBaseRef?: string } | null = null
 const GLOBAL_BAR_DISMISSED_KEY = 'reviseStudio.globalBarDismissed.v1'
 const GLOBAL_PILL_POS_KEY = 'reviseStudio.globalPillPos.v1'
 let showSnapshotsDrawer = false
@@ -187,6 +192,7 @@ let roundBusy = false
 let shellMounted = false
 let topbarHostEl: HTMLElement | null = null
 let compareBarHostEl: HTMLElement | null = null
+let studioBannerHostEl: HTMLElement | null = null
 let notesDrawerHostEl: HTMLElement | null = null
 let workspaceEl: HTMLElement | null = null
 let reviewPaneEl: HTMLElement | null = null
@@ -1416,6 +1422,7 @@ function mountShell(root: HTMLElement): void {
   root.innerHTML = `
     <header id="topbar-host" class="topbar"></header>
     <div id="compare-bar-host" class="compare-bar" hidden></div>
+    <div id="studio-banner-host" class="studio-banners" hidden></div>
     <div id="notes-drawer-host"></div>
     <div id="workspace" class="workspace">
       <button id="edge-restore-left" class="edge-restore-tab left hidden" data-action="restore-split" title="展开审阅栏（也可以向右拖）">
@@ -1465,6 +1472,7 @@ function mountShell(root: HTMLElement): void {
 
   topbarHostEl = document.getElementById('topbar-host')
   compareBarHostEl = document.getElementById('compare-bar-host')
+  studioBannerHostEl = document.getElementById('studio-banner-host')
   notesDrawerHostEl = document.getElementById('notes-drawer-host')
   workspaceEl = document.getElementById('workspace')
   reviewPaneEl = document.getElementById('review-pane')
@@ -2431,6 +2439,43 @@ function positionComparePopover(anchorEl: HTMLElement): void {
   comparePopoverEl.style.top = `${r.bottom + 6}px`
 }
 
+function formatShortIsoTime(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function formatFriendlyRefLabel(doc: ReviewDocument, ref?: string, sha?: string): string {
+  const cleanRef = (ref || '').trim()
+  const checkpoints = doc.checkpoints ?? []
+  const matchedCp = checkpoints.find(
+    (cp) => (cleanRef && cp.tag === cleanRef) || (sha && cp.commit.startsWith(sha))
+  )
+  if (matchedCp) {
+    return `#${matchedCp.passNumber} · ${matchedCp.label}`
+  }
+  const mirror = doc.remoteMirror
+  if (mirror && ((cleanRef && cleanRef === mirror.ref) || (sha && mirror.commit.startsWith(sha)))) {
+    const stamp = formatShortIsoTime(mirror.syncedAt)
+    return stamp ? L(`线上版 (${stamp})`, `Online (${stamp})`) : L('线上版', 'Online')
+  }
+  if (cleanRef) {
+    return cleanRef.replace(/^refs\/(heads|tags)\//, '').replace(/^revise-pass\/[^/]+\//, '#')
+  }
+  return sha ? sha.slice(0, 7) : ''
+}
+
+function isPreviewingOnlineMirror(doc: ReviewDocument | null): boolean {
+  if (!doc?.customTargetRef || !doc.remoteMirror) return false
+  return (
+    doc.customTargetRef === doc.remoteMirror.ref ||
+    doc.customTargetRef === doc.remoteMirror.commit ||
+    doc.targetRef === doc.remoteMirror.commit
+  )
+}
+
 function openCompareDropdown(kind: 'base' | 'target', anchorEl: HTMLElement): void {
   if (!currentDoc || isSwitchingBranch) return
   if (openCompareMenu === kind) {
@@ -2439,6 +2484,7 @@ function openCompareDropdown(kind: 'base' | 'target', anchorEl: HTMLElement): vo
   }
   openCompareMenu = kind
   customBaseInputDraft = currentDoc.customBaseRef || ''
+  customTargetInputDraft = currentDoc.customTargetRef || ''
   renderCompareBar()
   renderComparePopover(anchorEl)
 }
@@ -2452,6 +2498,8 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
   const defBr = doc.defaultBranch || 'main'
   const baseMode = doc.baseMode || 'merge-base'
   const branches = doc.availableBranches ?? []
+  const checkpoints = doc.checkpoints ?? []
+  const mirror = doc.remoteMirror ?? null
 
   if (openCompareMenu === 'base') {
     const defBranchInfo = branches.find((b) => b.name === defBr)
@@ -2463,6 +2511,7 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
       desc: string
       meta?: string
       badge?: string
+      badgeCls?: 'warn' | 'info' | 'ok' | 'neutral'
       active: boolean
     }) =>
       `<button type="button" class="compare-menu-item${opts.active ? ' active' : ''}" role="menuitemradio" aria-checked="${opts.active}" ` +
@@ -2470,15 +2519,15 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
       `<span class="cm-check">${opts.active ? icon('check', 13) : ''}</span>` +
       `<div class="cm-body">` +
       `<div class="cm-top"><span class="cm-title">${escapeHtml(opts.title)}</span>` +
-      (opts.badge ? `<span class="cm-pill warn">${escapeHtml(opts.badge)}</span>` : '') +
+      (opts.badge ? `<span class="cm-pill ${opts.badgeCls || 'warn'}">${escapeHtml(opts.badge)}</span>` : '') +
       (opts.meta ? `<span class="cm-sha">${escapeHtml(opts.meta)}</span>` : '') +
       `</div><div class="cm-desc">${escapeHtml(opts.desc)}</div></div></button>`
 
-    const checkpoints = doc.checkpoints ?? []
     const latestCp = checkpoints[0] ?? null
     const otherBranches = branches.filter((b) => b.name !== defBr && b.name !== doc.branch)
+    const mirrorStamp = formatShortIsoTime(mirror?.syncedAt)
     comparePopoverEl.innerHTML =
-      `<div class="cm-head">对比基线（左端原稿）</div>` +
+      `<div class="cm-head">${L('对比基线（左端起始阶段 A）', 'Baseline (Left Stage A)')}</div>` +
       `<div class="cm-list">` +
       (latestCp
         ? item({
@@ -2490,6 +2539,7 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
             ),
             meta: latestCp.shortCommit,
             badge: L('小轮焦点', 'Pass'),
+            badgeCls: 'info',
             active: baseMode === 'last-pass'
           })
         : '') +
@@ -2504,10 +2554,28 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
       item({
         mode: 'default-branch',
         title: `最新 ${defBr}`,
-        desc: `严格对照 ${defBr} 分支最新提交（含最近拉取的线上改动）`,
+        desc: `严格对照本地主分支 ${defBr} 最新提交`,
         meta: defBranchInfo?.headCommit,
         active: baseMode === 'default-branch'
       }) +
+      (mirror
+        ? item({
+            mode: 'custom',
+            customRef: mirror.ref,
+            title: L(
+              `最新线上版${mirrorStamp ? ` (${mirrorStamp})` : ''}`,
+              `Latest Online${mirrorStamp ? ` (${mirrorStamp})` : ''}`
+            ),
+            desc: L(
+              `只读线上镜像，未改动 ${defBr}；可选作左端基线对照本地进度`,
+              `Read-only online mirror (never mutates ${defBr})`
+            ),
+            meta: mirror.shortCommit,
+            badge: mirror.hasUpdates ? L(`${mirror.changedFiles.length} 文件更新`, `${mirror.changedFiles.length} updated`) : L('线上镜像', 'Online'),
+            badgeCls: mirror.hasUpdates ? 'warn' : 'neutral',
+            active: baseMode === 'custom' && (doc.customBaseRef === mirror.ref || doc.baseCommit === mirror.commit)
+          })
+        : '') +
       (doc.changelogPath
         ? item({
             mode: 'changelog',
@@ -2517,19 +2585,20 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
           })
         : '') +
       (checkpoints.length > 0
-        ? `<div class="cm-sep">${L('历史小轮里程碑', 'Pass Checkpoints')}</div>` +
+        ? `<div class="cm-sep">${L(`历史小轮里程碑（共 ${checkpoints.length} 个）`, `Pass Checkpoints (${checkpoints.length})`)}</div>` +
           checkpoints
-            .slice(0, 5)
-            .map((cp) =>
-              item({
+            .slice(0, 20)
+            .map((cp) => {
+              const dt = formatShortIsoTime(cp.createdAt) || cp.createdAt.slice(0, 10)
+              return item({
                 mode: 'custom',
                 customRef: cp.tag,
                 title: `#${cp.passNumber} · ${cp.label}`,
-                desc: cp.createdAt ? cp.createdAt.slice(0, 10) : cp.tag,
+                desc: dt || cp.tag,
                 meta: cp.shortCommit,
-                active: baseMode === 'custom' && doc.customBaseRef === cp.tag
+                active: baseMode === 'custom' && (doc.customBaseRef === cp.tag || doc.baseCommit === cp.commit)
               })
-            )
+            })
             .join('')
         : '') +
       (otherBranches.length > 0
@@ -2549,8 +2618,8 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
         : '') +
       `</div>` +
       `<div class="cm-custom-row">` +
-      `<input type="text" class="cm-custom-input" data-custom-base-input value="${escapeHtml(customBaseInputDraft)}" placeholder="或输入任意 Commit SHA / Tag…" />` +
-      `<button type="button" class="btn quiet sm" data-action="apply-custom-base">应用</button>` +
+      `<input type="text" class="cm-custom-input" data-custom-base-input value="${escapeHtml(customBaseInputDraft)}" placeholder="${escapeHtml(L('或输入任意 Commit SHA / Tag…', 'Or enter any Commit SHA / Tag…'))}" />` +
+      `<button type="button" class="btn quiet sm" data-action="apply-custom-base">${L('应用', 'Apply')}</button>` +
       `</div>`
   } else {
     const list =
@@ -2563,26 +2632,80 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
               isDefault: doc.branch === defBr,
               isCurrent: true,
               headCommit: doc.headCommit,
-              worktreePath: doc.isReadOnly ? null : doc.worktreePath,
+              worktreePath: doc.liveWorktreePath ?? (doc.isReadOnly ? null : doc.worktreePath),
               workspaceId: null,
               isMainWorktree: false,
               isDirty: false
             }
           ]
+    const mirrorStamp = formatShortIsoTime(mirror?.syncedAt)
+    const mirrorActive = Boolean(
+      doc.customTargetRef &&
+        mirror &&
+        (doc.customTargetRef === mirror.ref || doc.targetRef === mirror.commit)
+    )
+    const mirrorSectionHtml = mirror
+      ? `<div class="cm-sep">${L('线上镜像（只读预览）', 'Online Mirror (Read-Only Preview)')}</div>` +
+        `<div class="compare-menu-row">` +
+        `<button type="button" class="compare-menu-item${mirrorActive ? ' active' : ''}" role="menuitemradio" aria-checked="${mirrorActive}" ` +
+        `data-action="pick-target-stage" data-custom-target="${escapeHtml(mirror.ref)}">` +
+        `<span class="cm-check">${mirrorActive ? icon('check', 13) : ''}</span>` +
+        `<div class="cm-body">` +
+        `<div class="cm-top"><span class="cm-title">${escapeHtml(L(`最新线上版${mirrorStamp ? ` (${mirrorStamp})` : ''}`, `Latest Online${mirrorStamp ? ` (${mirrorStamp})` : ''}`))}</span>` +
+        (mirror.hasUpdates
+          ? `<span class="cm-pill warn">${escapeHtml(L(`+${mirror.changedFiles.length} 文件`, `+${mirror.changedFiles.length} files`))}</span>`
+          : `<span class="cm-pill neutral">${L('只读', 'Read-only')}</span>`) +
+        `<span class="cm-sha">${escapeHtml(mirror.shortCommit)}</span>` +
+        `</div><div class="cm-desc">${escapeHtml(L('以当前左端基线对照最新线上只读镜像', 'Compare current baseline against the read-only online mirror'))}</div></div></button>` +
+        (mirror.hasUpdates
+          ? `<button type="button" class="cm-quick-btn" data-action="preview-online-updates" title="${escapeHtml(L('自动对齐分叉基线，仅看本次线上新增改动', 'Auto-align ancestor base to inspect only incoming online edits'))}">${L('仅看新增', 'Delta')}</button>`
+          : '') +
+        `</div>`
+      : ''
+
+    const checkpointsSectionHtml =
+      checkpoints.length > 0
+        ? `<div class="cm-sep">${L(`历史小轮回看（右端目标阶段 B · 共 ${checkpoints.length} 个）`, `Pass History (Right Stage B · ${checkpoints.length})`)}</div>` +
+          checkpoints
+            .slice(0, 20)
+            .map((cp) => {
+              const active = Boolean(
+                doc.customTargetRef &&
+                  (doc.customTargetRef === cp.tag || doc.targetRef === cp.commit)
+              )
+              const dt = formatShortIsoTime(cp.createdAt) || cp.createdAt.slice(0, 10)
+              return (
+                `<div class="compare-menu-row">` +
+                `<button type="button" class="compare-menu-item${active ? ' active' : ''}" role="menuitemradio" aria-checked="${active}" ` +
+                `data-action="pick-target-stage" data-custom-target="${escapeHtml(cp.tag)}">` +
+                `<span class="cm-check">${active ? icon('check', 13) : ''}</span>` +
+                `<div class="cm-body">` +
+                `<div class="cm-top"><span class="cm-title">#${cp.passNumber} · ${escapeHtml(cp.label)}</span>` +
+                `<span class="cm-sha">${escapeHtml(cp.shortCommit)}</span>` +
+                `</div><div class="cm-desc">${escapeHtml(dt ? `${dt} · ${L('只读回看此阶段', 'Read-only snapshot')}` : cp.tag)}</div></div></button>` +
+                `<button type="button" class="cm-quick-btn" data-action="pick-pass-increment" data-pass-tag="${escapeHtml(cp.tag)}" title="${escapeHtml(L(`一键查看上一小轮 → #${cp.passNumber} 的纯增量改动`, `Inspect pure increment into pass #${cp.passNumber}`))}">${L('仅看本小轮', 'Pass diff')}</button>` +
+                `</div>`
+              )
+            })
+            .join('')
+        : ''
+
     comparePopoverEl.innerHTML =
-      `<div class="cm-head">切换目标版本（右端工作树 / 分支）</div>` +
+      `<div class="cm-head">${L('目标版本（右端工作树 / 分支 / 历史阶段 B）', 'Target (Worktree / Branch / Stage B)')}</div>` +
       `<div class="cm-list">` +
       list
         .map((b) => {
-          const active = b.name === doc.branch
+          const active = !doc.customTargetRef && b.name === doc.branch
+          const isReturningLive = Boolean(doc.customTargetRef && b.name === doc.branch && b.worktreePath)
           const pills: string[] = []
-          if (b.isMainWorktree) pills.push(`<span class="cm-pill neutral">主仓</span>`)
+          if (isReturningLive) pills.push(`<span class="cm-pill ok">${L('返回实时工作树', 'Return Live')}</span>`)
+          else if (b.isMainWorktree) pills.push(`<span class="cm-pill neutral">主仓</span>`)
           else if (b.worktreePath) pills.push(`<span class="cm-pill ok">Worktree</span>`)
           else pills.push(`<span class="cm-pill warn">只读</span>`)
           if (b.isDirty) pills.push(`<span class="cm-pill warn">未提交 ${b.dirtyCount ?? 1}</span>`)
           const subParts: string[] = []
-          if (b.worktreePath) subParts.push('可编辑、编译与派发 Bot')
-          else subParts.push('普通分支只读对比，切入后可一键建 Worktree')
+          if (b.worktreePath) subParts.push(L('当前工作树（可编辑、编译与派发 Bot）', 'Editable worktree (edit, compile & AI)'))
+          else subParts.push(L('普通分支只读对比，切入后可一键建 Worktree', 'Read-only branch preview'))
           if (b.aheadCount) subParts.push(`领先 ${defBr} ${b.aheadCount} 次提交`)
           return (
             `<button type="button" class="compare-menu-item${active ? ' active' : ''}" role="menuitemradio" aria-checked="${active}" ` +
@@ -2596,11 +2719,26 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
           )
         })
         .join('') +
+      mirrorSectionHtml +
+      checkpointsSectionHtml +
+      `</div>` +
+      `<div class="cm-custom-row">` +
+      `<input type="text" class="cm-custom-input" data-custom-target-input value="${escapeHtml(customTargetInputDraft)}" placeholder="${escapeHtml(L('或输入任意目标 Commit SHA / Tag…', 'Or enter target Commit SHA / Tag…'))}" />` +
+      `<button type="button" class="btn quiet sm" data-action="apply-custom-target">${L('回看', 'View')}</button>` +
       `</div>`
   }
 
   comparePopoverEl.hidden = false
   if (anchorEl) positionComparePopover(anchorEl)
+}
+
+function captureLiveBaseBeforePreview(doc: ReviewDocument): void {
+  if (!doc.customTargetRef && !savedLiveBaseBeforePreview) {
+    savedLiveBaseBeforePreview = {
+      baseMode: doc.baseMode || 'merge-base',
+      ...(doc.customBaseRef ? { customBaseRef: doc.customBaseRef } : {})
+    }
+  }
 }
 
 async function switchBaseComparison(
@@ -2612,12 +2750,14 @@ async function switchBaseComparison(
   isSwitchingBranch = true
   renderCompareBar()
   try {
+    const liveWt = currentDoc.liveWorktreePath ?? (currentDoc.isReadOnly ? null : currentDoc.worktreePath)
     const res = await orca.plugin.request('studio.switchComparison', {
-      worktreePath: currentDoc.worktreePath,
+      worktreePath: liveWt || currentDoc.worktreePath,
       targetBranch: currentDoc.branch,
-      targetWorktreePath: currentDoc.isReadOnly ? null : currentDoc.worktreePath,
+      targetWorktreePath: liveWt,
       baseMode: nextBaseMode,
-      ...(customBaseRef ? { customBaseRef } : {})
+      ...(customBaseRef ? { customBaseRef } : {}),
+      ...(currentDoc.customTargetRef ? { customTargetRef: currentDoc.customTargetRef } : {})
     })
     if (!res.ok || !res.document) {
       showToast(`切换基线失败：${res.error || '无效的 Commit 或分支'}`, 'error')
@@ -2640,10 +2780,313 @@ async function switchBaseComparison(
   }
 }
 
+async function switchStageComparison(opts: {
+  baseMode?: BaseRefMode
+  customBaseRef?: string
+  customTargetRef: string | null
+  toastPrefix?: string
+}): Promise<void> {
+  if (!currentDoc || isSwitchingBranch) return
+  closeCompareMenu()
+  if (opts.customTargetRef) {
+    captureLiveBaseBeforePreview(currentDoc)
+  }
+  const liveWt = currentDoc.liveWorktreePath ?? (currentDoc.isReadOnly ? null : currentDoc.worktreePath)
+  const nextBaseMode = opts.baseMode ?? currentDoc.baseMode ?? 'merge-base'
+  const nextCustomBase =
+    opts.customBaseRef !== undefined
+      ? opts.customBaseRef
+      : nextBaseMode === 'custom'
+        ? currentDoc.customBaseRef
+        : undefined
+
+  isSwitchingBranch = true
+  renderCompareBar()
+  renderStudioBanners()
+  try {
+    const res = await orca.plugin.request('studio.switchComparison', {
+      worktreePath: liveWt || currentDoc.worktreePath,
+      targetBranch: currentDoc.branch,
+      targetWorktreePath: liveWt,
+      baseMode: nextBaseMode,
+      ...(nextCustomBase ? { customBaseRef: nextCustomBase } : {}),
+      customTargetRef: opts.customTargetRef
+    })
+    if (!res.ok || !res.document) {
+      showToast(L(`切换阶段对比失败：${res.error || '无效的提交或标签'}`, `Stage compare failed: ${res.error || 'Invalid ref'}`), 'error')
+      return
+    }
+    if (!opts.customTargetRef) {
+      savedLiveBaseBeforePreview = null
+    }
+    applyCommentDrafts(res.document)
+    currentDoc = res.document
+    editingHunkIds.clear()
+    inlineEditDrafts.clear()
+    openComposerIds.clear()
+    selectedHunkIds.clear()
+    selectedImageIds.clear()
+    imageAssetsCache.clear()
+    pdfMatchCache.clear()
+    focusedHunkId =
+      (currentDoc.hunks.find((h) => h.status === 'pending') ?? currentDoc.hunks[0])?.hunkId ?? null
+    syncWorktreeWatcher(currentDoc.worktreePath, Boolean(currentDoc.isReadOnly))
+    render()
+    void loadComments()
+    const imgCount = currentDoc.imageChanges?.length ?? 0
+    const countText = L(
+      `共 ${currentDoc.hunks.length} 处文字改动${imgCount > 0 ? `、${imgCount} 张图片变化` : ''}`,
+      `${currentDoc.hunks.length} text hunk(s)${imgCount > 0 ? `, ${imgCount} figure(s)` : ''}`
+    )
+    if (opts.toastPrefix) {
+      showToast(`${opts.toastPrefix}（${countText}）`)
+    } else if (currentDoc.customTargetRef) {
+      showToast(
+        L(
+          `只读历史对比：${currentDoc.baseLabel || currentDoc.baseCommit.slice(0, 7)} → ${currentDoc.targetLabel || currentDoc.customTargetRef}（${countText}）`,
+          `Read-only history: ${currentDoc.baseLabel || currentDoc.baseCommit.slice(0, 7)} → ${currentDoc.targetLabel || currentDoc.customTargetRef} (${countText})`
+        )
+      )
+    } else {
+      showToast(L(`已返回实时工作树 ${currentDoc.branch}（${countText}）`, `Returned to live worktree ${currentDoc.branch} (${countText})`))
+    }
+  } finally {
+    isSwitchingBranch = false
+    renderCompareBar()
+    renderStudioBanners()
+  }
+}
+
+async function previewPassIncrement(passTag: string): Promise<void> {
+  if (!currentDoc) return
+  const cps = currentDoc.checkpoints ?? []
+  const idx = cps.findIndex((c) => c.tag === passTag)
+  const cp = idx >= 0 ? cps[idx] : null
+  if (!cp) {
+    await switchStageComparison({ customTargetRef: passTag })
+    return
+  }
+  const prevCp = idx + 1 < cps.length ? cps[idx + 1] : null
+  if (prevCp) {
+    await switchStageComparison({
+      baseMode: 'custom',
+      customBaseRef: prevCp.tag,
+      customTargetRef: cp.tag,
+      toastPrefix: L(
+        `回看小轮增量：#${prevCp.passNumber} → #${cp.passNumber}（${cp.label}）`,
+        `Pass increment: #${prevCp.passNumber} → #${cp.passNumber} (${cp.label})`
+      )
+    })
+  } else {
+    await switchStageComparison({
+      baseMode: 'merge-base',
+      customBaseRef: undefined,
+      customTargetRef: cp.tag,
+      toastPrefix: L(
+        `回看首小轮增量：分叉点 → #${cp.passNumber}（${cp.label}）`,
+        `First pass increment: merge-base → #${cp.passNumber} (${cp.label})`
+      )
+    })
+  }
+}
+
+async function previewOnlineUpdates(override?: { mirrorRef?: string; baseCommit?: string }): Promise<void> {
+  if (!currentDoc) return
+  const mirror = currentDoc.remoteMirror
+  const targetRef = override?.mirrorRef || mirror?.ref
+  const baseCommit = override?.baseCommit || mirror?.baseCommit
+  if (!targetRef) {
+    showToast(L('尚未拉取到线上镜像，请先点「检查线上」。', 'No online mirror yet — click "Check Online" first.'), 'error')
+    return
+  }
+  await switchStageComparison({
+    baseMode: baseCommit ? 'custom' : 'merge-base',
+    customBaseRef: baseCommit || undefined,
+    customTargetRef: targetRef,
+    toastPrefix: L('只读预览线上改动（未改动主分支与工作树）', 'Read-only preview of online changes (main & worktree untouched)')
+  })
+}
+
+async function returnToLiveWorktree(): Promise<void> {
+  if (!currentDoc) return
+  const fallbackMode: BaseRefMode = (currentDoc.checkpoints?.length ?? 0) > 0 ? 'last-pass' : 'merge-base'
+  const restored = savedLiveBaseBeforePreview ?? { baseMode: fallbackMode }
+  await switchStageComparison({
+    baseMode: restored.baseMode,
+    customBaseRef: restored.baseMode === 'custom' ? restored.customBaseRef : undefined,
+    customTargetRef: null
+  })
+}
+
+async function checkOnlineUpdatesAction(): Promise<void> {
+  if (!currentDoc || isCheckingOnline) return
+  const liveWt = currentDoc.liveWorktreePath || currentDoc.worktreePath
+  isCheckingOnline = true
+  renderCompareBar()
+  renderStudioBanners()
+  try {
+    const res = await orca.plugin.request(
+      'studio.checkOnlineUpdates',
+      { worktreePath: liveWt },
+      { timeoutMs: 120_000 }
+    )
+    if (!res.ok) {
+      showToast(L(`检查线上更新失败：${res.error || '未知错误'}`, `Online check failed: ${res.error || 'Unknown error'}`), 'error')
+      return
+    }
+    if (res.remoteMirror?.hasUpdates) {
+      dismissedOnlineMirrorCommit = null
+    }
+    if (currentDoc.customTargetRef) {
+      currentDoc.remoteMirror = res.remoteMirror
+      renderCompareBar()
+      renderStudioBanners()
+    } else if (res.document) {
+      applyCommentDrafts(res.document)
+      currentDoc = res.document
+      render()
+    }
+    if (res.newCommentsCount > 0) {
+      void loadComments()
+    }
+    showToast(res.summary || L('线上版本检查完成。', 'Online version check completed.'))
+  } catch (err) {
+    showToast(
+      L(`检查线上更新异常：${err instanceof Error ? err.message : String(err)}`, `Online check error: ${err instanceof Error ? err.message : String(err)}`),
+      'error'
+    )
+  } finally {
+    isCheckingOnline = false
+    renderCompareBar()
+    renderStudioBanners()
+  }
+}
+
+async function mergeOnlineUpdatesAction(): Promise<void> {
+  if (!currentDoc || isMergingOnline) return
+  const liveWt = currentDoc.liveWorktreePath ?? (currentDoc.isReadOnly ? null : currentDoc.worktreePath)
+  if (!liveWt) {
+    showToast(L('当前分支没有可编辑工作树，请先创建 Worktree 再合入线上改动。', 'Create an editable worktree for this branch before merging online updates.'), 'error')
+    return
+  }
+  const mirror = currentDoc.remoteMirror
+  const stamp = formatShortIsoTime(mirror?.syncedAt)
+  const fileCount = mirror?.changedFiles?.length ?? 0
+  const defBr = currentDoc.defaultBranch || 'main'
+  const confirmed = await showConfirmDialog({
+    title: L('安全合入线上改动到当前分支', 'Safely Merge Online Updates'),
+    message: L(
+      `将把线上只读镜像${stamp ? `（${stamp}）` : ''}${fileCount > 0 ? `的 ${fileCount} 个变动文件` : ''}三方合入当前工作树分支「${currentDoc.branch}」：\n\n• 合入前自动创建安全快照，随时可一键无损回退\n• 绝不修改主分支 ${defBr}，也不必开启新大轮\n• 无冲突时自动记为一个新的「线上同步」小轮里程碑，并完整保留你当前的未提交改动\n• 若同一段落有重叠冲突，将自动安全回滚零改动`,
+      `3-way merge the read-only online mirror${stamp ? ` (${stamp})` : ''} into branch "${currentDoc.branch}":\n\n• Creates a safety snapshot first for 1-click rollback\n• Never mutates ${defBr} or forces a new major round\n• Auto-tags a new "Online Sync" pass checkpoint on clean merge while keeping uncommitted edits intact\n• Auto-rolls back with zero changes if overlapping conflicts occur`
+    ),
+    confirmLabel: L('安全合入', 'Safe Merge')
+  })
+  if (!confirmed) return
+
+  isMergingOnline = true
+  renderCompareBar()
+  renderStudioBanners()
+  try {
+    const res = await orca.plugin.request(
+      'studio.mergeOnlineUpdates',
+      {
+        worktreePath: liveWt,
+        allowConflictMarkers: false,
+        switchBaseToCheckpoint: true
+      },
+      { timeoutMs: 120_000 }
+    )
+    if (!res.ok) {
+      if (res.hasConflicts && !res.requiresCleanWorktree) {
+        const filesHint =
+          res.conflictedFiles && res.conflictedFiles.length > 0
+            ? `\n\n${L('冲突文件：', 'Conflicted files: ')}${res.conflictedFiles.join(', ')}`
+            : ''
+        const forceMarkers = await showConfirmDialog({
+          title: L('检测到同段重叠冲突（已安全回滚）', 'Overlapping Conflicts Detected (Rolled Back)'),
+          message:
+            (res.error || L('本地修改与线上版本存在重叠冲突，已自动回滚未改动任何文件。', 'Local edits overlap with online changes; safely rolled back.')) +
+            filesHint +
+            L(
+              '\n\n你可以点「取消」先去查看线上改动，或点「保留冲突标记合入」在工作树里写入标准 Git 冲突标记（<<<<<<< / ======= / >>>>>>>）后手动或交由 Bot 融合（已存安全快照可随时回退）。',
+              '\n\nClick Cancel to inspect the online diff first, or choose "Merge with Conflict Markers" to resolve manually or with an AI Bot (rollback snapshot saved).'
+            ),
+          confirmLabel: L('保留冲突标记合入', 'Merge with Conflict Markers'),
+          danger: true
+        })
+        if (!forceMarkers) {
+          return
+        }
+        const retryRes = await orca.plugin.request(
+          'studio.mergeOnlineUpdates',
+          {
+            worktreePath: liveWt,
+            allowConflictMarkers: true,
+            switchBaseToCheckpoint: true
+          },
+          { timeoutMs: 120_000 }
+        )
+        if (!retryRes.ok) {
+          showToast(retryRes.error || L('带冲突标记合入失败。', 'Conflict-marker merge failed.'), 'error')
+          return
+        }
+        savedLiveBaseBeforePreview = null
+        dismissedOnlineMirrorCommit = null
+        if (retryRes.document) {
+          applyCommentDrafts(retryRes.document)
+          currentDoc = retryRes.document
+          imageAssetsCache.clear()
+          pdfMatchCache.clear()
+          syncWorktreeWatcher(currentDoc.worktreePath, Boolean(currentDoc.isReadOnly))
+          render()
+          void loadComments()
+        }
+        showToast(retryRes.summary || L('已保留冲突标记合入，请解决冲突。', 'Merged with conflict markers.'))
+        return
+      }
+      showToast(res.error || L('合入线上改动失败。', 'Failed to merge online updates.'), 'error')
+      return
+    }
+
+    savedLiveBaseBeforePreview = null
+    dismissedOnlineMirrorCommit = null
+    if (res.document) {
+      applyCommentDrafts(res.document)
+      currentDoc = res.document
+      editingHunkIds.clear()
+      inlineEditDrafts.clear()
+      openComposerIds.clear()
+      selectedHunkIds.clear()
+      selectedImageIds.clear()
+      imageAssetsCache.clear()
+      pdfMatchCache.clear()
+      focusedHunkId =
+        (currentDoc.hunks.find((h) => h.status === 'pending') ?? currentDoc.hunks[0])?.hunkId ?? null
+      syncWorktreeWatcher(currentDoc.worktreePath, Boolean(currentDoc.isReadOnly))
+      render()
+      void loadComments()
+    }
+    showToast(res.summary || L('已安全合入线上改动。', 'Online updates merged safely.'))
+  } catch (err) {
+    showToast(
+      L(`合入线上改动异常：${err instanceof Error ? err.message : String(err)}`, `Online merge error: ${err instanceof Error ? err.message : String(err)}`),
+      'error'
+    )
+  } finally {
+    isMergingOnline = false
+    renderCompareBar()
+    renderStudioBanners()
+  }
+}
+
 async function switchTargetBranch(nextBranch: string): Promise<void> {
   if (!currentDoc || isSwitchingBranch) return
   closeCompareMenu()
-  if (nextBranch === currentDoc.branch) return
+  if (nextBranch === currentDoc.branch && !currentDoc.customTargetRef) return
+  if (nextBranch === currentDoc.branch && currentDoc.customTargetRef) {
+    await returnToLiveWorktree()
+    return
+  }
   const branchInfo = (currentDoc.availableBranches ?? []).find((b) => b.name === nextBranch)
   isSwitchingBranch = true
   renderCompareBar()
@@ -2653,12 +3096,14 @@ async function switchTargetBranch(nextBranch: string): Promise<void> {
       targetBranch: nextBranch,
       targetWorktreePath: branchInfo?.worktreePath ?? null,
       baseMode: currentDoc.baseMode || 'merge-base',
-      ...(currentDoc.customBaseRef ? { customBaseRef: currentDoc.customBaseRef } : {})
+      ...(currentDoc.customBaseRef ? { customBaseRef: currentDoc.customBaseRef } : {}),
+      customTargetRef: null
     })
     if (!res.ok || !res.document) {
       showToast(`切换分支失败：${res.error || '未知错误'}`, 'error')
       return
     }
+    savedLiveBaseBeforePreview = null
     const prevBranch = currentDoc?.branch
     applyCommentDrafts(res.document)
     currentDoc = res.document
@@ -2699,6 +3144,106 @@ async function switchTargetBranch(nextBranch: string): Promise<void> {
   }
 }
 
+function renderStudioBanners(): void {
+  if (!studioBannerHostEl) return
+  if (!currentDoc || !currentDoc.worktreePath) {
+    studioBannerHostEl.hidden = true
+    studioBannerHostEl.innerHTML = ''
+    return
+  }
+  const doc = currentDoc
+  const defBr = doc.defaultBranch || 'main'
+  const mirror = doc.remoteMirror ?? null
+  const previewingOnline = isPreviewingOnlineMirror(doc)
+  const banners: string[] = []
+
+  if (doc.customTargetRef) {
+    const baseText =
+      doc.baseMode === 'custom'
+        ? formatFriendlyRefLabel(doc, doc.customBaseRef, doc.baseCommit)
+        : doc.baseLabel || doc.baseCommit.slice(0, 7)
+    const targetText = doc.targetLabel || formatFriendlyRefLabel(doc, doc.customTargetRef, doc.headCommit)
+    const imgCount = doc.imageChanges?.length ?? 0
+    const summaryCounts = L(
+      `${doc.hunks.length} 处文字${imgCount > 0 ? ` · ${imgCount} 张图` : ''}`,
+      `${doc.hunks.length} hunk(s)${imgCount > 0 ? ` · ${imgCount} fig(s)` : ''}`
+    )
+    const canMergeFromPreview = Boolean(previewingOnline && mirror?.hasUpdates && doc.liveWorktreePath)
+    banners.push(
+      `<div class="studio-banner ${previewingOnline ? 'online-preview' : 'history'}">` +
+        `<div class="studio-banner-main">` +
+        `<span class="studio-banner-ico">${icon(previewingOnline ? 'cloudUpload' : 'history', 14)}</span>` +
+        `<div class="studio-banner-copy">` +
+        `<strong>${escapeHtml(
+          previewingOnline
+            ? L('只读预览线上新改动', 'Read-Only Preview of Online Changes')
+            : L('只读历史阶段对比', 'Read-Only Stage Comparison')
+        )}</strong>` +
+        `<span class="studio-banner-range">${escapeHtml(baseText)} <code>${escapeHtml(doc.baseCommit.slice(0, 7))}</code> → ${escapeHtml(targetText)} <code>${escapeHtml(doc.headCommit)}</code>（${escapeHtml(summaryCounts)}）</span>` +
+        `<span class="studio-banner-sub">${escapeHtml(
+          L('工作树文件与已有采纳记录均完好不受影响。', 'Your live worktree edits and review decisions remain untouched.')
+        )}</span>` +
+        `</div></div>` +
+        `<div class="studio-banner-actions">` +
+        (canMergeFromPreview
+          ? `<button type="button" class="btn primary sm" data-action="merge-online-updates"${isMergingOnline || isSwitchingBranch ? ' disabled' : ''}>` +
+            `${isMergingOnline ? `${icon('loader', 12, 'spin')}${L('合入中…', 'Merging…')}` : `${icon('gitMerge', 12)}${L('安全合入当前分支', 'Safe Merge into Branch')}`}</button>`
+          : '') +
+        `<button type="button" class="btn ${canMergeFromPreview ? 'quiet' : 'primary'} sm" data-action="return-live-worktree"${isSwitchingBranch ? ' disabled' : ''}>` +
+        `${icon('undo', 12)}${escapeHtml(L(`返回工作树 (${doc.branch})`, `Return to ${doc.branch}`))}</button>` +
+        `</div></div>`
+    )
+  }
+
+  if (
+    mirror?.hasUpdates &&
+    !previewingOnline &&
+    dismissedOnlineMirrorCommit !== mirror.commit
+  ) {
+    const stamp = formatShortIsoTime(mirror.syncedAt)
+    const previewFiles = mirror.changedFiles.slice(0, 3)
+    const extraCount = Math.max(0, mirror.changedFiles.length - previewFiles.length)
+    const canMerge = Boolean(doc.liveWorktreePath || !doc.isReadOnly)
+    banners.push(
+      `<div class="studio-banner online-update">` +
+        `<div class="studio-banner-main">` +
+        `<span class="studio-banner-ico">${icon('cloudUpload', 14)}</span>` +
+        `<div class="studio-banner-copy">` +
+        `<strong>${escapeHtml(
+          L(
+            `检测到线上新改动${stamp ? `（${stamp}）` : ''} · ${mirror.changedFiles.length} 个文件`,
+            `Online updates available${stamp ? ` (${stamp})` : ''} · ${mirror.changedFiles.length} file(s)`
+          )
+        )}</strong>` +
+        `<span class="studio-banner-files">${previewFiles.map((f) => `<code>${escapeHtml(f)}</code>`).join(' ')}${extraCount > 0 ? ` <span class="studio-banner-sub">+${extraCount}</span>` : ''}</span>` +
+        `<span class="studio-banner-sub">${escapeHtml(
+          L(
+            `已隔离存于只读镜像（未改动 ${defBr}），可先逐条查看，再一键合入当前分支记为新小轮。`,
+            `Stored in a read-only mirror (${defBr} untouched). Preview changes first or safely merge as a new pass.`
+          )
+        )}</span>` +
+        `</div></div>` +
+        `<div class="studio-banner-actions">` +
+        `<button type="button" class="btn sm" data-action="preview-online-updates"${isSwitchingBranch || isMergingOnline ? ' disabled' : ''}>${icon('history', 12)}${L('查看线上改动', 'Preview Online')}</button>` +
+        (canMerge
+          ? `<button type="button" class="btn primary sm" data-action="merge-online-updates"${isMergingOnline || isSwitchingBranch ? ' disabled' : ''}>` +
+            `${isMergingOnline ? `${icon('loader', 12, 'spin')}${L('合入中…', 'Merging…')}` : `${icon('gitMerge', 12)}${L('安全合入当前分支', 'Safe Merge')}`}</button>`
+          : '') +
+        `<button type="button" class="btn quiet sm" data-action="check-online-updates"${isCheckingOnline ? ' disabled' : ''} title="${escapeHtml(L('重新从线上只读拉取一次', 'Re-check online mirror'))}">${isCheckingOnline ? icon('loader', 12, 'spin') : icon('refresh', 12)}</button>` +
+        `<button type="button" class="btn quiet sm" data-action="dismiss-online-banner" title="${escapeHtml(L('暂不提示此线上版本（有更新版本时会自动再提示）', 'Dismiss for this online commit'))}">${icon('x', 12)}</button>` +
+        `</div></div>`
+    )
+  }
+
+  if (banners.length === 0) {
+    studioBannerHostEl.hidden = true
+    studioBannerHostEl.innerHTML = ''
+    return
+  }
+  studioBannerHostEl.hidden = false
+  studioBannerHostEl.innerHTML = banners.join('')
+}
+
 function renderCompareBar(): void {
   if (!compareBarHostEl) return
   if (!currentDoc || !currentDoc.worktreePath) {
@@ -2711,6 +3256,8 @@ function renderCompareBar(): void {
   const baseMode = doc.baseMode || 'merge-base'
   const branches = doc.availableBranches ?? []
   const curBranchInfo = branches.find((b) => b.name === doc.branch)
+  const mirror = doc.remoteMirror ?? null
+  const previewingOnline = isPreviewingOnlineMirror(doc)
 
   const latestCp = (doc.checkpoints ?? [])[0] ?? null
   const baseShortLabel =
@@ -2722,15 +3269,23 @@ function renderCompareBar(): void {
         ? `最新 ${defBr}`
         : baseMode === 'changelog'
           ? '台账基线'
-          : baseMode === 'custom' && doc.customBaseRef
-            ? doc.customBaseRef.replace(/^revise-pass\/[^/]+\//, '#').slice(0, 16)
+          : baseMode === 'custom'
+            ? formatFriendlyRefLabel(doc, doc.customBaseRef, doc.baseCommit).slice(0, 22)
             : `分叉点 (${defBr})`
 
-  const targetRoleTag = doc.isReadOnly
-    ? `<span class="picker-tag warn">只读</span>`
-    : curBranchInfo?.isMainWorktree
-      ? `<span class="picker-tag neutral">主仓</span>`
-      : `<span class="picker-tag ok">WT</span>`
+  const targetDisplayLabel = doc.customTargetRef
+    ? (doc.targetLabel || formatFriendlyRefLabel(doc, doc.customTargetRef, doc.headCommit)).slice(0, 24)
+    : doc.branch
+
+  const targetRoleTag = doc.customTargetRef
+    ? previewingOnline
+      ? `<span class="picker-tag warn">${L('线上预览', 'Online')}</span>`
+      : `<span class="picker-tag info">${L('历史回看', 'History')}</span>`
+    : doc.isReadOnly
+      ? `<span class="picker-tag warn">只读</span>`
+      : curBranchInfo?.isMainWorktree
+        ? `<span class="picker-tag neutral">主仓</span>`
+        : `<span class="picker-tag ok">WT</span>`
 
   const loc = uiLocale()
   const clSource = doc.changelogSource
@@ -2747,33 +3302,47 @@ function renderCompareBar(): void {
       ? `<button class="btn quiet sm${isGlobalBarShouldExpand() ? ' active' : ''}" data-action="toggle-global-bar" title="${L('唤出 / 收起 AI 整篇指令栏（快捷键 G）；勾选改动项时也会自动出现', 'Toggle global AI command bar (shortcut G); auto-opens on multi-select')}">${icon('sparkles', 12)}${L('AI 指令', 'AI Bar')}</button>`
       : ''
 
+  const onlineCheckBtnHtml =
+    `<button class="btn quiet sm online-check-trigger${mirror?.hasUpdates ? ' has-updates' : ''}" data-action="check-online-updates"${isCheckingOnline || isMergingOnline ? ' disabled' : ''} title="${escapeHtml(
+      L(
+        '只读拉取线上最新版到本地镜像（绝不改动 main），有改动时在顶部提示审阅或安全合入',
+        'Pull latest online snapshot into a read-only mirror (never touches main)'
+      )
+    )}">${isCheckingOnline ? icon('loader', 12, 'spin') : icon('download', 12)}${mirror?.hasUpdates ? '<span class="online-dot"></span>' : ''}${L('检查线上', 'Check Online')}</button>`
+
   const roundBtnBadge = latestCp ? ` <span class="round-pass-badge">#${latestCp.passNumber}</span>` : ''
-  const closeoutTools = doc.isReadOnly
-    ? `<span class="ro-pill">${icon('alert', 12)}${L('只读对比', 'Read-only')}</span>` +
+  const closeoutTools = doc.customTargetRef && doc.liveWorktreePath
+    ? `<span class="ro-pill">${icon('history', 12)}${L('只读回看', 'History View')}</span>` +
       clBtnHtml +
-      `<button class="btn primary sm" data-action="create-worktree"${isCreatingWorktree ? ' disabled' : ''}>` +
-      `${isCreatingWorktree ? `${icon('loader', 12, 'spin')}${t(loc, 'app.loading')}` : `${icon('branch', 12)}${t(loc, 'ed.createWorktreeBtn')}`}</button>`
-    : `<span class="live-dot" title="${L('已开启工作树静默监听：外部修改会自动同步', 'Live worktree watcher active: external edits sync automatically')}">${icon('refresh', 11)}${L('实时同步', 'Live')}</span>` +
-      `<span class="tool-sep"></span>` +
-      aiSummonBtnHtml +
-      `<button class="btn quiet sm round-trigger" data-action="open-round-modal"${isGitClosing || roundBusy ? ' disabled' : ''} title="${L('敲定本小轮进入下一小轮，或结束本大轮合入主分支并开启下一大轮', 'Finalize pass checkpoint, or close out round into main & start next round')}">${icon('flag', 12)}${L('轮次敲定', 'Pass / Round')}${roundBtnBadge}</button>` +
-      clBtnHtml +
-      `<button class="btn sm sync-trigger" data-action="open-sync-modal" title="${L('可选：绑定 Overleaf 或任意自建 Overleaf CE 项目链接进行先拉后推安全同步', 'Optional: bind Overleaf or any self-hosted Overleaf CE project URL for pull-before-push sync')}">${icon('cloudUpload', 12)}${doc.remoteBinding ? L('同步线上', 'Cloud Sync') : L('线上同步', 'Overleaf Sync')}</button>`
+      `<button class="btn primary sm" data-action="return-live-worktree"${isSwitchingBranch ? ' disabled' : ''}>` +
+      `${icon('undo', 12)}${escapeHtml(L(`返回工作树 (${doc.branch})`, `Return to ${doc.branch}`))}</button>`
+    : doc.isReadOnly
+      ? `<span class="ro-pill">${icon('alert', 12)}${L('只读对比', 'Read-only')}</span>` +
+        clBtnHtml +
+        `<button class="btn primary sm" data-action="create-worktree"${isCreatingWorktree ? ' disabled' : ''}>` +
+        `${isCreatingWorktree ? `${icon('loader', 12, 'spin')}${t(loc, 'app.loading')}` : `${icon('branch', 12)}${t(loc, 'ed.createWorktreeBtn')}`}</button>`
+      : `<span class="live-dot" title="${L('已开启工作树静默监听：外部修改会自动同步', 'Live worktree watcher active: external edits sync automatically')}">${icon('refresh', 11)}${L('实时同步', 'Live')}</span>` +
+        `<span class="tool-sep"></span>` +
+        aiSummonBtnHtml +
+        `<button class="btn quiet sm round-trigger" data-action="open-round-modal"${isGitClosing || roundBusy ? ' disabled' : ''} title="${L('敲定本小轮进入下一小轮，或结束本大轮合入主分支并开启下一大轮', 'Finalize pass checkpoint, or close out round into main & start next round')}">${icon('flag', 12)}${L('轮次敲定', 'Pass / Round')}${roundBtnBadge}</button>` +
+        clBtnHtml +
+        onlineCheckBtnHtml +
+        `<button class="btn sm sync-trigger" data-action="open-sync-modal" title="${L('可选：绑定 Overleaf 或任意自建 Overleaf CE 项目链接进行先拉后推安全同步', 'Optional: bind Overleaf or any self-hosted Overleaf CE project URL for pull-before-push sync')}">${icon('cloudUpload', 12)}${doc.remoteBinding ? L('同步线上', 'Cloud Sync') : L('线上同步', 'Overleaf Sync')}</button>`
 
   compareBarHostEl.hidden = false
   compareBarHostEl.innerHTML =
     `<div class="compare-group">` +
     `<div class="compare-rail">` +
-    `<button type="button" class="compare-picker-btn${openCompareMenu === 'base' ? ' open' : ''}" data-action="open-base-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'base'}"${isSwitchingBranch ? ' disabled' : ''} title="${L('点击切换对比基线（原稿版本）', 'Switch baseline ref')}">` +
+    `<button type="button" class="compare-picker-btn${openCompareMenu === 'base' ? ' open' : ''}" data-action="open-base-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'base'}"${isSwitchingBranch ? ' disabled' : ''} title="${L('点击切换对比基线（左端起始阶段 A）', 'Switch baseline ref (Stage A)')}">` +
     `<span class="picker-k">${t(loc, 'ed.baseLabel')}</span>` +
     `<span class="picker-v">${escapeHtml(baseShortLabel)}</span>` +
     `<span class="picker-sha">${escapeHtml(doc.baseCommit.slice(0, 7))}</span>` +
     `${icon('chevronDown', 12, 'picker-chev')}` +
     `</button>` +
     `<span class="compare-arrow">${icon('arrowRight', 13)}</span>` +
-    `<button type="button" class="compare-picker-btn${openCompareMenu === 'target' ? ' open' : ''}" data-action="open-target-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'target'}"${isSwitchingBranch ? ' disabled' : ''} title="${L('点击切换本论文的其他分支或 Worktree', 'Switch target branch or worktree')}">` +
-    `${icon('branch', 12, 'picker-ico')}` +
-    `<span class="picker-v mono">${escapeHtml(doc.branch)}</span>` +
+    `<button type="button" class="compare-picker-btn${openCompareMenu === 'target' ? ' open' : ''}" data-action="open-target-menu" aria-haspopup="menu" aria-expanded="${openCompareMenu === 'target'}"${isSwitchingBranch ? ' disabled' : ''} title="${L('点击切换分支、实时工作树、历史小轮或线上镜像（右端目标阶段 B）', 'Switch target branch, worktree, historical pass, or online mirror (Stage B)')}">` +
+    `${icon(doc.customTargetRef ? 'history' : 'branch', 12, 'picker-ico')}` +
+    `<span class="picker-v${doc.customTargetRef ? '' : ' mono'}">${escapeHtml(targetDisplayLabel)}</span>` +
     targetRoleTag +
     `<span class="picker-sha">${escapeHtml(doc.headCommit || 'WT')}</span>` +
     `${icon('chevronDown', 12, 'picker-chev')}` +
@@ -2922,17 +3491,20 @@ function renderRoundModal(): void {
   const historyHtml =
     checkpoints.length > 0
       ? `<div class="round-history">` +
-        `<div class="round-history-head">${L('本分支已敲定的小轮里程碑', 'Pass Checkpoints on This Branch')}</div>` +
+        `<div class="round-history-head">${L(`本分支已敲定的小轮里程碑（共 ${checkpoints.length} 个）`, `Pass Checkpoints on This Branch (${checkpoints.length})`)}</div>` +
         `<ul class="round-history-list">` +
         checkpoints
-          .slice(0, 6)
+          .slice(0, 20)
           .map(
             (cp) =>
               `<li>` +
               `<span class="tag-pill neutral">#${cp.passNumber}</span>` +
               `<span class="rh-label" title="${escapeHtml(cp.tag)}">${escapeHtml(cp.label)}</span>` +
               `<span class="rh-meta">${escapeHtml(cp.shortCommit)}${cp.createdAt ? ` · ${escapeHtml(cp.createdAt.slice(0, 10))}` : ''}</span>` +
-              `<button type="button" class="btn quiet xs" data-action="pick-checkpoint-base" data-tag="${escapeHtml(cp.tag)}"${roundBusy ? ' disabled' : ''}>${L('以此为基线', 'Compare from here')}</button>` +
+              `<span class="round-history-actions">` +
+              `<button type="button" class="btn quiet xs" data-action="pick-pass-increment" data-pass-tag="${escapeHtml(cp.tag)}"${roundBusy ? ' disabled' : ''}>${L('仅看本小轮', 'Pass diff')}</button>` +
+              `<button type="button" class="btn quiet xs" data-action="pick-checkpoint-base" data-tag="${escapeHtml(cp.tag)}"${roundBusy ? ' disabled' : ''}>${L('以此为基线', 'As base')}</button>` +
+              `</span>` +
               `</li>`
           )
           .join('') +
@@ -3314,19 +3886,20 @@ function renderSyncModal(): void {
 
   let preflightHtml = ''
   if (syncPreflightBusy) {
-    preflightHtml = `<div class="sync-loading">${icon('loader', 15, 'spin')}${L('正在先只读拉取线上最新版本与批注，检测合作者并发修改…', 'Pulling latest remote snapshot & comments to guard against collaborator conflicts...')}</div>`
+    preflightHtml = `<div class="sync-loading">${icon('loader', 15, 'spin')}${L('正在只读拉取线上最新版本与批注到独立镜像（不改动主分支）…', 'Pulling latest remote snapshot & comments into read-only mirror (main untouched)...')}</div>`
   } else if (syncPreflight) {
     if (syncPreflight.blocked) {
       preflightHtml =
         `<div class="sync-block-box">` +
-        `<div class="sync-block-title">${icon('alert', 15)}${L('推送前强检已拦截（防止覆盖线上改动）', 'Pre-push guard blocked sync (protects remote edits)')}</div>` +
+        `<div class="sync-block-title">${icon('alert', 15)}${L('推送前强检已暂停（防止覆盖线上新改动）', 'Pre-push guard paused sync (protects remote edits)')}</div>` +
         `<p>${escapeHtml(syncPreflight.blockReason || syncPreflight.error || '')}</p>` +
         (syncPreflight.upstreamChangedFiles.length > 0
-          ? `<div class="sync-upstream-list">${L('线上变动文件：', 'Upstream changed files: ')}${syncPreflight.upstreamChangedFiles.map((f) => `<code>${escapeHtml(f)}</code>`).join(' ')}</div>`
+          ? `<div class="sync-upstream-list">${L('线上变动文件：', 'Online changed files: ')}${syncPreflight.upstreamChangedFiles.map((f) => `<code>${escapeHtml(f)}</code>`).join(' ')}</div>`
           : '') +
         `<div class="action-group">` +
         (syncPreflight.upstreamChangedFiles.length > 0
-          ? `<button class="btn primary sm" data-action="sync-switch-latest-main">${L(`切到「最新 ${escapeHtml(doc.defaultBranch || 'main')}」对照合并`, `Switch base to ${escapeHtml(doc.defaultBranch || 'main')} HEAD`)}</button>`
+          ? `<button class="btn sm" data-action="sync-preview-online">${icon('history', 12)}${L('查看线上改动', 'Preview Online Changes')}</button>` +
+            `<button class="btn primary sm" data-action="sync-merge-online">${icon('gitMerge', 12)}${L('安全合入当前分支', 'Safe Merge into Branch')}</button>`
           : '') +
         (syncPreflight.newCommentsCount > 0
           ? `<button class="btn sm" data-action="sync-view-comments">${L(`查看新增批注（${syncPreflight.newCommentsCount}）`, `View new comments (${syncPreflight.newCommentsCount})`)}</button>`
@@ -3340,7 +3913,7 @@ function renderSyncModal(): void {
               `本分支共有 ${syncPreflight.pendingHunksCount} 处文字与 ${syncPreflight.pendingImagesCount} 张图片尚未采纳——确认推送会上传当前工作树磁盘上的整份文件（含未采纳改动）。如暂不希望上传某些未审完的文件，请在下方取消勾选，或先点「撤回」。`,
               `${syncPreflight.pendingHunksCount} text block(s) and ${syncPreflight.pendingImagesCount} figure(s) are still pending — pushing uploads the current worktree file on disk (including pending edits). Uncheck unfinished files below or revert them first.`
             )}</div>`
-          : `<div class="sync-pass-note">${icon('check', 13)}${L('推送前线上只读强检通过：无合作者并发改动、无新增未读批注。', 'Pre-push check passed: no concurrent remote edits or unread comments.')}</div>`
+          : `<div class="sync-pass-note">${icon('check', 13)}${L('推送前线上只读强检通过：无未整合的线上新改动、无新增未读批注。', 'Pre-push check passed: no unmerged remote edits or unread comments.')}</div>`
 
       const actRows =
         syncPreflight.actions.length === 0
@@ -3564,6 +4137,7 @@ function render(): void {
 
   renderTopbar()
   renderCompareBar()
+  renderStudioBanners()
   renderGlobalBar()
   renderPdfStatusBar()
   applyPaneLayout()
@@ -4284,6 +4858,54 @@ async function handleAction(el: HTMLElement): Promise<void> {
       if (br) await switchTargetBranch(br)
       return
     }
+    case 'pick-target-stage': {
+      const targetRef = el.dataset.customTarget
+      if (targetRef) await switchStageComparison({ customTargetRef: targetRef })
+      return
+    }
+    case 'apply-custom-target': {
+      const inp = comparePopoverEl?.querySelector('input[data-custom-target-input]') as HTMLInputElement | null
+      const ref = (inp?.value ?? customTargetInputDraft).trim()
+      if (!ref) {
+        showToast(L('请输入有效的目标 Commit SHA 或 Tag。', 'Please enter a valid target Commit SHA or Tag.'))
+        inp?.focus()
+        return
+      }
+      await switchStageComparison({ customTargetRef: ref })
+      return
+    }
+    case 'pick-pass-increment': {
+      const passTag = el.dataset.passTag
+      if (showRoundModal) {
+        showRoundModal = false
+        renderRoundModal()
+      }
+      if (passTag) await previewPassIncrement(passTag)
+      return
+    }
+    case 'return-live-worktree': {
+      await returnToLiveWorktree()
+      return
+    }
+    case 'preview-online-updates': {
+      await previewOnlineUpdates()
+      return
+    }
+    case 'check-online-updates': {
+      await checkOnlineUpdatesAction()
+      return
+    }
+    case 'merge-online-updates': {
+      await mergeOnlineUpdatesAction()
+      return
+    }
+    case 'dismiss-online-banner': {
+      if (currentDoc.remoteMirror?.commit) {
+        dismissedOnlineMirrorCommit = currentDoc.remoteMirror.commit
+      }
+      renderStudioBanners()
+      return
+    }
     case 'git-commit-wt': {
       if (isGitClosing) return
       const acceptedCount = currentDoc.hunks.filter((h) => h.status === 'accepted').length
@@ -4561,9 +5183,33 @@ async function handleAction(el: HTMLElement): Promise<void> {
       }
       return
     }
-    case 'sync-switch-latest-main': {
+    case 'sync-preview-online': {
+      const pf = syncPreflight
       showSyncModal = false
       renderSyncModal()
+      await previewOnlineUpdates({
+        mirrorRef: pf?.mirrorRef || pf?.mirrorCommit,
+        baseCommit: pf?.mirrorBaseCommit
+      })
+      return
+    }
+    case 'sync-merge-online': {
+      showSyncModal = false
+      renderSyncModal()
+      await mergeOnlineUpdatesAction()
+      return
+    }
+    case 'sync-switch-latest-main': {
+      const pf = syncPreflight
+      showSyncModal = false
+      renderSyncModal()
+      if (pf?.mirrorRef || currentDoc.remoteMirror) {
+        await previewOnlineUpdates({
+          mirrorRef: pf?.mirrorRef || pf?.mirrorCommit,
+          baseCommit: pf?.mirrorBaseCommit
+        })
+        return
+      }
       const res = await orca.plugin.request('studio.switchComparison', {
         worktreePath: currentDoc.worktreePath,
         targetBranch: currentDoc.branch,
@@ -4575,7 +5221,7 @@ async function handleAction(el: HTMLElement): Promise<void> {
         currentDoc = res.document
         render()
         void loadComments()
-        showToast(`已切换对比基线为最新 ${currentDoc.defaultBranch || 'main'}，请核对合作者线上改动。`)
+        showToast(`已切换对比基线为最新 ${currentDoc.defaultBranch || 'main'}，请核对线上改动。`)
       }
       return
     }
@@ -4726,8 +5372,12 @@ async function handleAction(el: HTMLElement): Promise<void> {
     }
     case 'refresh': {
       const res = await orca.plugin.request('studio.refreshSession', {
-        worktreePath: currentDoc.worktreePath,
-        preserveDecisions: true
+        worktreePath: currentDoc.liveWorktreePath || currentDoc.worktreePath,
+        preserveDecisions: true,
+        targetBranch: currentDoc.branch,
+        baseMode: currentDoc.baseMode,
+        ...(currentDoc.customBaseRef ? { customBaseRef: currentDoc.customBaseRef } : {}),
+        ...(currentDoc.customTargetRef ? { customTargetRef: currentDoc.customTargetRef } : {})
       })
       applyCommentDrafts(res.document)
       currentDoc = res.document
@@ -4953,6 +5603,10 @@ async function boot(): Promise<void> {
       customBaseInputDraft = target.value
       return
     }
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-custom-target-input')) {
+      customTargetInputDraft = target.value
+      return
+    }
     if (target instanceof HTMLInputElement && target.hasAttribute('data-changelog-path-input')) {
       changelogPathDraft = target.value
       return
@@ -5107,6 +5761,18 @@ async function boot(): Promise<void> {
       if (ev.key === 'Enter') {
         ev.preventDefault()
         const btn = comparePopoverEl?.querySelector('button[data-action="apply-custom-base"]') as HTMLElement | null
+        if (btn) void handleAction(btn)
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault()
+        closeCompareMenu()
+      }
+      return
+    }
+
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-custom-target-input')) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault()
+        const btn = comparePopoverEl?.querySelector('button[data-action="apply-custom-target"]') as HTMLElement | null
         if (btn) void handleAction(btn)
       } else if (ev.key === 'Escape') {
         ev.preventDefault()
@@ -5395,6 +6061,14 @@ async function boot(): Promise<void> {
 
   orca.plugin.on('studio.sessionUpdated', (ev) => {
     if (!currentDoc || ev.worktreePath !== currentDoc.worktreePath) return
+    if (currentDoc.customTargetRef && !ev.document.customTargetRef && ev.autoSynced) {
+      currentDoc.remoteMirror = ev.document.remoteMirror
+      currentDoc.checkpoints = ev.document.checkpoints
+      currentDoc.availableBranches = ev.document.availableBranches
+      renderCompareBar()
+      renderStudioBanners()
+      return
+    }
     const prevImgSig = (currentDoc.imageChanges ?? []).map((x) => `${x.imageId}:${x.contentHash}`).join('|')
     const nextImgSig = (ev.document.imageChanges ?? []).map((x) => `${x.imageId}:${x.contentHash}`).join('|')
     if (prevImgSig !== nextImgSig) imageAssetsCache.clear()
