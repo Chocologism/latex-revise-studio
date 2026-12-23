@@ -662,7 +662,13 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
       row: 10,
       column: 4
     })
-    await new Promise((r) => setTimeout(r, 120))
+    const cursorDeadline = Date.now() + 2_000
+    while (
+      Date.now() < cursorDeadline &&
+      !mockOl.getReceivedCursors().some((c) => c.row === 9 && c.column === 4)
+    ) {
+      await new Promise((r) => setTimeout(r, 40))
+    }
     assert.ok(mockOl.getReceivedCursors().some((c) => c.row === 9 && c.column === 4))
 
     // 4. Linear Milestone M -> M+1 historical stepping & 4-actor provenance on single-branch `main`

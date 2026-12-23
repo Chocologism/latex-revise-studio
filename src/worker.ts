@@ -751,11 +751,13 @@ async function buildReviewDocument(
   const desiredBaseMode: BaseRefMode =
     opts.baseMode ?? (sameComparisonTarget ? existing?.doc.baseMode : undefined) ?? 'merge-base'
   const desiredCustomBase =
-    opts.customBaseRef !== undefined
-      ? opts.customBaseRef
-      : sameComparisonTarget
-        ? existing?.doc.customBaseRef
-        : undefined
+    desiredBaseMode === 'custom'
+      ? opts.customBaseRef !== undefined
+        ? opts.customBaseRef
+        : sameComparisonTarget
+          ? existing?.doc.customBaseRef
+          : undefined
+      : undefined
 
   let headCommit = ''
   try {
@@ -865,16 +867,6 @@ async function buildReviewDocument(
     }
   }
 
-  const collected = await collectAllChanges({
-    cwd: gitCwd,
-    baseCommit,
-    targetRef: effectiveTargetRef,
-    isReadOnly,
-    mainTex,
-    previousImages: prevImageMap,
-    sameBaseCommit: sameBaseAsPrev
-  })
-
   const resolvedBinding = activeOrcaApi
     ? (await resolveProjectBinding(activeOrcaApi, repoRoot, paperSlug).catch(() => ({ binding: null }))).binding
     : (existing?.doc.remoteBinding ?? null)
@@ -887,6 +879,25 @@ async function buildReviewDocument(
       cloudDocs &&
       cloudDocs.size > 0
   )
+
+  // In Live Cloud mode, compare binary images & auxiliary files against the latest synced remote mirror
+  // (or latest milestone checkpoint) rather than an ancient multi-round branch merge-base.
+  const effectiveCollectBaseCommit = useLiveCloudBaseline
+    ? (remoteMirror?.commit || checkpoints[0]?.commit || baseCommit)
+    : baseCommit
+  const sameCollectBaseAsPrev = useLiveCloudBaseline
+    ? Boolean(existing && sameComparisonTarget && existing.doc.isLiveCloudBaseline)
+    : sameBaseAsPrev
+
+  const collected = await collectAllChanges({
+    cwd: gitCwd,
+    baseCommit: effectiveCollectBaseCommit,
+    targetRef: effectiveTargetRef,
+    isReadOnly,
+    mainTex,
+    previousImages: prevImageMap,
+    sameBaseCommit: sameCollectBaseAsPrev
+  })
 
   let effectiveRawHunks: RawDiffHunk[] = collected.rawHunks
   const liveDirectionMap = new Map<string, LiveDirectionKind>()
@@ -957,22 +968,28 @@ async function buildReviewDocument(
     ? Boolean(existing && sameComparisonTarget && existing.doc.isLiveCloudBaseline)
     : sameBaseAsPrev
 
+  // Do not let old auto-discovered repo changelog*.md files pollute Live Cloud co-editing unless explicitly bound
+  const effectiveParsed =
+    useLiveCloudBaseline && changelogSource.mode !== 'bound'
+      ? { ...parsed, items: [], verifyWithAdvisor: [] }
+      : parsed
+
   const { hunks: metaHunks, unmatchedDecisions } = attachMetadataToHunks(
     effectiveRawHunks,
-    parsed,
+    effectiveParsed,
     sameComparisonTarget ? prevHunkMap : undefined,
     { sameBaseCommit: sameLiveOrGitBase }
   )
-  const metaImages = attachMetadataToImageChanges(collected.imageChanges, parsed)
+  const metaImages = attachMetadataToImageChanges(collected.imageChanges, effectiveParsed)
 
   const provenance = await collectProvenanceForDiff({
     cwd: gitCwd,
-    baseCommit,
+    baseCommit: effectiveCollectBaseCommit,
     targetRef: effectiveTargetRef,
     isReadOnly,
     hunks: metaHunks,
     images: metaImages,
-    changelogDraftCommit: parsed.draftCommit
+    changelogDraftCommit: effectiveParsed.draftCommit
   })
   const { hunks, images: finalImageChanges } = mergeGitProvenance(
     metaHunks,
@@ -1156,7 +1173,7 @@ async function buildReviewDocument(
     imageChanges: finalImageChanges,
     otherFiles: collected.otherFiles,
     unmatchedDecisions,
-    verifyWithAdvisor: parsed.verifyWithAdvisor,
+    verifyWithAdvisor: effectiveParsed.verifyWithAdvisor,
     lastCompileSummary: sameComparisonTarget ? existing?.doc.lastCompileSummary : undefined,
     recentSnapshots: sameComparisonTarget ? existing?.doc.recentSnapshots : undefined,
     checkpoints,
@@ -1208,24 +1225,28 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
       if (curSession?.doc.isReadOnly || curSession?.doc.customTargetRef) return
 
-      void buildReviewDocument(worktreePath, {
-        preserveExisting: true,
-        targetBranch: curSession?.doc.branch,
-        baseMode: curSession?.doc.baseMode,
-        customBaseRef: curSession?.doc.customBaseRef,
-        reviewFilePathOverride: curSession?.path
-      })
-        .then((rebuilt) => {
-          activeReviewFiles.set(path.resolve(rebuilt.document.worktreePath), rebuilt.reviewFilePath)
-          const cleanDoc = toCleanJson(rebuilt.document)
-          orca.panels.post('studio.sessionUpdated', {
-            worktreePath: cleanDoc.worktreePath,
-            document: cleanDoc,
-            autoSynced: false,
-            liveCloudDiffUpdated: true
-          })
+      void withWriteLock(worktreePath, async () => {
+        const latestSession = readExistingReviewFile(
+          worktreePath,
+          activeReviewFiles.get(path.resolve(worktreePath))
+        )
+        if (latestSession?.doc.isReadOnly || latestSession?.doc.customTargetRef) return
+        const rebuilt = await buildReviewDocument(worktreePath, {
+          preserveExisting: true,
+          targetBranch: latestSession?.doc.branch,
+          baseMode: latestSession?.doc.baseMode,
+          customBaseRef: latestSession?.doc.customBaseRef,
+          reviewFilePathOverride: latestSession?.path
         })
-        .catch(() => {})
+        activeReviewFiles.set(path.resolve(rebuilt.document.worktreePath), rebuilt.reviewFilePath)
+        const cleanDoc = toCleanJson(rebuilt.document)
+        orca.panels.post('studio.sessionUpdated', {
+          worktreePath: cleanDoc.worktreePath,
+          document: cleanDoc,
+          autoSynced: false,
+          liveCloudDiffUpdated: true
+        })
+      }).catch(() => {})
     }, 180)
     liveCloudDiffRefreshTimers.set(repoKey, timer)
     activeDebounceTimers.add(timer)

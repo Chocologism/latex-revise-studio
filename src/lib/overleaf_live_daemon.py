@@ -847,7 +847,7 @@ class OverleafLiveDaemon:
                         last_ping = time.monotonic()
 
                     # 3. Non-blocking poll for incoming Overleaf real-time frames
-                    if not _ws_has_data(self.sess.ws, 0.12):
+                    if not _ws_has_data(self.sess.ws, 0.05):
                         continue
                     self.sess.ws.sock.settimeout(15)
                     msg = self.sess.ws.recv_text()

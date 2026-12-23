@@ -104,8 +104,11 @@ function buildTargetItems(repoList: PaperRepoSummary[], wtList: WorktreeSummary[
     const wtByPath = new Map(wtList.map((w) => [w.worktreePath, w]))
     const items: TargetItem[] = []
     for (const r of repoList) {
+      const hasEditableWt = r.branches.some((b) => Boolean(b.worktreePath))
       for (const b of r.branches) {
         if (b.isDefault && !b.isDirty && !b.worktreePath && r.branches.length > 1) continue
+        // Hide inactive read-only legacy branches when the paper already has an active editable workspace
+        if (hasEditableWt && !b.worktreePath && !b.isDirty) continue
         const wt = b.worktreePath ? wtByPath.get(b.worktreePath) : undefined
         items.push({
           key: `${r.repoRoot}::${b.name}`,
@@ -737,11 +740,11 @@ export default function Panel() {
 
           {selected ? (
             <Card
-              title={`${selected.paperSlug} · ${selected.branch}`}
+              title={selected.paperSlug}
               description={
                 selected.isReadOnly
-                  ? `${selected.defaultBranch} → ${selected.branch} (${t(locale, 'panel.readOnlyTag')})`
-                  : `${selected.defaultBranch} → ${selected.branch}`
+                  ? `${selected.branch} (${t(locale, 'panel.readOnlyTag')})`
+                  : selected.branch
               }
             >
               <Stack gap="sm">
