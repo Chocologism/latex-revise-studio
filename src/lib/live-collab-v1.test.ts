@@ -765,11 +765,30 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
     assert.equal(cp1.checkpoint?.passNumber, 1)
 
     // Make a second milestone edit attributed to AI Bot + manual edit
-    const afterM1Tex = diskText.replace(
-      'Discussion draft still being edited locally (keep unpushed).',
-      'Discussion finalized in Milestone 2 by AI Bot.'
-    )
+    // Also edit the Observations paragraph (which Prof. Smith edited earlier!) locally to verify a
+    // `local-to-cloud` hunk NEVER misattributes a local edit to `cloud-collaborator` (`Prof. Smith`)!
+    const afterM1Tex = diskText
+      .replace(
+        'Observations updated live v2 by collaborator（协作者实时补充观测细节二版）.',
+        'Observations updated live v2 by collaborator, with local abbreviation cleanup.'
+      )
+      .replace(
+        'Discussion draft still being edited locally (keep unpushed).',
+        'Discussion finalized in Milestone 2 by AI Bot.'
+      )
     fs.writeFileSync(path.join(repo, 'main.tex'), afterM1Tex, 'utf8')
+
+    const localOnPrevCloud = await worker.request('studio.openReview', { worktreePath: repo })
+    const obsLocalHunk = localOnPrevCloud.document.hunks.find((h) =>
+      h.newText.includes('with local abbreviation cleanup.')
+    )
+    assert.ok(obsLocalHunk, 'Expected local-to-cloud hunk on locally edited Observations paragraph')
+    assert.equal(obsLocalHunk?.liveDirection, 'local-to-cloud')
+    assert.notEqual(
+      obsLocalHunk?.actorKind,
+      'cloud-collaborator',
+      'A local-to-cloud edit must NEVER be attributed to an earlier cloud-collaborator provenance entry'
+    )
     appendProvenanceEntry(repo, {
       file: 'main.tex',
       actorKind: 'ai-bot',
@@ -796,9 +815,12 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
     })
     assert.equal(step12.ok, true)
     assert.equal(step12.document?.isReadOnly, true)
-    assert.equal(step12.document?.hunks.length, 1)
-    assert.equal(step12.document?.hunks[0].actorKind, 'ai-bot')
-    assert.equal(step12.document?.hunks[0].actorName, 'Revision Bot')
+    assert.equal(step12.document?.hunks.length, 2)
+    const discM2Hunk = step12.document?.hunks.find((h) =>
+      h.newText.includes('Discussion finalized in Milestone 2')
+    )
+    assert.equal(discM2Hunk?.actorKind, 'ai-bot')
+    assert.equal(discM2Hunk?.actorName, 'Revision Bot')
     const m2Meta = step12.document?.checkpoints?.find((c) => c.passNumber === 2)
     assert.ok(m2Meta?.actorsSummary?.some((a) => a.actorName === 'Revision Bot'))
 
@@ -820,10 +842,12 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
     assert.equal(pausedOffline.document?.isLiveCloudBaseline, true)
     assert.equal(pausedOffline.document?.isOfflineCloudSnapshot, true)
     assert.ok(pausedOffline.document?.baseLabel?.startsWith('🟠 云端离线快照'))
-    // Only the 1 unpushed Discussion paragraph differs from the persisted cloud snapshot (Intro & Observations stay synced!)
-    assert.equal(pausedOffline.document?.hunks.length, 1)
-    assert.equal(pausedOffline.document?.hunks[0].liveDirection, 'local-to-cloud')
-    assert.ok(pausedOffline.document?.hunks[0].newText.includes('Discussion finalized in Milestone 2'))
+    assert.equal(pausedOffline.document?.hunks.length, 2)
+    assert.ok(
+      pausedOffline.document?.hunks.some((h) =>
+        h.newText.includes('Discussion finalized in Milestone 2')
+      )
+    )
 
     const offlineFullCmp = await worker.request('studio.getFullManuscriptCompare', {
       worktreePath: repo,

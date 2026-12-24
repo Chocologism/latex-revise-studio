@@ -1133,8 +1133,15 @@ async function buildReviewDocument(
       h.nearbyCollaborators = nearby
     }
 
+    const candidateProvEntries =
+      liveDir === 'cloud-to-local'
+        ? provEntries.filter((e) => e.actorKind === 'cloud-collaborator')
+        : liveDir === 'local-to-cloud'
+          ? provEntries.filter((e) => e.actorKind !== 'cloud-collaborator')
+          : provEntries
+
     const matchedProv = matchProvenanceForHunk({
-      entries: provEntries,
+      entries: candidateProvEntries,
       file: h.file,
       newText: liveDir === 'cloud-to-local' ? h.oldText : h.newText,
       oldText: liveDir === 'cloud-to-local' ? h.newText : h.oldText,
@@ -1191,6 +1198,7 @@ async function buildReviewDocument(
       if (sum) h.actorSummary = sum
       if (lastAi?.appliedAt) h.actorTimestamp = lastAi.appliedAt
     } else if (
+      !liveDir &&
       h.feedbackItems.some((f) => f.origin === 'git-commit' && /Online sync|线上同步/i.test(f.rationale))
     ) {
       h.actorKind = 'cloud-collaborator'
@@ -1799,6 +1807,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         void (async () => {
           try {
             const cur = readExistingReviewFile(job.worktreePath)
+            const prevLocalKeys = new Set(
+              (cur?.doc.hunks ?? [])
+                .filter((x) => x.liveDirection !== 'cloud-to-local')
+                .map((x) => `${x.file}::${x.newText}`)
+            )
             const delta = await summarizeSnapshotDelta(job.worktreePath, job.snapshotRef!, cur?.doc.mainTex)
             job.deltaSummary = delta.summary
             const refreshed = await buildReviewDocument(job.worktreePath, {
@@ -1809,8 +1822,12 @@ export default function activate(orca: OrcaWorkerApi): void {
             })
             const repoRootForJob = refreshed.document.repoRoot || refreshed.document.worktreePath
             const botActorLabel = job.runner === 'orca-bot' ? 'AI Bot' : job.runner
+            let stampedBot = false
             for (const h of refreshed.document.hunks) {
-              if (h.hasUncommittedChanges) {
+              const isNewLocalEdit =
+                h.liveDirection !== 'cloud-to-local' &&
+                !prevLocalKeys.has(`${h.file}::${h.newText}`)
+              if (h.hasUncommittedChanges || isNewLocalEdit) {
                 appendProvenanceEntry(repoRootForJob, {
                   file: h.file,
                   actorKind: 'ai-bot',
@@ -1820,13 +1837,22 @@ export default function activate(orca: OrcaWorkerApi): void {
                   newSnippet: h.newText,
                   lineHint: h.newStart
                 })
+                if (h.liveDirection !== 'bidirectional-conflict') {
+                  h.actorKind = 'ai-bot'
+                  h.actorName = botActorLabel
+                  h.actorSummary = job.comment.slice(0, 100)
+                  h.actorTimestamp = Date.now()
+                  stampedBot = true
+                }
               }
             }
             const snaps = refreshed.document.recentSnapshots ?? []
             const targetSnap = snaps.find((s) => s.snapshotId === job.snapshotId || s.ref === job.snapshotRef)
             if (targetSnap) {
               targetSnap.deltaSummary = delta.summary
-              fs.writeFileSync(refreshed.reviewFilePath, JSON.stringify(refreshed.document, null, 2), 'utf8')
+            }
+            if (targetSnap || stampedBot) {
+              writeReviewFileAtomic(refreshed.reviewFilePath, refreshed.document)
             }
             void persistJobs(scheduler.listJobs())
             orca.panels.post(
@@ -3534,6 +3560,16 @@ export default function activate(orca: OrcaWorkerApi): void {
             if (!existingNotes.some((n) => n.jobId === aiNote.jobId)) {
               item.hunk.appliedAiNotes = [...existingNotes, aiNote]
             }
+            const botActorLabel = aiNote.runner === 'orca-bot' ? 'AI Bot' : aiNote.runner
+            appendProvenanceEntry(existing.doc.repoRoot || existing.doc.worktreePath, {
+              file: item.hunk.file,
+              actorKind: 'ai-bot',
+              actorName: botActorLabel,
+              summary: aiNote.comment.slice(0, 100),
+              oldSnippet: item.hunk.oldText,
+              newSnippet: nextText,
+              lineHint: item.hunk.newStart
+            })
             const aiFeedback: FeedbackMeta = {
               id: `AI-${item.hunk.appliedAiNotes.length}`,
               author: aiNote.runner === 'orca-bot' ? 'Bot' : aiNote.runner,
