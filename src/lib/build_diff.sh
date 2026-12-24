@@ -9,6 +9,7 @@ set -euo pipefail
 
 REPO=""
 BASE_COMMIT=""
+BASE_OVERLAY=""
 MAIN_TEX="main.tex"
 OUT_DIR=""
 TAG="R1.1"
@@ -18,6 +19,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo) REPO="$2"; shift 2 ;;
     --base) BASE_COMMIT="$2"; shift 2 ;;
+    --base-overlay) BASE_OVERLAY="$2"; shift 2 ;;
     --main) MAIN_TEX="$2"; shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
     --tag) TAG="$2"; shift 2 ;;
@@ -143,6 +145,9 @@ else
   mkdir -p "$OLD_REPO" "$DIFF_WORK" "$DIFF_BUILD"
 
   git -C "$REPO" archive "$BASE_COMMIT" | tar -x -C "$OLD_REPO"
+  if [[ -n "$BASE_OVERLAY" && -d "$BASE_OVERLAY" ]]; then
+    rsync -a "$BASE_OVERLAY/" "$OLD_REPO/"
+  fi
   # Copy current TeX working directory so relative \input, figures, .bib, and .cls resolve during diff compile
   rsync -a --exclude='.git' "$TEX_WORK_DIR/" "$DIFF_WORK/"
 

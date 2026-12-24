@@ -608,6 +608,11 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
     assert.equal(liveConn.liveCloud?.connected, true)
     assert.equal(liveConn.liveCloud?.autoAbsorbEnabled, false)
     assert.equal(liveConn.document?.isLiveCloudBaseline, true)
+    const initialCloudStamp = liveConn.document?.cloudBaselineStamp
+    assert.ok(
+      initialCloudStamp?.startsWith('live-cloud:'),
+      'Expected cloudBaselineStamp on Live Cloud ReviewDocument for Original/Diff PDF freshness tracking'
+    )
 
     // Verify Prof. Smith's live presence and 1-based cursor coordinates (row 5 -> line 6)
     const smith = liveConn.liveCloud?.collaborators.find((c) => c.name === 'Prof. Smith')
@@ -662,6 +667,11 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
       'Default manual mode must NOT silently overwrite local .tex after idle timeout'
     )
     const refreshedLive = await worker.request('studio.openReview', { worktreePath: repo })
+    assert.notEqual(
+      refreshedLive.document.cloudBaselineStamp,
+      initialCloudStamp,
+      'Expected cloudBaselineStamp to advance immediately when collaborator edits cloud manuscript'
+    )
     const cloudIncoming = refreshedLive.document.hunks.find((h) => h.liveDirection === 'cloud-to-local')
     assert.ok(cloudIncoming, 'Expected incoming online edit to remain visible as a cloud-to-local diff hunk')
     assert.equal(cloudIncoming?.actorName, 'Prof. Smith')

@@ -396,16 +396,42 @@ function syncWorktreeWatcher(nextPath: string | null, isReadOnly = false): void 
   }
 }
 
+function isOriginalPdfStaleAgainstCloud(doc: ReviewDocument | null): boolean {
+  if (!doc || !doc.isLiveCloudBaseline || !doc.cloudBaselineStamp) return false
+  return doc.originalPdfBuiltForStamp !== doc.cloudBaselineStamp
+}
+
 function getPdfStaleNotice(): string | null {
   if (!currentDoc) return null
-  if (pdfKind === 'original') return null
+  if (pdfKind === 'original') {
+    if (originalBuilding) {
+      return currentDoc.isLiveCloudBaseline
+        ? L('正在按最新云端实时原稿重编 PDF，通常十几秒…', 'Recompiling PDF from latest Live Cloud manuscript…')
+        : L('正在编译原稿 PDF，通常十几秒…', 'Compiling baseline PDF…')
+    }
+    if (isOriginalPdfStaleAgainstCloud(currentDoc)) {
+      return L(
+        '云端原稿已有新修改，当前「云端原稿 PDF」尚未重编',
+        'Live Cloud manuscript has new edits; Cloud Original PDF has not been recompiled yet'
+      )
+    }
+    return null
+  }
   const activePdf = getActivePdfPath()
   if (!activePdf) return null
   if (currentDoc.pdfBuiltForBranch && currentDoc.pdfBuiltForBranch !== currentDoc.branch) {
     return `当前 PDF 属于分支 ${currentDoc.pdfBuiltForBranch}，与当前 ${currentDoc.branch} 不同，请点顶栏「编译 PDF」`
   }
-  if (currentDoc.pdfBuiltForBase && currentDoc.pdfBuiltForBase !== currentDoc.baseCommit && pdfKind === 'diff') {
-    return `当前 Diff PDF 对应基线 ${currentDoc.pdfBuiltForBase.slice(0, 7)}，已切换基线，请点「编译 PDF」更新`
+  const expectedBase = currentDoc.isLiveCloudBaseline
+    ? (currentDoc.cloudBaselineStamp || currentDoc.baseCommit)
+    : currentDoc.baseCommit
+  if (currentDoc.pdfBuiltForBase && currentDoc.pdfBuiltForBase !== expectedBase && pdfKind === 'diff') {
+    return currentDoc.isLiveCloudBaseline
+      ? L(
+          '云端实时原稿已有新修改，点「立即编译」可按最新云端原稿更新红蓝对比 PDF',
+          'Live Cloud manuscript updated — click Recompile to refresh Diff PDF against latest cloud baseline'
+        )
+      : `当前 Diff PDF 对应基线 ${currentDoc.pdfBuiltForBase.slice(0, 7)}，已切换基线，请点「编译 PDF」更新`
   }
   if (
     currentDoc.pdfBuiltFingerprint &&
@@ -426,11 +452,15 @@ function renderPdfStatusBar(): void {
     return
   }
   pdfStatusBarEl.hidden = false
+  const actionBtn =
+    pdfKind === 'original'
+      ? `<button class="btn quiet sm" data-action="rebuild-original-pdf"${originalBuilding ? ' disabled' : ''}>${originalBuilding ? L('编译中…', 'Compiling…') : L('重编云端原稿', 'Recompile Cloud PDF')}</button>`
+      : !currentDoc?.isReadOnly
+        ? `<button class="btn quiet sm" data-action="recompile-pdf"${isCompiling ? ' disabled' : ''}>${isCompiling ? '编译中…' : '立即编译'}</button>`
+        : ''
   pdfStatusBarEl.innerHTML =
-    `<span class="pdf-stale-text">${icon('alert', 13)}<span>${escapeHtml(msg)}</span></span>` +
-    (!currentDoc?.isReadOnly
-      ? `<button class="btn quiet sm" data-action="recompile-pdf"${isCompiling ? ' disabled' : ''}>${isCompiling ? '编译中…' : '立即编译'}</button>`
-      : '')
+    `<span class="pdf-stale-text">${icon(originalBuilding && pdfKind === 'original' ? 'loader' : 'alert', 13, originalBuilding && pdfKind === 'original' ? 'spin' : '')}<span>${escapeHtml(msg)}</span></span>` +
+    actionBtn
 }
 
 /* ------------------------------------------------------------------ helpers */
@@ -498,17 +528,37 @@ async function requestOriginalPdf(force = false): Promise<void> {
       force
     })
     if (!res.ok) {
-      void pdfViewer.showMessage(`原稿 PDF 无法生成：${res.error || '未知原因'}`)
+      originalBuilding = false
+      renderPdfStatusBar()
+      if (!currentDoc.originalPdfPath) {
+        void pdfViewer.showMessage(`原稿 PDF 无法生成：${res.error || '未知原因'}`)
+      } else {
+        showToast(`云端原稿 PDF 重编失败：${res.error || '未知原因'}`, 'error')
+      }
       return
     }
     if (res.originalPdfPath) {
       currentDoc.originalPdfPath = res.originalPdfPath
-      await ensurePdfLoaded(false)
+      if (currentDoc.cloudBaselineStamp) {
+        currentDoc.originalPdfBuiltForStamp = currentDoc.cloudBaselineStamp
+      }
+      originalBuilding = false
+      renderPdfStatusBar()
+      await ensurePdfLoaded(force)
       return
     }
     originalBuilding = true
-    void pdfViewer.showMessage('正在编译改动之前的原稿，通常十几秒…')
+    renderPdfStatusBar()
+    if (!currentDoc.originalPdfPath) {
+      void pdfViewer.showMessage(
+        currentDoc.isLiveCloudBaseline
+          ? L('正在按最新云端实时原稿编译 PDF，通常十几秒…', 'Compiling PDF from Live Cloud manuscript…')
+          : L('正在编译改动之前的原稿，通常十几秒…', 'Compiling baseline manuscript PDF…')
+      )
+    }
   } catch (err) {
+    originalBuilding = false
+    renderPdfStatusBar()
     void pdfViewer.showMessage(`原稿 PDF 无法生成：${err instanceof Error ? err.message : String(err)}`)
   }
 }
@@ -1840,9 +1890,15 @@ function renderPdfFloatingBar(): void {
   if (!pdfFloatingBarEl) return
   const loc = uiLocale()
   const zoomPct = Math.round(pdfZoom * 100)
+  const origLabel = currentDoc?.isLiveCloudBaseline
+    ? L('云端原稿', 'Cloud')
+    : t(loc, 'ed.pdfOriginal')
+  const origTitle = currentDoc?.isLiveCloudBaseline
+    ? L('由当前云端实时原稿编译的 PDF（点此自动同步最新云端内容）', 'Compiled directly from the Live Cloud manuscript')
+    : L('改动之前的原稿', 'Baseline manuscript PDF')
   pdfFloatingBarEl.innerHTML = [
     `<div class="seg text" role="group" aria-label="PDF">`,
-    `<button class="seg-btn ${pdfKind === 'original' ? 'active' : ''}" data-pdf-kind="original" title="${L('改动之前的原稿', 'Baseline manuscript PDF')}">${t(loc, 'ed.pdfOriginal')}</button>`,
+    `<button class="seg-btn ${pdfKind === 'original' ? 'active' : ''}" data-pdf-kind="original" title="${origTitle}">${origLabel}</button>`,
     `<button class="seg-btn ${pdfKind === 'diff' ? 'active' : ''}" data-pdf-kind="diff" title="${L('带修订标记的对比 PDF', 'Red/blue latexdiff PDF')}">${t(loc, 'ed.pdfDiff')}</button>`,
     `<button class="seg-btn ${pdfKind === 'clean' ? 'active' : ''}" data-pdf-kind="clean" title="${L('修改后的干净 PDF', 'Clean compiled PDF')}">${t(loc, 'ed.pdfClean')}</button>`,
     `</div><span class="tool-sep"></span>`,
@@ -6878,9 +6934,17 @@ async function handleAction(el: HTMLElement): Promise<void> {
       render()
       return
     }
+    case 'rebuild-original-pdf': {
+      await requestOriginalPdf(true)
+      return
+    }
     case 'recompile-pdf': {
       isCompiling = true
       renderTopbar()
+      renderPdfStatusBar()
+      if (pdfKind === 'original' || isOriginalPdfStaleAgainstCloud(currentDoc)) {
+        void requestOriginalPdf(true)
+      }
       try {
         const res = await orca.plugin.request(
           'studio.recompilePdf',
@@ -7111,7 +7175,13 @@ async function boot(): Promise<void> {
         pdfKind = nextKind
         pdfMatchCache.clear()
         renderPdfFloatingBar()
+        renderPdfStatusBar()
         void ensurePdfLoaded(true)
+        if (nextKind === 'original' && isOriginalPdfStaleAgainstCloud(currentDoc) && !originalBuilding) {
+          void requestOriginalPdf(true)
+        }
+      } else if (nextKind === 'original' && isOriginalPdfStaleAgainstCloud(currentDoc) && !originalBuilding) {
+        void requestOriginalPdf(true)
       }
       return
     }
@@ -7791,12 +7861,23 @@ async function boot(): Promise<void> {
     if (!currentDoc || ev.worktreePath !== currentDoc.worktreePath) return
     originalBuilding = false
     if (!ev.ok || !ev.originalPdfPath) {
-      if (pdfKind === 'original') void pdfViewer?.showMessage(ev.summary || '原稿 PDF 编译失败。')
+      renderPdfStatusBar()
+      if (pdfKind === 'original' && !currentDoc.originalPdfPath) {
+        void pdfViewer?.showMessage(ev.summary || '原稿 PDF 编译失败。')
+      }
       showToast(ev.summary || '原稿 PDF 编译失败。', 'error')
       return
     }
     currentDoc.originalPdfPath = ev.originalPdfPath
+    const stamped = (ev as { originalPdfBuiltForStamp?: string }).originalPdfBuiltForStamp
+    if (stamped) {
+      currentDoc.originalPdfBuiltForStamp = stamped
+    } else if (currentDoc.cloudBaselineStamp) {
+      currentDoc.originalPdfBuiltForStamp = currentDoc.cloudBaselineStamp
+    }
     commentMarksForPath = null
+    pdfMatchCache.clear()
+    renderPdfStatusBar()
     if (pdfKind === 'original' && paneMode !== 'review-only') void ensurePdfLoaded(true)
   })
 

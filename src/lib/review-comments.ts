@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -147,7 +148,8 @@ async function loadMirrorComments(
 }
 
 export async function loadReviewComments(
-  doc: ReviewDocument
+  doc: ReviewDocument,
+  cloudDocs?: ReadonlyMap<string, { text: string }> | null
 ): Promise<{ sourcePath: string | null; comments: ReviewComment[] }> {
   const [sourcePath, baseRaw, mirrorRaw] = await Promise.all([
     findCommentsFile(doc.worktreePath, doc.repoRoot),
@@ -183,6 +185,12 @@ export async function loadReviewComments(
   const readBase = async (repoRel: string) => {
     if (fileCache.has(repoRel)) return fileCache.get(repoRel)!
     let entry: { text: string; starts: number[] } | null = null
+    if (doc.isLiveCloudBaseline && cloudDocs?.has(repoRel)) {
+      const text = cloudDocs.get(repoRel)!.text
+      entry = { text, starts: lineStartsOf(text) }
+      fileCache.set(repoRel, entry)
+      return entry
+    }
     try {
       const text = await git(doc.worktreePath, ['show', `${doc.baseCommit}:${repoRel}`])
       entry = { text, starts: lineStartsOf(text) }
@@ -265,8 +273,24 @@ export async function loadReviewComments(
 
 /* ------------------------------------------------------ original-text PDF */
 
+export function computeCloudDocsStamp(
+  cloudDocs: ReadonlyMap<string, { text: string }>,
+  assetRef = ''
+): string {
+  const h = crypto.createHash('sha1')
+  h.update(`asset:${assetRef}\0`)
+  for (const rel of [...cloudDocs.keys()].sort()) {
+    const body = cloudDocs.get(rel)?.text ?? ''
+    h.update(`${rel}\0${body.length}\0`)
+    h.update(body)
+    h.update('\0')
+  }
+  return `live-cloud:${h.digest('hex').slice(0, 14)}`
+}
+
 export function originalBuildRoot(doc: ReviewDocument): string {
-  return getOriginalBuildTempDir(doc.repoRoot || doc.worktreePath, doc.baseCommit)
+  const stampKey = doc.isLiveCloudBaseline ? 'live-cloud' : doc.baseCommit
+  return getOriginalBuildTempDir(doc.repoRoot || doc.worktreePath, stampKey)
 }
 
 export function originalPdfTarget(doc: ReviewDocument): string {
@@ -283,33 +307,95 @@ function originalBuildPaths(doc: ReviewDocument) {
   return { root, texDir, mainFile, outDir, pdf, stamp: path.join(root, 'BASE') }
 }
 
-export function originalPdfIsFresh(doc: ReviewDocument): boolean {
+export function readOriginalPdfBuiltStamp(doc: ReviewDocument): string | null {
   const p = originalBuildPaths(doc)
+  try {
+    if (!fs.existsSync(originalPdfTarget(doc)) || !fs.existsSync(p.stamp)) return null
+    return fs.readFileSync(p.stamp, 'utf8').trim() || null
+  } catch {
+    return null
+  }
+}
+
+export function originalPdfIsFresh(doc: ReviewDocument, expectedStamp?: string): boolean {
+  const p = originalBuildPaths(doc)
+  const targetStamp = expectedStamp || doc.cloudBaselineStamp || doc.baseCommit
   try {
     return (
       fs.existsSync(originalPdfTarget(doc)) &&
       fs.existsSync(p.pdf) &&
-      fs.readFileSync(p.stamp, 'utf8').trim() === doc.baseCommit
+      fs.readFileSync(p.stamp, 'utf8').trim() === targetStamp
     )
   } catch {
     return false
   }
 }
 
-/** Compile the manuscript exactly as it was at the base commit, with SyncTeX for comment lookup. */
+function copyMissingAssetsFromWorktree(srcDir: string, dstDir: string): void {
+  if (!fs.existsSync(srcDir)) return
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(srcDir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const ent of entries) {
+    if (ent.name === '.git' || ent.name === '_build' || ent.name.startsWith('.revise')) continue
+    const s = path.join(srcDir, ent.name)
+    const d = path.join(dstDir, ent.name)
+    if (ent.isDirectory()) {
+      fs.mkdirSync(d, { recursive: true })
+      copyMissingAssetsFromWorktree(s, d)
+    } else if (ent.isFile() && !fs.existsSync(d)) {
+      try {
+        fs.mkdirSync(path.dirname(d), { recursive: true })
+        fs.copyFileSync(s, d)
+      } catch {
+        // ignore unreadable auxiliary file
+      }
+    }
+  }
+}
+
+/**
+ * Compile the baseline manuscript PDF (either Live Overleaf `cloudDocs` when in Live Cloud mode,
+ * or the exact Git `baseCommit` snapshot in historical/local mode) with SyncTeX for comment lookup.
+ */
 export async function buildOriginalPdf(
   doc: ReviewDocument,
-  engine: 'pdflatex' | 'xelatex' | 'lualatex' = 'pdflatex'
-): Promise<{ ok: boolean; pdfPath: string | null; summary: string }> {
+  engine: 'pdflatex' | 'xelatex' | 'lualatex' = 'pdflatex',
+  opts?: {
+    cloudDocs?: ReadonlyMap<string, { text: string }> | null
+    expectedStamp?: string
+    archiveRef?: string
+  }
+): Promise<{ ok: boolean; pdfPath: string | null; summary: string; builtStamp?: string }> {
   const p = originalBuildPaths(doc)
+  const srcRoot = path.join(p.root, 'src')
   fs.rmSync(p.root, { recursive: true, force: true })
-  fs.mkdirSync(path.join(p.root, 'src'), { recursive: true })
+  fs.mkdirSync(srcRoot, { recursive: true })
+  const archiveCommit = opts?.archiveRef || doc.baseCommit
   const tarPath = path.join(p.root, 'base.tar')
-  await execFileAsync('git', ['-C', doc.worktreePath, 'archive', '--format=tar', '-o', tarPath, doc.baseCommit], {
+  await execFileAsync('git', ['-C', doc.worktreePath, 'archive', '--format=tar', '-o', tarPath, archiveCommit], {
     timeout: 60_000
   })
-  await execFileAsync('tar', ['-xf', tarPath, '-C', path.join(p.root, 'src')], { timeout: 60_000 })
+  await execFileAsync('tar', ['-xf', tarPath, '-C', srcRoot], { timeout: 60_000 })
   fs.rmSync(tarPath, { force: true })
+
+  // Overlay Live Overleaf / cached cloud manuscript text buffers when compiling Live Cloud baseline
+  const cloudDocs = opts?.cloudDocs ?? null
+  const isCloudBuild = Boolean(cloudDocs && cloudDocs.size > 0)
+  if (isCloudBuild && cloudDocs) {
+    // Backfill any newly added figure binaries not yet present in `archiveCommit` so `\includegraphics` resolves
+    copyMissingAssetsFromWorktree(doc.worktreePath, srcRoot)
+    for (const [relFile, cDoc] of cloudDocs.entries()) {
+      const cleanRel = relFile.replace(/^\/+/, '')
+      if (!cleanRel || cleanRel.includes('..')) continue
+      const dest = path.join(srcRoot, cleanRel)
+      fs.mkdirSync(path.dirname(dest), { recursive: true })
+      fs.writeFileSync(dest, cDoc.text, 'utf8')
+    }
+  }
 
   const engineFlag = engine === 'xelatex' ? '-xelatex' : engine === 'lualatex' ? '-lualatex' : '-pdf'
   let log = ''
@@ -327,11 +413,20 @@ export async function buildOriginalPdf(
   if (!fs.existsSync(p.pdf)) {
     return { ok: false, pdfPath: null, summary: `Original PDF build failed: ${log.slice(-400)}` }
   }
+  const builtStamp =
+    opts?.expectedStamp ||
+    (isCloudBuild && cloudDocs ? computeCloudDocsStamp(cloudDocs, archiveCommit) : doc.baseCommit)
   const target = originalPdfTarget(doc)
   fs.mkdirSync(path.dirname(target), { recursive: true })
   fs.copyFileSync(p.pdf, target)
-  fs.writeFileSync(p.stamp, doc.baseCommit, 'utf8')
-  return { ok: true, pdfPath: target, summary: `Original PDF built (${doc.baseCommit.slice(0, 7)}, ${engine})` }
+  fs.writeFileSync(p.stamp, builtStamp, 'utf8')
+  const label = isCloudBuild ? 'live-cloud' : doc.baseCommit.slice(0, 7)
+  return {
+    ok: true,
+    pdfPath: target,
+    builtStamp,
+    summary: `Original PDF built (${label}, ${engine})`
+  }
 }
 
 export async function locateCommentsInOriginal(

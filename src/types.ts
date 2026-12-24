@@ -583,6 +583,10 @@ export type ReviewDocument = {
   pdfBuiltForBranch?: string | null
   pdfBuiltForBase?: string | null
   pdfBuiltFingerprint?: string | null
+  /** Deterministic SHA-1 stamp (`live-cloud:<hex>`) of the live/cached cloud manuscript text files */
+  cloudBaselineStamp?: string | null
+  /** Stamp (`live-cloud:<hex>` or Git commit SHA) that `originalPdfPath` was last compiled from */
+  originalPdfBuiltForStamp?: string | null
   /** Phase 2: First-class image changes */
   imageChanges?: ReviewImageChange[]
   /** Phase 3: Hidden Git snapshots for safe undo of global/batch/image Bot jobs */

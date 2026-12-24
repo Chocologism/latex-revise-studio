@@ -99,10 +99,12 @@ import {
 import { PairedServerRelay } from './lib/remote-relay'
 import {
   buildOriginalPdf,
+  computeCloudDocsStamp,
   loadReviewComments,
   locateCommentsInOriginal,
   originalPdfIsFresh,
-  originalPdfTarget
+  originalPdfTarget,
+  readOriginalPdfBuiltStamp
 } from './lib/review-comments'
 import {
   canonicalPath,
@@ -1217,8 +1219,25 @@ async function buildReviewDocument(
     mainTex
   })
 
+  const cloudBaselineStamp =
+    useLiveCloudBaseline && cloudDocs
+      ? computeCloudDocsStamp(cloudDocs, effectiveCollectBaseCommit)
+      : null
+
+  const probeDocForOrigStamp = {
+    repoRoot,
+    worktreePath: gitCwd,
+    branch: targetBranch,
+    baseCommit,
+    mainTex,
+    isLiveCloudBaseline: useLiveCloudBaseline
+  } as ReviewDocument
+  const diskOrigStamp = readOriginalPdfBuiltStamp(probeDocForOrigStamp)
+
   // Manual PDF ownership: keep existing PDF paths only if they match this branch or came from round outputs,
   // and always preserve pdfBuiltForBranch/Base/Fingerprint so UI can show exact ownership & staleness.
+  // In Live Cloud mode, discard legacy pre-v1.4 `original.pdf` compiled from an ancient Git `baseCommit`
+  // (`!diskOrigStamp?.startsWith('live-cloud:')`) so switching to Cloud PDF immediately compiles real cloud text.
   const existingClean =
     sameComparisonTarget && existing?.doc.cleanPdfPath && fs.existsSync(existing.doc.cleanPdfPath)
       ? existing.doc.cleanPdfPath
@@ -1231,16 +1250,20 @@ async function buildReviewDocument(
       : fs.existsSync(cachedDiffPdf)
         ? cachedDiffPdf
         : null
+  const canKeepOrigPdf = useLiveCloudBaseline
+    ? Boolean(diskOrigStamp && diskOrigStamp.startsWith('live-cloud:'))
+    : sameBaseAsPrev
   const existingOrig =
-    sameBaseAsPrev && existing?.doc.originalPdfPath && fs.existsSync(existing.doc.originalPdfPath)
+    canKeepOrigPdf && existing?.doc.originalPdfPath && fs.existsSync(existing.doc.originalPdfPath)
       ? existing.doc.originalPdfPath
-      : sameBaseAsPrev && fs.existsSync(cachedOriginalPdf)
+      : canKeepOrigPdf && fs.existsSync(cachedOriginalPdf)
         ? cachedOriginalPdf
         : null
 
   const cleanPdfPath = existingClean
   const diffPdfPath = existingDiff
   const originalPdfPath = existingOrig
+  const originalPdfBuiltForStamp = existingOrig ? diskOrigStamp : null
 
   const pdfBuiltForBranch = sameComparisonTarget
     ? (existing?.doc.pdfBuiltForBranch ?? (cleanPdfPath || diffPdfPath ? targetBranch : null))
@@ -1282,6 +1305,8 @@ async function buildReviewDocument(
     pdfBuiltForBranch,
     pdfBuiltForBase,
     pdfBuiltFingerprint,
+    cloudBaselineStamp,
+    originalPdfBuiltForStamp,
     worktreeFingerprint,
     changelogPath:
       changelogSource.loadedFiles.length > 0
@@ -3343,26 +3368,53 @@ export default function activate(orca: OrcaWorkerApi): void {
     const tag = sanitizeBranchFileTag(doc.branch)
     fs.mkdirSync(outDir, { recursive: true })
 
+    const repoRootForPdf = doc.repoRoot || doc.worktreePath
+    const cloudDocsForPdf = doc.isLiveCloudBaseline
+      ? (liveCollab.getAllCloudDocs(repoRootForPdf) ?? readAllCloudDocSnapshots(repoRootForPdf)?.docs ?? null)
+      : null
+    const archiveBaseForDiff =
+      doc.isLiveCloudBaseline
+        ? (doc.remoteMirror?.commit || doc.checkpoints?.[0]?.commit || doc.baseCommit)
+        : doc.baseCommit
+    const expectedBaseStamp =
+      doc.isLiveCloudBaseline && cloudDocsForPdf && cloudDocsForPdf.size > 0
+        ? computeCloudDocsStamp(cloudDocsForPdf, archiveBaseForDiff)
+        : doc.baseCommit
+
+    let overlayDir: string | null = null
+    if (doc.isLiveCloudBaseline && cloudDocsForPdf && cloudDocsForPdf.size > 0) {
+      overlayDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-cloud-diff-base-'))
+      for (const [relFile, cDoc] of cloudDocsForPdf.entries()) {
+        const cleanRel = relFile.replace(/^\/+/, '')
+        if (!cleanRel || cleanRel.includes('..')) continue
+        const dest = path.join(overlayDir, cleanRel)
+        fs.mkdirSync(path.dirname(dest), { recursive: true })
+        fs.writeFileSync(dest, cDoc.text, 'utf8')
+      }
+    }
+
     try {
-      const { stdout, stderr } = await execFileAsync(
-        'bash',
-        [
-          script,
-          '--repo',
-          doc.worktreePath,
-          '--base',
-          doc.baseCommit,
-          '--main',
-          doc.mainTex,
-          '--out',
-          outDir,
-          '--tag',
-          tag,
-          '--engine',
-          engine
-        ],
-        { env: augmentedPathEnv(), timeout: 180_000, maxBuffer: 8 * 1024 * 1024 }
-      )
+      const buildArgs = [
+        script,
+        '--repo',
+        doc.worktreePath,
+        '--base',
+        archiveBaseForDiff,
+        ...(overlayDir ? ['--base-overlay', overlayDir] : []),
+        '--main',
+        doc.mainTex,
+        '--out',
+        outDir,
+        '--tag',
+        tag,
+        '--engine',
+        engine
+      ]
+      const { stdout, stderr } = await execFileAsync('bash', buildArgs, {
+        env: augmentedPathEnv(),
+        timeout: 180_000,
+        maxBuffer: 8 * 1024 * 1024
+      })
       const combined = `${stdout}\n${stderr}`
       const cleanMatch = /CLEAN_PDF=(.+)/.exec(combined)
       const diffMatch = /DIFF_PDF=(.+)/.exec(combined)
@@ -3374,7 +3426,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (cleanMatch) doc.cleanPdfPath = cleanMatch[1].trim()
       if (diffMatch) doc.diffPdfPath = diffMatch[1].trim()
       doc.pdfBuiltForBranch = doc.branch
-      doc.pdfBuiltForBase = doc.baseCommit
+      doc.pdfBuiltForBase = expectedBaseStamp
+      doc.cloudBaselineStamp = doc.isLiveCloudBaseline ? expectedBaseStamp : null
       doc.pdfBuiltFingerprint = await computeWorktreeFingerprint({
         cwd: doc.worktreePath,
         baseCommit: doc.baseCommit,
@@ -3392,7 +3445,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         compiledAt: Date.now()
       }
       pdfBridge.clear()
-      fs.writeFileSync(reviewFilePath, JSON.stringify(doc, null, 2), 'utf8')
+      writeReviewFileAtomic(reviewFilePath, doc)
       const summary = `Clean: ${cleanStatus} (??=${undefRefs}, [?]=${undefCites}) | Diff: ${diffStatus}`
       orca.panels.post('studio.pdfUpdated', {
         worktreePath: doc.worktreePath,
@@ -3425,6 +3478,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         diffPdfPath: doc.diffPdfPath,
         summary: '编译失败',
         error: msg.slice(-500)
+      }
+    } finally {
+      if (overlayDir) {
+        fs.rmSync(overlayDir, { recursive: true, force: true })
       }
     }
   }
@@ -3738,7 +3795,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     const existing = readSessionFile(worktreePath)
     if (!existing) return { ok: false, sourcePath: null, comments: [], error: '未找到审阅会话文件' }
     try {
-      const res = await loadReviewComments(existing.doc)
+      const repoRoot = existing.doc.repoRoot || existing.doc.worktreePath
+      const cloudDocs = existing.doc.isLiveCloudBaseline
+        ? (liveCollab.getAllCloudDocs(repoRoot) ?? readAllCloudDocSnapshots(repoRoot)?.docs ?? null)
+        : null
+      const res = await loadReviewComments(existing.doc, cloudDocs)
       return toCleanJson({ ok: true, ...res })
     } catch (err) {
       return { ok: false, sourcePath: null, comments: [], error: err instanceof Error ? err.message : String(err) }
@@ -3767,33 +3828,65 @@ export default function activate(orca: OrcaWorkerApi): void {
     const existing = readSessionFile(worktreePath)
     if (!existing) return { ok: false, started: false, originalPdfPath: null, error: '未找到审阅会话文件' }
     const doc = existing.doc
-    if (!force && originalPdfIsFresh(doc)) {
+    const repoRoot = doc.repoRoot || doc.worktreePath
+    const cloudDocs = doc.isLiveCloudBaseline
+      ? (liveCollab.getAllCloudDocs(repoRoot) ?? readAllCloudDocSnapshots(repoRoot)?.docs ?? null)
+      : null
+    const archiveRef = doc.isLiveCloudBaseline
+      ? (doc.remoteMirror?.commit || doc.checkpoints?.[0]?.commit || doc.baseCommit)
+      : doc.baseCommit
+    const expectedStamp =
+      doc.isLiveCloudBaseline && cloudDocs && cloudDocs.size > 0
+        ? computeCloudDocsStamp(cloudDocs, archiveRef)
+        : doc.baseCommit
+
+    if (!force && originalPdfIsFresh(doc, expectedStamp)) {
       const target = originalPdfTarget(doc)
-      if (doc.originalPdfPath !== target) {
+      if (doc.originalPdfPath !== target || doc.originalPdfBuiltForStamp !== expectedStamp) {
         doc.originalPdfPath = target
-        fs.writeFileSync(existing.path, JSON.stringify(doc, null, 2), 'utf8')
+        doc.originalPdfBuiltForStamp = expectedStamp
+        writeReviewFileAtomic(existing.path, doc)
       }
       return { ok: true, started: false, originalPdfPath: target }
     }
     if (!originalBuilds.has(worktreePath)) {
       const job = (async () => {
-        let res: { ok: boolean; pdfPath: string | null; summary: string }
+        let res: { ok: boolean; pdfPath: string | null; summary: string; builtStamp?: string }
         try {
           const cfg = await readConfig()
           const engine = detectLatexEngineForFile(path.join(doc.worktreePath, doc.mainTex), cfg.latexEngine)
-          res = await buildOriginalPdf(doc, engine)
+          const freshCloudDocs = doc.isLiveCloudBaseline
+            ? (liveCollab.getAllCloudDocs(repoRoot) ?? readAllCloudDocSnapshots(repoRoot)?.docs ?? cloudDocs)
+            : null
+          const freshStamp =
+            doc.isLiveCloudBaseline && freshCloudDocs && freshCloudDocs.size > 0
+              ? computeCloudDocsStamp(freshCloudDocs, archiveRef)
+              : expectedStamp
+          res = await buildOriginalPdf(doc, engine, {
+            cloudDocs: freshCloudDocs,
+            expectedStamp: freshStamp,
+            archiveRef
+          })
         } catch (err) {
           res = { ok: false, pdfPath: null, summary: err instanceof Error ? err.message : String(err) }
         }
+        pdfBridge.clear()
         const latest = readSessionFile(worktreePath)
         if (latest && res.pdfPath) {
           latest.doc.originalPdfPath = res.pdfPath
-          fs.writeFileSync(latest.path, JSON.stringify(latest.doc, null, 2), 'utf8')
+          latest.doc.originalPdfBuiltForStamp = res.builtStamp ?? expectedStamp
+          writeReviewFileAtomic(latest.path, latest.doc)
         }
         locateCache.delete(worktreePath)
         orca.panels.post(
           'studio.originalPdfUpdated',
-          toCleanJson({ worktreePath, ok: res.ok, originalPdfPath: res.pdfPath, summary: res.summary })
+          toCleanJson({
+            worktreePath,
+            ok: res.ok,
+            originalPdfPath: res.pdfPath,
+            originalPdfBuiltForStamp: res.builtStamp ?? expectedStamp,
+            summary: res.summary
+          })
         )
       })().finally(() => originalBuilds.delete(worktreePath))
       originalBuilds.set(worktreePath, job)

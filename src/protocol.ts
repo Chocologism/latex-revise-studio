@@ -570,6 +570,7 @@ declare module 'orca' {
       worktreePath: string
       ok: boolean
       originalPdfPath: string | null
+      originalPdfBuiltForStamp?: string
       summary: string
     }
   }
