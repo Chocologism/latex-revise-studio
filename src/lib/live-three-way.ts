@@ -3,7 +3,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { LiveDirectionKind } from '../types'
 import { hashText, type RawDiffHunk } from './diff-engine'
-import { getRepoLiveAnchorDir } from './storage-paths'
+import { getRepoLiveAnchorDir, getRepoLiveSnapshotDir } from './storage-paths'
 
 const STRUCTURAL_BOUNDARY_RE =
   /^\s*\\(?:chapter|section|subsection|subsubsection|paragraph|subparagraph|item(?![a-zA-Z@])|(?:begin|end)\{(?:figure|table|equation|align|eqnarray|gather|multline|abstract|itemize|enumerate)\*?\})(?![a-zA-Z@])/
@@ -507,5 +507,106 @@ export function writeSyncedAnchorText(repoRoot: string, relFile: string, content
     fs.renameSync(tmp, p)
   } catch {
     // non-fatal cache write
+  }
+}
+
+type CloudSnapshotManifest = {
+  updatedAt: number
+  files: Record<string, string>
+}
+
+function snapshotFileKey(relFile: string): string {
+  const h = crypto.createHash('sha1').update(relFile).digest('hex').slice(0, 12)
+  const base = path.posix.basename(relFile).replace(/[^A-Za-z0-9._-]+/g, '_')
+  return `${base}__${h}.cloud.txt`
+}
+
+function readSnapshotManifest(dir: string): CloudSnapshotManifest {
+  const p = path.join(dir, 'manifest.json')
+  if (!fs.existsSync(p)) return { updatedAt: 0, files: {} }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as Partial<CloudSnapshotManifest>
+    return {
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+      files: parsed.files && typeof parsed.files === 'object' ? parsed.files : {}
+    }
+  } catch {
+    return { updatedAt: 0, files: {} }
+  }
+}
+
+function writeSnapshotManifest(dir: string, manifest: CloudSnapshotManifest): void {
+  const p = path.join(dir, 'manifest.json')
+  const tmp = `${p}.tmp.${process.pid}.${Date.now()}`
+  fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), 'utf8')
+  fs.renameSync(tmp, p)
+}
+
+export function writeCloudDocSnapshot(repoRoot: string, relFile: string, content: string): void {
+  const dir = getRepoLiveSnapshotDir(repoRoot)
+  try {
+    fs.mkdirSync(dir, { recursive: true })
+    const fname = snapshotFileKey(relFile)
+    const p = path.join(dir, fname)
+    const tmp = `${p}.tmp.${process.pid}.${Date.now()}`
+    fs.writeFileSync(tmp, content, 'utf8')
+    fs.renameSync(tmp, p)
+    const manifest = readSnapshotManifest(dir)
+    manifest.updatedAt = Date.now()
+    manifest.files[relFile] = fname
+    writeSnapshotManifest(dir, manifest)
+  } catch {
+    // non-fatal cache write
+  }
+}
+
+export function writeAllCloudDocSnapshots(
+  repoRoot: string,
+  docs: ReadonlyMap<string, { text: string }>
+): void {
+  if (docs.size === 0) return
+  const dir = getRepoLiveSnapshotDir(repoRoot)
+  try {
+    fs.mkdirSync(dir, { recursive: true })
+    const nextFiles: Record<string, string> = {}
+    for (const [relFile, doc] of docs.entries()) {
+      const fname = snapshotFileKey(relFile)
+      const p = path.join(dir, fname)
+      const tmp = `${p}.tmp.${process.pid}.${Date.now()}`
+      fs.writeFileSync(tmp, doc.text, 'utf8')
+      fs.renameSync(tmp, p)
+      nextFiles[relFile] = fname
+    }
+    writeSnapshotManifest(dir, {
+      updatedAt: Date.now(),
+      files: nextFiles
+    })
+  } catch {
+    // non-fatal cache write
+  }
+}
+
+export function readAllCloudDocSnapshots(
+  repoRoot: string
+): { docs: Map<string, { text: string }>; updatedAt: number } | null {
+  const dir = getRepoLiveSnapshotDir(repoRoot)
+  if (!fs.existsSync(dir)) return null
+  const manifest = readSnapshotManifest(dir)
+  const entries = Object.entries(manifest.files)
+  if (entries.length === 0) return null
+  const docs = new Map<string, { text: string }>()
+  for (const [relFile, fname] of entries) {
+    const p = path.join(dir, fname)
+    if (!fs.existsSync(p)) continue
+    try {
+      docs.set(relFile, { text: fs.readFileSync(p, 'utf8') })
+    } catch {
+      // skip unreadable cached file
+    }
+  }
+  if (docs.size === 0) return null
+  return {
+    docs,
+    updatedAt: manifest.updatedAt || Date.now()
   }
 }

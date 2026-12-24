@@ -80,6 +80,7 @@ let pendingFullScrollCollabId: string | null = null
 let fullLiveRefreshTimer: number | null = null
 let cardsLiveCursorTimer: number | null = null
 let liveKeepAliveTimer: number | null = null
+let manualLiveDisconnect = false
 let diffMode: DiffViewMode = 'inline'
 let typoMode: TypographyMode = 'prose'
 let focusedHunkId: string | null = null
@@ -2214,7 +2215,9 @@ function renderDiffHtml(h: ReviewHunk): string {
           ? L('上次保留版', 'Last kept')
           : `${L('上一轮', 'Prior')} (${escapeHtml(h.priorRevisionLabel || 'prev')})`
         : currentDoc?.isLiveCloudBaseline
-          ? `🟢 ${L('云端实时', 'Live Cloud')} L${h.oldStart}`
+          ? currentDoc.isOfflineCloudSnapshot
+            ? `🟠 ${L('云端快照', 'Cloud Snapshot')} L${h.oldStart}`
+            : `🟢 ${L('云端实时', 'Live Cloud')} L${h.oldStart}`
           : `${L('原稿', 'Base')} L${h.oldStart}`
     if (commentOnlyCollapsed && !editing) {
       return (
@@ -2757,7 +2760,7 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
   const checkpoints = doc.checkpoints ?? []
   const chronological = [...checkpoints].sort((a, b) => a.passNumber - b.passNumber)
   const hasCloudBinding = Boolean(
-    doc.remoteBinding?.cookieConfigured || doc.isLiveCloudBaseline || doc.liveCloud?.connected
+    doc.remoteBinding || doc.isLiveCloudBaseline || doc.liveCloud?.connected
   )
 
   if (openCompareMenu === 'base') {
@@ -2789,16 +2792,30 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
     const primaryLiveOrGitItem = hasCloudBinding
       ? item({
           action: 'pick-live-cloud-base',
-          title: L(
-            `🟢 云端实时原稿 (${doc.remoteBinding?.platformLabel || 'Overleaf'})`,
-            `🟢 Live Cloud Manuscript (${doc.remoteBinding?.platformLabel || 'Overleaf'})`
-          ),
-          desc: L(
-            '实时同步线上协作者光标与输入，仅展示云端与本地工作稿的真实差异',
-            'Real-time cloud manuscript with collaborator cursors & live edits'
-          ),
-          badge: doc.liveCloud?.connected ? L('实时在线', 'Live') : L('点击重连', 'Connect'),
-          badgeCls: doc.liveCloud?.connected ? 'ok' : 'info',
+          title: doc.isOfflineCloudSnapshot
+            ? L(
+                `🟠 云端离线快照 (${doc.remoteBinding?.platformLabel || 'Overleaf'})`,
+                `🟠 Offline Cloud Snapshot (${doc.remoteBinding?.platformLabel || 'Overleaf'})`
+              )
+            : L(
+                `🟢 云端实时原稿 (${doc.remoteBinding?.platformLabel || 'Overleaf'})`,
+                `🟢 Live Cloud Manuscript (${doc.remoteBinding?.platformLabel || 'Overleaf'})`
+              ),
+          desc: doc.isOfflineCloudSnapshot
+            ? L(
+                '当前未连接实时通道，正基于上次在线云端快照做三方对比（点此立即重连实时）',
+                'Using last persisted cloud snapshot for 3-way diff while offline (click to reconnect)'
+              )
+            : L(
+                '实时同步线上协作者光标与输入，仅展示云端与本地工作稿的真实差异',
+                'Real-time cloud manuscript with collaborator cursors & live edits'
+              ),
+          badge: doc.liveCloud?.connected
+            ? L('实时在线', 'Live')
+            : doc.isOfflineCloudSnapshot
+              ? L('离线快照 · 点此重连', 'Offline · Reconnect')
+              : L('点击重连', 'Connect'),
+          badgeCls: doc.liveCloud?.connected ? 'ok' : doc.isOfflineCloudSnapshot ? 'warn' : 'info',
           active: Boolean(doc.isLiveCloudBaseline)
         })
       : item({
@@ -2848,19 +2865,9 @@ function renderComparePopover(anchorEl?: HTMLElement): void {
         : ''
 
     const advancedHtml =
-      `<details class="cm-advanced"${isCustomNonMilestone || (!doc.isLiveCloudBaseline && hasCloudBinding && !doc.customTargetRef && baseMode === 'merge-base') ? ' open' : ''}>` +
-      `<summary>${L('高级本地 Git 基线', 'Advanced Local Git Baseline')}</summary>` +
+      `<details class="cm-advanced"${isCustomNonMilestone ? ' open' : ''}>` +
+      `<summary>${L('指定历史 Commit / Tag 基线', 'Custom Commit / Tag Baseline')}</summary>` +
       `<div class="cm-adv-body">` +
-      (hasCloudBinding
-        ? item({
-            action: 'pick-base',
-            attrs: 'data-base-mode="merge-base"',
-            title: L(`本地 Git 分支起点 (${defBr})`, `Local Git Baseline (${defBr})`),
-            desc: L('暂时脱离云端，仅对照本地 Git 提交历史', 'Compare against local Git commit instead of Live Cloud'),
-            meta: doc.baseCommit.slice(0, 7),
-            active: !doc.isLiveCloudBaseline && !doc.customTargetRef && baseMode === 'merge-base'
-          })
-        : '') +
       `<div class="cm-custom-row">` +
       `<input type="text" class="cm-custom-input" data-custom-base-input value="${escapeHtml(isCustomNonMilestone ? customBaseInputDraft : '')}" placeholder="${escapeHtml(L('输入指定 Commit SHA / Tag…', 'Enter Commit SHA / Tag…'))}" />` +
       `<button type="button" class="btn quiet sm" data-action="apply-custom-base">${L('应用', 'Apply')}</button>` +
@@ -3117,18 +3124,20 @@ async function previewOnlineUpdates(override?: { mirrorRef?: string; baseCommit?
 async function returnToLiveWorktree(): Promise<void> {
   if (!currentDoc) return
   savedLiveBaseBeforePreview = null
-  const preferLiveOrPass: BaseRefMode =
-    currentDoc.liveCloud?.connected
-      ? 'merge-base'
-      : (currentDoc.checkpoints?.length ?? 0) > 0
-        ? 'last-pass'
-        : 'merge-base'
+  const isCloudProject = Boolean(
+    currentDoc.remoteBinding || currentDoc.isLiveCloudBaseline || currentDoc.liveCloud?.connected
+  )
+  const preferLiveOrPass: BaseRefMode = isCloudProject
+    ? 'merge-base'
+    : (currentDoc.checkpoints?.length ?? 0) > 0
+      ? 'last-pass'
+      : 'merge-base'
   await switchStageComparison({
     baseMode: preferLiveOrPass,
     customBaseRef: undefined,
     customTargetRef: null,
-    toastPrefix: currentDoc.liveCloud?.connected
-      ? L('已返回云端实时协作模式', 'Returned to Live Cloud collaboration')
+    toastPrefix: isCloudProject
+      ? L('已返回云端协作视图', 'Returned to Cloud collaboration view')
       : undefined
   })
 }
@@ -3493,13 +3502,43 @@ function renderStudioBanners(): void {
     )
   }
 
-  // Never resurrect the legacy pre-v1.0 offline-mirror yellow banner (`检测到线上新改动 · 已隔离存于只读镜像`)
-  // on any project configured for Overleaf cloud sync.
+  if (doc.isOfflineCloudSnapshot && !doc.customTargetRef && !doc.isReadOnly) {
+    const snapStamp = formatShortIsoTime(doc.offlineCloudSnapshotAt)
+    const errReason = doc.liveCloud?.error ? `${doc.liveCloud.error} · ` : ''
+    banners.push(
+      `<div class="studio-banner offline-snapshot">` +
+        `<div class="studio-banner-main">` +
+        `<span class="studio-banner-ico">${icon('cloud', 14)}</span>` +
+        `<div class="studio-banner-copy">` +
+        `<strong>${escapeHtml(
+          L(
+            `云端实时通道未连接${snapStamp ? ` · 当前基于上次在线快照（${snapStamp}）对比` : ' · 当前基于上次在线云端快照对比'}`,
+            `Live Cloud offline${snapStamp ? ` · Comparing against last cloud snapshot (${snapStamp})` : ' · Comparing against last cloud snapshot'}`
+          )
+        )}</strong>` +
+        `<span class="studio-banner-sub">${escapeHtml(
+          L(
+            `${errReason}你仍可正常审阅、编译 PDF 或让 Bot 改稿；网络恢复后将自动重连同步。`,
+            `${errReason}You can continue reviewing, compiling PDFs, or running AI Bots offline; auto-reconnects when online.`
+          )
+        )}</span>` +
+        `</div></div>` +
+        `<div class="studio-banner-actions">` +
+        `<button type="button" class="btn primary sm" data-action="connect-live-cloud"${isConnectingLive || doc.liveCloud?.connecting ? ' disabled' : ''}>` +
+        `${isConnectingLive || doc.liveCloud?.connecting ? `${icon('loader', 12, 'spin')}${L('重连中…', 'Reconnecting…')}` : `${icon('refresh', 12)}${L('立即重连云端', 'Reconnect Now')}`}</button>` +
+        `<button type="button" class="btn quiet sm" data-action="open-sync-modal">${icon('settings', 12)}${L('云端设置', 'Cloud Settings')}</button>` +
+        `</div></div>`
+    )
+  }
+
+  // Permanently retire legacy pre-v1.0 offline-mirror yellow banner (`检测到线上新改动 · 已隔离存于只读镜像`)
+  // on any project bound to Overleaf / online LaTeX.
   const suppressLegacyOfflineMirrorBanner = Boolean(
     doc.isLiveCloudBaseline ||
+      doc.isOfflineCloudSnapshot ||
       doc.liveCloud?.connected ||
       doc.liveCloud?.connecting ||
-      doc.remoteBinding?.cookieConfigured
+      doc.remoteBinding
   )
   if (
     mirror?.hasUpdates &&
@@ -3565,7 +3604,9 @@ function renderCompareBar(): void {
   const loc = uiLocale()
 
   const baseShortLabel = doc.isLiveCloudBaseline
-    ? L('🟢 云端实时原稿', '🟢 Live Cloud')
+    ? doc.isOfflineCloudSnapshot
+      ? L('🟠 云端离线快照', '🟠 Cloud Snapshot')
+      : L('🟢 云端实时原稿', '🟢 Live Cloud')
     : baseMode === 'custom'
       ? `🕒 ${formatFriendlyRefLabel(doc, doc.customBaseRef, doc.baseCommit).slice(0, 24)}`
       : baseMode === 'last-pass' && latestCp
@@ -3614,10 +3655,17 @@ function renderCompareBar(): void {
     } else {
       livePresenceHtml = `<span class="live-presence-idle" title="${L('已与云端保持实时 Socket.IO 连接，协作者上线或编辑时会立即显示光标与内容', 'Connected to Overleaf via live Socket.IO')}">🟢 ${L('云端在线', 'Cloud Live')}</span>`
     }
-  } else if (doc.remoteBinding?.cookieConfigured && !doc.isReadOnly && !doc.customTargetRef) {
+  } else if (
+    (doc.remoteBinding?.cookieConfigured || doc.isOfflineCloudSnapshot) &&
+    !doc.isReadOnly &&
+    !doc.customTargetRef
+  ) {
+    const btnLabel = doc.isOfflineCloudSnapshot
+      ? L('离线快照 · 重连', 'Offline · Reconnect')
+      : L('连接云端', 'Connect')
     livePresenceHtml =
-      `<button type="button" class="btn quiet sm live-connect-btn" data-action="connect-live-cloud"${isConnectingLive ? ' disabled' : ''} title="${escapeHtml(liveState?.error || L('连接 Overleaf 实时协同通道，查看协作者光标并支持单块推送', 'Connect live Overleaf channel for collaborator cursors & per-hunk push'))}">` +
-      `${isConnectingLive || liveState?.connecting ? `${icon('loader', 12, 'spin')}${L('连接云端…', 'Connecting…')}` : `${icon('cloud', 12)}${L('连接云端', 'Connect')}`}</button>`
+      `<button type="button" class="btn quiet sm live-connect-btn" data-action="connect-live-cloud"${isConnectingLive ? ' disabled' : ''} title="${escapeHtml(liveState?.error || L('重连 Overleaf 实时协同通道，同步最新线上内容与协作者光标', 'Connect live Overleaf channel for collaborator cursors & real-time sync'))}">` +
+      `${isConnectingLive || liveState?.connecting ? `${icon('loader', 12, 'spin')}${L('连接云端…', 'Connecting…')}` : `${icon('cloud', 12)}${btnLabel}`}</button>`
   }
 
   const hasTimelineContent =
@@ -4265,8 +4313,7 @@ function renderSyncModal(): void {
           : '') +
         `<div class="action-group">` +
         (syncPreflight.upstreamChangedFiles.length > 0
-          ? `<button class="btn sm" data-action="sync-preview-online">${icon('history', 12)}${L('查看线上改动', 'Preview Online Changes')}</button>` +
-            `<button class="btn primary sm" data-action="sync-merge-online">${icon('gitMerge', 12)}${L('安全合入当前分支', 'Safe Merge into Branch')}</button>`
+          ? `<button class="btn primary sm" data-action="connect-live-from-sync">${icon('refresh', 12)}${L('回到实时审阅台查看并融合线上改动', 'Reconcile in Live Studio')}</button>`
           : '') +
         (syncPreflight.newCommentsCount > 0
           ? `<button class="btn sm" data-action="sync-view-comments">${L(`查看新增批注（${syncPreflight.newCommentsCount}）`, `View new comments (${syncPreflight.newCommentsCount})`)}</button>`
@@ -4312,14 +4359,9 @@ function renderSyncModal(): void {
       preflightHtml =
         pendingWarn +
         actRows +
-        (syncPreflight.actions.length > 0
+        (syncPreflight.actions.length > 0 && hasDeletes
           ? `<div class="sync-push-opts">` +
-            (hasDeletes
-              ? `<label><input type="checkbox" data-sync-allow-delete${syncAllowDelete ? ' checked' : ''} />${t(loc, 'ed.syncAllowDelete')}</label>`
-              : '') +
-            (doc.branch !== (doc.defaultBranch || 'main')
-              ? `<label><input type="checkbox" data-sync-merge-after${syncMergeAfter ? ' checked' : ''} />${t(loc, 'ed.syncMergeAfter', { branch: doc.defaultBranch || 'main' })}</label>`
-              : '') +
+            `<label><input type="checkbox" data-sync-allow-delete${syncAllowDelete ? ' checked' : ''} />${t(loc, 'ed.syncAllowDelete')}</label>` +
             `</div>`
           : '')
     }
@@ -5104,7 +5146,12 @@ function render(): void {
         all: actorFilter !== 'all'
           ? L('当前所选修改人筛选下没有改动项。', 'No changes match the selected author filter.')
           : doc.isLiveCloudBaseline
-            ? L('🟢 本地工作稿与云端实时原稿完全一致（零差异）。', '🟢 Local working draft is 100% in sync with Live Overleaf.')
+            ? doc.isOfflineCloudSnapshot
+              ? L(
+                  '🟠 本地工作稿与上次在线云端快照一致（当前处于离线状态，网络恢复后自动重连）。',
+                  '🟠 Local draft matches the last persisted cloud snapshot (offline; auto-reconnects when online).'
+                )
+              : L('🟢 本地工作稿与云端实时原稿完全一致（零差异）。', '🟢 Local working draft is 100% in sync with Live Overleaf.')
             : isLastPassClean
               ? L(
                   `已敲定小轮 #${latestCp.passNumber}（${escapeHtml(latestCp.label)}），此后尚未产生新改动。`,
@@ -5147,7 +5194,7 @@ function render(): void {
             `<button class="btn sm" data-stream-view="full">${icon('bookOpen', 13)}${L('打开全文双栏实时视图', 'Open Full Dual-Column Live View')}</button>` +
             recentCloudHtml
           : '') +
-        (isLastPassClean
+        (isLastPassClean && !doc.remoteBinding
           ? `<p class="empty-sub">${L('接下来在工作树或通过 Bot 做的新改动都会单独出现在这里；历史已采纳记录随时可点击上方时间线节点查看。', 'New edits made from now on will appear here; click any milestone on the timeline above to inspect prior history.')}</p>` +
             `<button class="btn sm" data-action="pick-base" data-base-mode="merge-base">${L(`切回整轮分叉点（${escapeHtml(doc.defaultBranch || 'main')}）`, `Switch to Full Round (${escapeHtml(doc.defaultBranch || 'main')})`)}</button>`
           : '') +
@@ -5359,7 +5406,35 @@ async function handleAction(el: HTMLElement): Promise<void> {
     case 'timeline-step-next':
       await stepMilestoneTimeline(1)
       return
+    case 'connect-live-from-sync': {
+      showSyncModal = false
+      renderSyncModal()
+      manualLiveDisconnect = false
+      if (!isConnectingLive) {
+        isConnectingLive = true
+        renderCompareBar()
+        try {
+          const res = await orca.plugin.request('studio.connectLiveCloud', {
+            worktreePath: currentDoc.liveWorktreePath || currentDoc.worktreePath,
+            enabled: true
+          })
+          if (res.document) {
+            applyCommentDrafts(res.document)
+            currentDoc = res.document
+          } else if (res.liveCloud) {
+            currentDoc.liveCloud = res.liveCloud
+          }
+          fullCompareData = null
+          render()
+        } finally {
+          isConnectingLive = false
+          renderCompareBar()
+        }
+      }
+      return
+    }
     case 'connect-live-cloud': {
+      manualLiveDisconnect = false
       if (isConnectingLive) return
       isConnectingLive = true
       renderCompareBar()
@@ -5399,6 +5474,7 @@ async function handleAction(el: HTMLElement): Promise<void> {
       return
     }
     case 'pick-live-cloud-base': {
+      manualLiveDisconnect = false
       closeCompareMenu()
       if (!currentDoc.liveCloud?.connected && currentDoc.remoteBinding?.cookieConfigured) {
         const res = await orca.plugin.request('studio.connectLiveCloud', {
@@ -5429,6 +5505,7 @@ async function handleAction(el: HTMLElement): Promise<void> {
       return
     }
     case 'disconnect-live-cloud': {
+      manualLiveDisconnect = true
       const res = await orca.plugin.request('studio.connectLiveCloud', {
         worktreePath: currentDoc.liveWorktreePath || currentDoc.worktreePath,
         enabled: false
@@ -5443,7 +5520,12 @@ async function handleAction(el: HTMLElement): Promise<void> {
       fullCompareError = null
       render()
       if (showSyncModal) renderSyncModal()
-      showToast(L('已断开实时协同通道（切换为本地 Git 对比）', 'Disconnected Live Cloud channel'))
+      showToast(
+        L(
+          '已暂停实时通道（当前锁定上次在线云端快照对比，随时可点「重连云端」恢复）',
+          'Paused Live Cloud channel (locked to last cloud snapshot)'
+        )
+      )
       return
     }
     case 'open-changelog-from-sync': {
@@ -7484,7 +7566,9 @@ async function boot(): Promise<void> {
           !currentDoc.customTargetRef &&
           currentDoc.baseMode !== 'custom' &&
           currentDoc.remoteBinding?.cookieConfigured &&
-          !currentDoc.isLiveCloudBaseline &&
+          (!currentDoc.isLiveCloudBaseline || currentDoc.isOfflineCloudSnapshot) &&
+          !currentDoc.liveCloud?.connected &&
+          !manualLiveDisconnect &&
           !isConnectingLive
         ) {
           void orca.plugin
@@ -7561,6 +7645,7 @@ async function boot(): Promise<void> {
       currentDoc.baseMode !== 'custom' &&
       currentDoc.remoteBinding?.cookieConfigured &&
       !currentDoc.liveCloud?.connected &&
+      !manualLiveDisconnect &&
       !isConnectingLive
     ) {
       void orca.plugin

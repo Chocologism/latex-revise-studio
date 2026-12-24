@@ -775,6 +775,47 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
     const m2Meta = step12.document?.checkpoints?.find((c) => c.passNumber === 2)
     assert.ok(m2Meta?.actorsSummary?.some((a) => a.actorName === 'Revision Bot'))
 
+    // 5. Offline Cloud Snapshot Guarantee: when Live Socket.IO disconnects (network loss / pause),
+    // cloud-bound projects lock onto the persisted cloud snapshot instead of regressing to legacy Git merge-base!
+    const backLive = await worker.request('studio.switchComparison', {
+      worktreePath: repo,
+      baseMode: 'merge-base',
+      customTargetRef: null
+    })
+    assert.equal(backLive.ok, true)
+    assert.equal(backLive.document?.isLiveCloudBaseline, true)
+
+    const pausedOffline = await worker.request('studio.connectLiveCloud', {
+      worktreePath: repo,
+      enabled: false
+    })
+    assert.equal(pausedOffline.ok, true)
+    assert.equal(pausedOffline.document?.isLiveCloudBaseline, true)
+    assert.equal(pausedOffline.document?.isOfflineCloudSnapshot, true)
+    assert.ok(pausedOffline.document?.baseLabel?.startsWith('🟠 云端离线快照'))
+    // Only the 1 unpushed Discussion paragraph differs from the persisted cloud snapshot (Intro & Observations stay synced!)
+    assert.equal(pausedOffline.document?.hunks.length, 1)
+    assert.equal(pausedOffline.document?.hunks[0].liveDirection, 'local-to-cloud')
+    assert.ok(pausedOffline.document?.hunks[0].newText.includes('Discussion finalized in Milestone 2'))
+
+    const offlineFullCmp = await worker.request('studio.getFullManuscriptCompare', {
+      worktreePath: repo,
+      file: 'main.tex'
+    })
+    assert.equal(offlineFullCmp.ok, true)
+    assert.equal(offlineFullCmp.isLiveCloud, true)
+    assert.equal(offlineFullCmp.isOfflineCloudSnapshot, true)
+    assert.ok(offlineFullCmp.leftTitle.startsWith('🟠 云端离线快照'))
+
+    const reconnected = await worker.request('studio.connectLiveCloud', {
+      worktreePath: repo,
+      enabled: true
+    })
+    assert.equal(reconnected.ok, true)
+    assert.equal(reconnected.document?.isLiveCloudBaseline, true)
+    assert.equal(reconnected.document?.isOfflineCloudSnapshot, undefined)
+    assert.ok(reconnected.document?.baseLabel?.startsWith('🟢 云端实时'))
+
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

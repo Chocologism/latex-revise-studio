@@ -131,6 +131,10 @@ export function getRepoLiveAnchorDir(repoRoot: string): string {
   return path.join(getRepoCacheDir(repoRoot), 'live-anchors')
 }
 
+export function getRepoLiveSnapshotDir(repoRoot: string): string {
+  return path.join(getRepoCacheDir(repoRoot), 'live-cloud-snapshots')
+}
+
 export function getImageCacheDir(): string {
   return path.join(getCacheRoot(), 'img-cache')
 }

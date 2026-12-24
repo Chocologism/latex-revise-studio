@@ -145,6 +145,8 @@ export type FullManuscriptComparePayload = {
   leftTitle: string
   rightTitle: string
   isLiveCloud: boolean
+  isOfflineCloudSnapshot?: boolean
+  offlineCloudSnapshotAt?: string
   isReadOnly: boolean
   leftText: string
   rightText: string
@@ -597,6 +599,10 @@ export type ReviewDocument = {
   /** v1.0 Live Overleaf co-editing state & 4-actor provenance ledger */
   liveCloud?: LiveCloudState | null
   isLiveCloudBaseline?: boolean
+  /** True when Live Socket.IO is temporarily unreachable and Left baseline uses the last persisted cloud snapshot */
+  isOfflineCloudSnapshot?: boolean
+  /** ISO timestamp of the last persisted cloud snapshot when `isOfflineCloudSnapshot` is true */
+  offlineCloudSnapshotAt?: string
   provenanceEntries?: ProvenanceEntry[]
 }
 

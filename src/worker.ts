@@ -72,8 +72,11 @@ import {
 import { LiveCollabManager } from './lib/live-collab-manager'
 import {
   buildLiveThreeWayHunks,
+  readAllCloudDocSnapshots,
   readSyncedAnchorText,
   reconcileThreeWayDocument,
+  writeAllCloudDocSnapshots,
+  writeCloudDocSnapshot,
   writeSyncedAnchorText
 } from './lib/live-three-way'
 import { HELPER_SCRIPT, PdfBridge, resolvePythonBin } from './lib/pdf-bridge'
@@ -921,7 +924,21 @@ async function buildReviewDocument(
   }
 
   const liveCloudState = activeLiveCollab?.getState(repoRoot) ?? null
-  const cloudDocs = activeLiveCollab?.getAllCloudDocs(repoRoot) ?? null
+  const liveCloudDocs = activeLiveCollab?.getAllCloudDocs(repoRoot) ?? null
+  const hasLiveOnlineDocs = Boolean(
+    liveCloudDocs && liveCloudDocs.size > 0 && liveCloudState?.connected
+  )
+  if (hasLiveOnlineDocs && liveCloudDocs) {
+    // Persist latest live cloud snapshot in OS cache so temporary network/cookie loss never regresses to legacy Git merge-base
+    writeAllCloudDocSnapshots(repoRoot, liveCloudDocs)
+  }
+  const cachedCloudSnapshot =
+    !hasLiveOnlineDocs && resolvedBinding ? readAllCloudDocSnapshots(repoRoot) : null
+  const cloudDocs = hasLiveOnlineDocs
+    ? liveCloudDocs
+    : cachedCloudSnapshot && cachedCloudSnapshot.docs.size > 0
+      ? cachedCloudSnapshot.docs
+      : null
   const useLiveCloudBaseline = Boolean(
     !isReadOnly &&
       !customTargetRef &&
@@ -929,6 +946,11 @@ async function buildReviewDocument(
       cloudDocs &&
       cloudDocs.size > 0
   )
+  const isOfflineCloudSnapshot = Boolean(useLiveCloudBaseline && !hasLiveOnlineDocs)
+  const offlineCloudSnapshotAt =
+    isOfflineCloudSnapshot && cachedCloudSnapshot
+      ? new Date(cachedCloudSnapshot.updatedAt).toISOString()
+      : undefined
 
   // In Live Cloud mode, compare binary images & auxiliary files against the latest synced remote mirror
   // (or latest milestone checkpoint) rather than an ancient multi-round branch merge-base.
@@ -1013,7 +1035,12 @@ async function buildReviewDocument(
       }
     }
     effectiveRawHunks = liveHunks
-    friendlyBaseLabel = `🟢 云端实时 (${resolvedBinding?.platformLabel || 'Overleaf'})`
+    if (isOfflineCloudSnapshot) {
+      const snapStamp = formatShortMirrorTime(offlineCloudSnapshotAt)
+      friendlyBaseLabel = `🟠 云端离线快照${snapStamp ? ` (${snapStamp})` : ''}`
+    } else {
+      friendlyBaseLabel = `🟢 云端实时 (${resolvedBinding?.platformLabel || 'Overleaf'})`
+    }
   }
 
   const sameLiveOrGitBase = useLiveCloudBaseline
@@ -1240,6 +1267,8 @@ async function buildReviewDocument(
     remoteMirror,
     liveCloud: liveCloudState,
     isLiveCloudBaseline: useLiveCloudBaseline,
+    ...(isOfflineCloudSnapshot ? { isOfflineCloudSnapshot: true } : {}),
+    ...(offlineCloudSnapshotAt ? { offlineCloudSnapshotAt } : {}),
     provenanceEntries: provEntries.slice(0, 60),
     ...(carriedHunkLedger ? { savedHunkStates: carriedHunkLedger } : {}),
     ...(carriedImageLedger ? { savedImageStates: carriedImageLedger } : {})
@@ -1443,8 +1472,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       orca.panels.post('studio.liveCloudUpdated', toCleanJson({ worktreePath: wt, liveCloud: state }))
       // Refresh active session whenever live connection transitions to connected so baseline switches immediately
       if (state.connected && fs.existsSync(wt)) {
+        const initialDocs = liveCollab.getAllCloudDocs(repoKey)
+        if (initialDocs && initialDocs.size > 0) {
+          writeAllCloudDocSnapshots(repoKey, initialDocs)
+        }
         const cur = readExistingReviewFile(wt, activeReviewFiles.get(path.resolve(wt)))
-        if (cur && !cur.doc.isReadOnly && !cur.doc.customTargetRef && !cur.doc.isLiveCloudBaseline) {
+        if (
+          cur &&
+          !cur.doc.isReadOnly &&
+          !cur.doc.customTargetRef &&
+          (!cur.doc.isLiveCloudBaseline || cur.doc.isOfflineCloudSnapshot)
+        ) {
           void buildReviewDocument(wt, {
             preserveExisting: true,
             targetBranch: cur.doc.branch,
@@ -1465,6 +1503,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     },
     onCloudDocUpdated: (repoKey, ev) => {
+      writeCloudDocSnapshot(repoKey, ev.file, ev.text)
       const snippet =
         ev.newSnippet ||
         ev.text.split('\n')[Math.max(0, ev.lineHint - 1)]?.slice(0, 200) ||
@@ -4404,6 +4443,24 @@ export default function activate(orca: OrcaWorkerApi): void {
         selectedFiles,
         allowDelete
       })
+      if (pushRes.ok) {
+        const repoRootForSnap = existing.doc.repoRoot || existing.doc.worktreePath
+        const hadLiveSnap = Boolean(
+          existing.doc.isLiveCloudBaseline || readAllCloudDocSnapshots(repoRootForSnap)
+        )
+        if (hadLiveSnap) {
+          const failedSet = new Set(pushRes.failedFiles.map((f) => f.file))
+          for (const relFile of selectedFiles) {
+            if (failedSet.has(relFile) || !/\.(?:tex|bib|sty|cls|bst)$/i.test(relFile)) continue
+            const absLocal = path.join(existing.doc.worktreePath, relFile)
+            if (fs.existsSync(absLocal)) {
+              const txt = fs.readFileSync(absLocal, 'utf8')
+              writeSyncedAnchorText(repoRootForSnap, relFile, txt)
+              writeCloudDocSnapshot(repoRootForSnap, relFile, txt)
+            }
+          }
+        }
+      }
       if (pushRes.ok && mergeToMainAfter && existing.doc.branch !== (existing.doc.defaultBranch || 'main')) {
         const mergeRes = await mergeBranchIntoDefault({
           repoRoot: existing.doc.repoRoot || existing.doc.worktreePath,
@@ -4800,7 +4857,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         return { ok: false, absorbedCount: 0, error: '只读预览模式不支持写入本地文件' }
       }
       const repoRoot = existing.doc.repoRoot || existing.doc.worktreePath
-      const cloudDocs = liveCollab.getAllCloudDocs(repoRoot)
+      const cloudDocs =
+        liveCollab.getAllCloudDocs(repoRoot) ?? readAllCloudDocSnapshots(repoRoot)?.docs ?? null
       if (!cloudDocs) {
         return { ok: false, absorbedCount: 0, error: '实时云端尚未连接，请先连接云端' }
       }
@@ -5055,7 +5113,10 @@ export default function activate(orca: OrcaWorkerApi): void {
               continue
             }
             fs.writeFileSync(absLocal, patched.nextContent, 'utf8')
-            const cloudText = liveCollab.getCloudDocText(repoRoot, hunk.file) ?? patched.nextContent
+            const cloudText =
+              liveCollab.getCloudDocText(repoRoot, hunk.file) ??
+              readAllCloudDocSnapshots(repoRoot)?.docs.get(hunk.file)?.text ??
+              patched.nextContent
             const baseText = await ensureSyncedAnchorForFile({
               repoRoot,
               gitCwd: existing.doc.worktreePath,
@@ -5201,6 +5262,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             autoAbsorbUntouched: false
           })
           writeSyncedAnchorText(repoRoot, hunk.file, rec.nextBaseText)
+          writeCloudDocSnapshot(repoRoot, hunk.file, curCloud)
         }
 
         if (imageIds.length > 0) {
@@ -5273,8 +5335,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       readSessionFile(worktreePath) ?? (await buildReviewDocument(worktreePath, true).then((r) => ({ path: r.reviewFilePath, doc: r.document })))
     const doc = existing.doc
     const repoRoot = doc.repoRoot || doc.worktreePath
-    const cloudDocs = liveCollab.getAllCloudDocs(repoRoot)
+    const liveCloudDocs = liveCollab.getAllCloudDocs(repoRoot)
     const liveState = liveCollab.getState(repoRoot)
+    const hasLiveOnlineDocs = Boolean(
+      liveCloudDocs && liveCloudDocs.size > 0 && liveState?.connected
+    )
+    const cachedCloudSnapshot =
+      !hasLiveOnlineDocs && doc.remoteBinding ? readAllCloudDocSnapshots(repoRoot) : null
+    const cloudDocs = hasLiveOnlineDocs
+      ? liveCloudDocs
+      : cachedCloudSnapshot && cachedCloudSnapshot.docs.size > 0
+        ? cachedCloudSnapshot.docs
+        : null
 
     const fileSet = new Set<string>()
     if (doc.mainTex) fileSet.add(doc.mainTex)
@@ -5292,6 +5364,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         cloudDocs &&
         cloudDocs.has(targetFile)
     )
+    const isOfflineCloudSnapshot = Boolean(isLive && !hasLiveOnlineDocs)
+    const offlineCloudSnapshotAt =
+      isOfflineCloudSnapshot && cachedCloudSnapshot
+        ? new Date(cachedCloudSnapshot.updatedAt).toISOString()
+        : undefined
 
     let leftText = ''
     let rightText = ''
@@ -5311,7 +5388,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         cloudText: leftText,
         localText: rightText
       })
-      leftTitle = `🟢 云端实时原稿 (${doc.remoteBinding?.platformLabel || 'Overleaf'})`
+      if (isOfflineCloudSnapshot) {
+        const snapStamp = formatShortMirrorTime(offlineCloudSnapshotAt)
+        leftTitle = `🟠 云端离线快照${snapStamp ? ` (${snapStamp})` : ''}`
+      } else {
+        leftTitle = `🟢 云端实时原稿 (${doc.remoteBinding?.platformLabel || 'Overleaf'})`
+      }
       rightTitle = `✍️ 本地工作稿 (${doc.branch})`
     } else {
       leftText = await runGit(doc.worktreePath, ['show', `${doc.baseCommit}:${targetFile}`]).catch(() => '')
@@ -5333,6 +5415,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       leftTitle,
       rightTitle,
       isLiveCloud: isLive,
+      ...(isOfflineCloudSnapshot ? { isOfflineCloudSnapshot: true } : {}),
+      ...(offlineCloudSnapshotAt ? { offlineCloudSnapshotAt } : {}),
       isReadOnly: Boolean(doc.isReadOnly),
       leftText,
       rightText,

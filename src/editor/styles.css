@@ -3684,6 +3684,10 @@ html.light {
   background: color-mix(in srgb, var(--warn) 11%, var(--bg));
 }
 
+.studio-banner.offline-snapshot {
+  background: color-mix(in srgb, var(--warn) 9%, var(--card));
+}
+
 .studio-banner-main {
   display: flex;
   align-items: flex-start;
@@ -3700,7 +3704,8 @@ html.light {
 }
 
 .studio-banner.online-preview .studio-banner-ico,
-.studio-banner.online-update .studio-banner-ico {
+.studio-banner.online-update .studio-banner-ico,
+.studio-banner.offline-snapshot .studio-banner-ico {
   color: var(--warn);
 }
 
