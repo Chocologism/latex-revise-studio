@@ -81,6 +81,8 @@ type TargetItem = {
   worktreePath: string | null
   isReadOnly: boolean
   isMainWorktree: boolean
+  isOrcaScratch: boolean
+  hasReviewSession: boolean
   isDirty: boolean
   dirtyCount: number
   iterationTag: string
@@ -92,25 +94,59 @@ type TargetItem = {
   runningJobs: number
   readyProposals: number
   diffPdfPath: string | null
+  remotePlatform?: string | null
   remoteEnv?: string | null
+  alternateItems?: TargetItem[]
+}
+
+function isOrcaScratchPath(p: string | null | undefined): boolean {
+  return Boolean(p && /[\\/]orca[\\/]workspaces[\\/]/i.test(p))
+}
+
+function scoreCandidateForPaper(item: TargetItem): number {
+  let score = 0
+  if (!item.isReadOnly) score += 1_000
+  if (!item.isOrcaScratch) score += 500
+  if (item.runningJobs > 0 || item.readyProposals > 0) score += 400
+  if (item.isDirty) score += 250
+  if (item.hasReviewSession) score += 120
+  if (item.branch !== item.defaultBranch && (item.isDirty || item.hasReviewSession)) score += 60
+  if (item.isMainWorktree) score += 30
+  return score
 }
 
 function currentLocale(): Locale {
   return resolveLocale(read(runnerInfo).language, env.locale)
 }
 
-function buildTargetItems(repoList: PaperRepoSummary[], wtList: WorktreeSummary[]): TargetItem[] {
+function buildTargetItems(
+  repoList: PaperRepoSummary[],
+  wtList: WorktreeSummary[],
+  preferredKey?: string | null
+): TargetItem[] {
   if (repoList.length > 0) {
     const wtByPath = new Map(wtList.map((w) => [w.worktreePath, w]))
-    const items: TargetItem[] = []
+    const primaryItems: TargetItem[] = []
+
     for (const r of repoList) {
-      const hasEditableWt = r.branches.some((b) => Boolean(b.worktreePath))
+      const remotePlatform =
+        r.remotePlatform || (r.remoteProjectUrl ? 'Overleaf' : null)
+      const candidates: TargetItem[] = []
+
       for (const b of r.branches) {
-        if (b.isDefault && !b.isDirty && !b.worktreePath && r.branches.length > 1) continue
-        // Hide inactive read-only legacy branches when the paper already has an active editable workspace
-        if (hasEditableWt && !b.worktreePath && !b.isDirty) continue
+        const scratch = isOrcaScratchPath(b.worktreePath)
+        // Hide clean Orca agent scratch worktrees unless explicitly selected or running jobs
+        if (
+          scratch &&
+          !b.isDirty &&
+          (b.runningJobs ?? 0) === 0 &&
+          (b.readyProposals ?? 0) === 0 &&
+          preferredKey !== `${r.repoRoot}::${b.name}`
+        ) {
+          continue
+        }
         const wt = b.worktreePath ? wtByPath.get(b.worktreePath) : undefined
-        items.push({
+        candidates.push({
           key: `${r.repoRoot}::${b.name}`,
           paperSlug: r.paperSlug,
           repoRoot: r.repoRoot,
@@ -119,6 +155,8 @@ function buildTargetItems(repoList: PaperRepoSummary[], wtList: WorktreeSummary[
           worktreePath: b.worktreePath,
           isReadOnly: !b.worktreePath,
           isMainWorktree: b.isMainWorktree,
+          isOrcaScratch: scratch,
+          hasReviewSession: Boolean(b.reviewFilePath || wt?.reviewFilePath),
           isDirty: b.isDirty,
           dirtyCount: b.dirtyCount ?? 0,
           iterationTag: wt?.iterationTag ?? b.name,
@@ -130,19 +168,29 @@ function buildTargetItems(repoList: PaperRepoSummary[], wtList: WorktreeSummary[
           runningJobs: b.runningJobs ?? wt?.runningJobs ?? 0,
           readyProposals: b.readyProposals ?? wt?.readyProposals ?? 0,
           diffPdfPath: wt?.diffPdfPath ?? null,
+          remotePlatform,
           remoteEnv: r.remoteEnv
         })
       }
-    }
-    if (items.length > 0) {
-      items.sort((a, b) => {
-        const aChanges = a.totalHunks + a.imageCount + (a.isDirty ? 1 : 0)
-        const bChanges = b.totalHunks + b.imageCount + (b.isDirty ? 1 : 0)
-        if ((aChanges > 0) !== (bChanges > 0)) return bChanges > 0 ? 1 : -1
-        if (a.isReadOnly !== b.isReadOnly) return a.isReadOnly ? 1 : -1
-        return 0
+
+      if (candidates.length === 0) continue
+      candidates.sort((a, b) => scoreCandidateForPaper(b) - scoreCandidateForPaper(a))
+
+      const chosen =
+        (preferredKey ? candidates.find((c) => c.key === preferredKey) : undefined) ??
+        candidates[0]
+      const alternates = candidates.filter(
+        (c) => c.key !== chosen.key && (!c.isReadOnly || c.isDirty)
+      )
+      primaryItems.push({
+        ...chosen,
+        ...(alternates.length > 0 ? { alternateItems: alternates } : {})
       })
-      return items
+    }
+
+    if (primaryItems.length > 0) {
+      primaryItems.sort((a, b) => scoreCandidateForPaper(b) - scoreCandidateForPaper(a))
+      return primaryItems
     }
   }
 
@@ -155,6 +203,8 @@ function buildTargetItems(repoList: PaperRepoSummary[], wtList: WorktreeSummary[
     worktreePath: wt.worktreePath,
     isReadOnly: Boolean(wt.isReadOnly),
     isMainWorktree: Boolean(wt.isMainWorktree),
+    isOrcaScratch: isOrcaScratchPath(wt.worktreePath),
+    hasReviewSession: Boolean(wt.reviewFilePath),
     isDirty: false,
     dirtyCount: 0,
     iterationTag: wt.iterationTag,
@@ -202,8 +252,8 @@ async function refreshDiscovery(): Promise<void> {
       maxConcurrency: res.settings.maxConcurrency ?? 3,
       botWaitTimeoutMinutes: res.settings.botWaitTimeoutMinutes ?? 60
     })
-    const targets = buildTargetItems(res.repos ?? [], res.worktrees)
     const cur = read(selectedKey)
+    const targets = buildTargetItems(res.repos ?? [], res.worktrees, cur)
     if (targets.length > 0 && (!cur || !targets.some((item) => item.key === cur))) {
       set(selectedKey, targets[0].key)
     }
@@ -551,7 +601,8 @@ export default function Panel() {
   const locale = resolveLocale(cfg.language, env.locale)
   const repoList = read(repos)
   const wtList = read(worktrees)
-  const targets = buildTargetItems(repoList, wtList)
+  const selKey = read(selectedKey)
+  const targets = buildTargetItems(repoList, wtList, selKey)
   const allJobs = read(jobs)
   const boundList = read(boundFolders)
   const nonGitList = read(nonGitFolders)
@@ -563,7 +614,6 @@ export default function Panel() {
   const checkingEnv = read(envChecking)
   const cache = read(cacheStats)
   const bindOpen = read(showBindBox)
-  const selKey = read(selectedKey)
   const selected = targets.find((item) => item.key === selKey) ?? targets[0] ?? null
   const activeJobs = selected?.worktreePath
     ? allJobs.filter((j) => j.worktreePath === selected.worktreePath).slice(0, 8)
@@ -702,22 +752,20 @@ export default function Panel() {
             {targets.map((item) => (
               <ListItem
                 key={item.key}
-                title={`${item.paperSlug} · ${item.iterationTag}`}
+                title={item.paperSlug}
                 description={describeBranchItem(locale, item)}
-                icon="branch"
+                icon="file-text"
                 current={selected?.key === item.key}
                 onPress={() => set(selectedKey, item.key)}
               >
                 <Row gap="xs">
+                  {item.remotePlatform ? (
+                    <Badge tone="success">{`☁️ ${item.remotePlatform}`}</Badge>
+                  ) : null}
                   {item.remoteEnv ? (
                     <Badge tone="neutral">{t(locale, 'panel.remoteTag', { env: item.remoteEnv })}</Badge>
                   ) : null}
                   {item.isReadOnly ? <Badge tone="neutral">{t(locale, 'panel.readOnlyTag')}</Badge> : null}
-                  {item.isDirty ? (
-                    <Badge tone="warning">
-                      {t(locale, 'panel.uncommittedChanges', { count: item.dirtyCount })}
-                    </Badge>
-                  ) : null}
                   {item.needsDecisionCount > 0 ? (
                     <Badge tone="warning">
                       {t(locale, 'panel.pendingDecision', { count: item.needsDecisionCount })}
@@ -841,6 +889,31 @@ export default function Panel() {
                       </Button>
                     ) : null}
                   </Row>
+                ) : null}
+
+                {selected.alternateItems && selected.alternateItems.length > 0 ? (
+                  <Collapsible
+                    title={
+                      locale === 'zh-CN'
+                        ? `其他本地分支工作区 (${selected.alternateItems.length})`
+                        : `Other local worktrees (${selected.alternateItems.length})`
+                    }
+                  >
+                    <Stack gap="xs">
+                      {selected.alternateItems.map((alt) => (
+                        <Button
+                          key={alt.key}
+                          variant="ghost"
+                          size="sm"
+                          icon="branch"
+                          disabled={busy !== null}
+                          onPress={() => set(selectedKey, alt.key)}
+                        >
+                          {`${alt.branch}${alt.isMainWorktree ? (locale === 'zh-CN' ? ' (主目录)' : ' (main dir)') : ''}`}
+                        </Button>
+                      ))}
+                    </Stack>
+                  </Collapsible>
                 ) : null}
               </Stack>
             </Card>
