@@ -1181,13 +1181,49 @@ async function buildReviewDocument(
     remoteMirror,
     liveCloud: liveCloudState,
     isLiveCloudBaseline: useLiveCloudBaseline,
-    provenanceEntries: provEntries.slice(0, 120),
+    provenanceEntries: provEntries.slice(0, 60),
     ...(carriedHunkLedger ? { savedHunkStates: carriedHunkLedger } : {}),
     ...(carriedImageLedger ? { savedImageStates: carriedImageLedger } : {})
   }
 
   writeReviewFileAtomic(reviewFilePath, doc)
-  return { reviewFilePath, document: doc }
+  // Strip worker-only persistence ledgers from IPC payloads to stay well below Orca's 256 KiB post limit
+  const { savedHunkStates: _sh, savedImageStates: _si, ...clientDoc } = doc
+  return { reviewFilePath, document: clientDoc }
+}
+
+function postSessionUpdatedSafe(
+  orca: OrcaWorkerApi,
+  payload: {
+    worktreePath: string
+    document: ReviewDocument
+    autoSynced?: boolean
+    liveCloudDiffUpdated?: boolean
+  }
+): void {
+  const { savedHunkStates: _sh, savedImageStates: _si, ...leanDoc } = payload.document
+  const fullEvent = toCleanJson({
+    ...payload,
+    document: leanDoc
+  })
+  try {
+    const byteLen = Buffer.byteLength(JSON.stringify(fullEvent), 'utf8')
+    if (byteLen > 235_000) {
+      orca.panels.post(
+        'studio.sessionUpdated',
+        toCleanJson({
+          worktreePath: payload.worktreePath,
+          reloadRequired: true,
+          ...(payload.autoSynced ? { autoSynced: true } : {}),
+          ...(payload.liveCloudDiffUpdated ? { liveCloudDiffUpdated: true } : {})
+        })
+      )
+      return
+    }
+  } catch {
+    // fallback to normal post
+  }
+  orca.panels.post('studio.sessionUpdated', fullEvent)
 }
 
 function resolveBuildDiffScript(): string | null {
@@ -1240,7 +1276,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
         activeReviewFiles.set(path.resolve(rebuilt.document.worktreePath), rebuilt.reviewFilePath)
         const cleanDoc = toCleanJson(rebuilt.document)
-        orca.panels.post('studio.sessionUpdated', {
+        postSessionUpdatedSafe(orca, {
           worktreePath: cleanDoc.worktreePath,
           document: cleanDoc,
           autoSynced: false,
@@ -1327,7 +1363,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             })
             activeReviewFiles.set(path.resolve(rebuilt.document.worktreePath), rebuilt.reviewFilePath)
             const cleanDoc = toCleanJson(rebuilt.document)
-            orca.panels.post('studio.sessionUpdated', {
+            postSessionUpdatedSafe(orca, {
               worktreePath: cleanDoc.worktreePath,
               document: cleanDoc,
               autoSynced: true
@@ -1359,7 +1395,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           })
             .then((rebuilt) => {
               const cleanDoc = toCleanJson(rebuilt.document)
-              orca.panels.post('studio.sessionUpdated', {
+              postSessionUpdatedSafe(orca, {
                 worktreePath: cleanDoc.worktreePath,
                 document: cleanDoc,
                 autoSynced: true
@@ -1495,8 +1531,7 @@ export default function activate(orca: OrcaWorkerApi): void {
                 refreshed.document.diffPdfPath,
                 refreshed.document.originalPdfPath
               ])
-              orca.panels.post(
-                'studio.sessionUpdated',
+              postSessionUpdatedSafe(orca,
                 toCleanJson({ worktreePath, document: refreshed.document })
               )
             }
@@ -1628,8 +1663,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
       )
       if (updatedDoc) {
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({
             worktreePath: job.worktreePath,
             document: updatedDoc
@@ -1675,8 +1709,7 @@ export default function activate(orca: OrcaWorkerApi): void {
               'studio.jobsUpdated',
               toCleanJson({ worktreePath: job.worktreePath, jobs: scheduler.listJobs(job.worktreePath) })
             )
-            orca.panels.post(
-              'studio.sessionUpdated',
+            postSessionUpdatedSafe(orca,
               toCleanJson({ worktreePath: refreshed.document.worktreePath, document: refreshed.document, autoSynced: true })
             )
           } catch {
@@ -1878,7 +1911,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         activeReviewFiles.set(path.resolve(document.worktreePath), reviewFilePath)
         entry.lastFingerprint = document.worktreeFingerprint ?? fp
         const cleanDoc = toCleanJson(document)
-        orca.panels.post('studio.sessionUpdated', {
+        postSessionUpdatedSafe(orca, {
           worktreePath: cleanDoc.worktreePath,
           document: cleanDoc,
           autoSynced: true
@@ -2414,7 +2447,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ])
       const opened = await openInWideEditor(doc.worktreePath, reviewFilePath)
       const cleanDoc = toCleanJson(doc)
-      orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+      postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
       return toCleanJson({ opened, reviewFilePath, document: cleanDoc })
     }
 
@@ -2433,7 +2466,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const cleanDoc = toCleanJson(document)
     const opened = await openInWideEditor(document.worktreePath, reviewFilePath)
-    orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+    postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
     return toCleanJson({ opened, reviewFilePath, document: cleanDoc })
   })
 
@@ -2459,8 +2492,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             res.document.diffPdfPath,
             res.document.originalPdfPath
           ])
-          orca.panels.post(
-            'studio.sessionUpdated',
+          postSessionUpdatedSafe(orca,
             toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
           )
         }
@@ -2486,7 +2518,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           activeReviewFiles.set(path.resolve(document.worktreePath), nextPath)
         }
         const cleanDoc = toCleanJson(document)
-        orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+        postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
         return toCleanJson({ ok: true, document: cleanDoc, reviewFilePath: nextPath })
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -2509,7 +2541,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
       activeReviewFiles.set(path.resolve(document.worktreePath), reviewFilePath)
       const cleanDoc = toCleanJson(document)
-      orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+      postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
       return toCleanJson({ ok: true, worktreePath: createdPath, document: cleanDoc, reviewFilePath })
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -2538,8 +2570,7 @@ export default function activate(orca: OrcaWorkerApi): void {
               )
               const fp = res.document?.worktreeFingerprint ?? ''
               if (lastFp && fp && fp !== lastFp) {
-                orca.panels.post(
-                  'studio.sessionUpdated',
+                postSessionUpdatedSafe(orca,
                   toCleanJson({ worktreePath: res.document.worktreePath, document: res.document, autoSynced: true })
                 )
               }
@@ -2585,7 +2616,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ])
       for (const j of res.jobs ?? []) remoteJobToEnv.set(j.jobId, remoteEnv)
       const cleanDoc = toCleanJson(doc)
-      orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+      postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
       return toCleanJson({ document: cleanDoc, jobs: res.jobs ?? [] })
     }
 
@@ -2605,7 +2636,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       void maybeAutoConnectLiveCloud(document).catch(() => {})
     }
     const cleanDoc = toCleanJson(document)
-    orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+    postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
     return toCleanJson({ document: cleanDoc, jobs: scheduler.listJobs(cleanDoc.worktreePath) })
   })
 
@@ -2641,8 +2672,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         25_000
       )
       if (res.document) {
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
       }
@@ -2736,7 +2766,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
       writeReviewFileAtomic(existing.path, existing.doc)
       const cleanDoc = toCleanJson(existing.doc)
-      orca.panels.post('studio.sessionUpdated', {
+      postSessionUpdatedSafe(orca, {
         worktreePath: cleanDoc.worktreePath,
         document: cleanDoc
       })
@@ -2754,8 +2784,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         25_000
       )
       if (res.document) {
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
       }
@@ -2848,7 +2877,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
       writeReviewFileAtomic(existing.path, existing.doc)
       const cleanDoc = toCleanJson(existing.doc)
-      orca.panels.post('studio.sessionUpdated', {
+      postSessionUpdatedSafe(orca, {
         worktreePath: cleanDoc.worktreePath,
         document: cleanDoc
       })
@@ -3014,7 +3043,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       existing.doc.recentSnapshots = [snapshot, ...(existing.doc.recentSnapshots ?? [])].slice(0, 12)
       writeReviewFileAtomic(existing.path, existing.doc)
       const cleanDoc = toCleanJson(existing.doc)
-      orca.panels.post('studio.sessionUpdated', {
+      postSessionUpdatedSafe(orca, {
         worktreePath: cleanDoc.worktreePath,
         document: cleanDoc
       })
@@ -3041,8 +3070,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         error?: string
       }>(remoteEnv, 'studio.restoreSnapshot', { worktreePath, snapshotId }, 30_000)
       if (res.document) {
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
       }
@@ -3069,7 +3097,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         reviewFilePathOverride: existing.path
       })
       const cleanDoc = toCleanJson(rebuilt.document)
-      orca.panels.post('studio.sessionUpdated', {
+      postSessionUpdatedSafe(orca, {
         worktreePath: cleanDoc.worktreePath,
         document: cleanDoc
       })
@@ -3100,8 +3128,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         20_000
       )
       if (res.document) {
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
       }
@@ -3117,7 +3144,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       hunk.latestProposal.discarded = true
       writeReviewFileAtomic(existing.path, existing.doc)
       const cleanDoc = toCleanJson(existing.doc)
-      orca.panels.post('studio.sessionUpdated', {
+      postSessionUpdatedSafe(orca, {
         worktreePath: cleanDoc.worktreePath,
         document: cleanDoc
       })
@@ -3268,8 +3295,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           res.document.diffPdfPath,
           res.document.originalPdfPath
         ])
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
         if (recompile) {
@@ -3440,7 +3466,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         await recompileWorktreePdf(existing.doc, existing.path)
       }
       const cleanDoc = toCleanJson(existing.doc)
-      orca.panels.post('studio.sessionUpdated', {
+      postSessionUpdatedSafe(orca, {
         worktreePath: cleanDoc.worktreePath,
         document: cleanDoc
       })
@@ -3668,8 +3694,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         25_000
       )
       if (res.document) {
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
       }
@@ -3705,7 +3730,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
       writeReviewFileAtomic(existing.path, existing.doc)
       const cleanDoc = toCleanJson(existing.doc)
-      orca.panels.post('studio.sessionUpdated', {
+      postSessionUpdatedSafe(orca, {
         worktreePath: cleanDoc.worktreePath,
         document: cleanDoc
       })
@@ -3726,8 +3751,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         error?: string
       }>(remoteEnv, 'studio.gitCommitWorktree', { worktreePath, message }, 30_000)
       if (res.document) {
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
       }
@@ -3749,7 +3773,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         reviewFilePathOverride: existing.path
       })
       const cleanDoc = toCleanJson(rebuilt.document)
-      orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+      postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
       return toCleanJson({ ...res, document: cleanDoc })
     })
   })
@@ -3764,8 +3788,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         error?: string
       }>(remoteEnv, 'studio.gitMergeToMain', { worktreePath, commitDirtyFirst, commitMessage }, 35_000)
       if (res.document) {
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
       }
@@ -3796,7 +3819,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         reviewFilePathOverride: existing.path
       })
       const cleanDoc = toCleanJson(rebuilt.document)
-      orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+      postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
       return toCleanJson({ ...res, document: cleanDoc })
     })
   })
@@ -3831,8 +3854,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         } catch {
           // Non-fatal mirror write
         }
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
       }
@@ -3878,7 +3900,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           reviewFilePathOverride: existing.path
         })
         const cleanDoc = toCleanJson(rebuilt.document)
-        orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+        postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
         const summary = committedChanges
           ? `已敲定小轮 #${checkpoint.passNumber}（提交并标记 ${checkpoint.shortCommit}）`
           : `已敲定小轮 #${checkpoint.passNumber}（标记当前提交 ${checkpoint.shortCommit}）`
@@ -3943,8 +3965,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (createNextRound && res.nextWorktreePath) {
             openedNext = await openInWideEditor(res.document.worktreePath, mirrorPath)
           }
-          orca.panels.post(
-            'studio.sessionUpdated',
+          postSessionUpdatedSafe(orca,
             toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
           )
           return toCleanJson({ ...res, ...(openedNext !== undefined ? { openedNext } : {}) })
@@ -4035,7 +4056,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             activeReviewFiles.set(path.resolve(rebuiltNext.document.worktreePath), rebuiltNext.reviewFilePath)
             const cleanNextDoc = toCleanJson(rebuiltNext.document)
             const openedNext = await openInWideEditor(rebuiltNext.document.worktreePath, rebuiltNext.reviewFilePath)
-            orca.panels.post('studio.sessionUpdated', {
+            postSessionUpdatedSafe(orca, {
               worktreePath: cleanNextDoc.worktreePath,
               document: cleanNextDoc
             })
@@ -4059,7 +4080,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             reviewFilePathOverride: existing.path
           })
           const cleanDoc = toCleanJson(rebuilt.document)
-          orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+          postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
           return toCleanJson({
             ok: true,
             mergedCommit: mergedShort,
@@ -4118,7 +4139,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         writeReviewFileAtomic(existing.path, existing.doc)
         void maybeAutoConnectLiveCloud(existing.doc).catch(() => {})
         cleanDoc = toCleanJson(existing.doc)
-        orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+        postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
       }
       return toCleanJson({ ok: true, platforms, binding, ...(cleanDoc ? { document: cleanDoc } : {}) })
     } catch (err) {
@@ -4168,8 +4189,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         error?: string
       }>(remoteEnv, 'studio.checkOnlineUpdates', { worktreePath }, 120_000)
       if (res.document) {
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
       }
@@ -4198,7 +4218,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       reviewFilePathOverride: existing.path
     })
     const cleanDoc = toCleanJson(rebuilt.document)
-    orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+    postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
     return toCleanJson({ ...checkRes, document: cleanDoc })
   })
 
@@ -4226,8 +4246,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           120_000
         )
         if (res.document) {
-          orca.panels.post(
-            'studio.sessionUpdated',
+          postSessionUpdatedSafe(orca,
             toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
           )
         }
@@ -4286,7 +4305,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           reviewFilePathOverride: existing.path
         })
         const cleanDoc = toCleanJson(rebuilt.document)
-        orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+        postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
         return toCleanJson({ ...mergeRes, document: cleanDoc })
       })
     }
@@ -4299,8 +4318,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         { ok: boolean; pushedCount: number; deletedCount: number; failedFiles: { file: string; error: string }[]; summary: string; document?: ReviewDocument; error?: string }
       >(remoteEnv, 'studio.remoteSyncPush', { worktreePath, selectedFiles, allowDelete, mergeToMainAfter }, 120_000)
       if (res.document) {
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
       }
@@ -4345,7 +4363,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         reviewFilePathOverride: existing.path
       })
       const cleanDoc = toCleanJson(rebuilt.document)
-      orca.panels.post('studio.sessionUpdated', { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+      postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
       return toCleanJson({ ...pushRes, document: cleanDoc })
     })
   })
@@ -4422,8 +4440,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         } catch {
           // Non-fatal mirror cache write
         }
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
       }
@@ -4478,7 +4495,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       targetBranch: resolvedBranch
     })
     const cleanDoc = toCleanJson(rebuilt.document)
-    orca.panels.post('studio.sessionUpdated', {
+    postSessionUpdatedSafe(orca, {
       worktreePath: cleanDoc.worktreePath,
       document: cleanDoc
     })
@@ -4515,8 +4532,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         } catch {
           // Non-fatal mirror cache write
         }
-        orca.panels.post(
-          'studio.sessionUpdated',
+        postSessionUpdatedSafe(orca,
           toCleanJson({ worktreePath: res.document.worktreePath, document: res.document })
         )
       }
@@ -4541,7 +4557,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       targetBranch: resolvedBranch
     })
     const cleanDoc = toCleanJson(rebuilt.document)
-    orca.panels.post('studio.sessionUpdated', {
+    postSessionUpdatedSafe(orca, {
       worktreePath: cleanDoc.worktreePath,
       document: cleanDoc
     })
@@ -4599,7 +4615,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         : null
       const cleanDoc = rebuilt ? toCleanJson(rebuilt.document) : undefined
       if (cleanDoc) {
-        orca.panels.post('studio.sessionUpdated', {
+        postSessionUpdatedSafe(orca, {
           worktreePath: cleanDoc.worktreePath,
           document: cleanDoc
         })
@@ -4686,7 +4702,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       : null
     const cleanDoc = rebuilt ? toCleanJson(rebuilt.document) : undefined
     if (cleanDoc) {
-      orca.panels.post('studio.sessionUpdated', {
+      postSessionUpdatedSafe(orca, {
         worktreePath: cleanDoc.worktreePath,
         document: cleanDoc
       })
@@ -4827,7 +4843,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         reviewFilePathOverride: existing.path
       })
       const cleanDoc = toCleanJson(rebuilt.document)
-      orca.panels.post('studio.sessionUpdated', {
+      postSessionUpdatedSafe(orca, {
         worktreePath: cleanDoc.worktreePath,
         document: cleanDoc
       })
@@ -4937,7 +4953,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             reviewFilePathOverride: existing.path
           })
           const cleanDoc = toCleanJson(rebuilt.document)
-          orca.panels.post('studio.sessionUpdated', {
+          postSessionUpdatedSafe(orca, {
             worktreePath: cleanDoc.worktreePath,
             document: cleanDoc
           })
@@ -5094,7 +5110,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           reviewFilePathOverride: existing.path
         })
         const cleanDoc = toCleanJson(rebuilt.document)
-        orca.panels.post('studio.sessionUpdated', {
+        postSessionUpdatedSafe(orca, {
           worktreePath: cleanDoc.worktreePath,
           document: cleanDoc
         })

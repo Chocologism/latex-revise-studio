@@ -552,7 +552,8 @@ declare module 'orca' {
     'studio.jobsUpdated': { worktreePath: string; jobs: RefinementJob[] }
     'studio.sessionUpdated': {
       worktreePath: string
-      document: ReviewDocument
+      document?: ReviewDocument
+      reloadRequired?: boolean
       autoSynced?: boolean
       liveCloudDiffUpdated?: boolean
     }

@@ -19,6 +19,7 @@ import type {
   PlatformCredentialConfig,
   PlatformKind,
   ProvenanceActorKind,
+  ProvenanceEntry,
   RefinementJob,
   RemoteProjectBinding,
   RemoteSyncPreflightResult,
@@ -28,7 +29,13 @@ import type {
   ReviewImageChange
 } from '../types'
 import { icon } from './icons'
-import { escapeHtml, renderDiffInlineHtml, renderDiffSideHtml, renderNoteWithMath } from './math'
+import {
+  escapeHtml,
+  renderDiffInlineHtml,
+  renderDiffSideHtml,
+  renderNoteWithMath,
+  renderProseWithMath
+} from './math'
 import {
   computeClientPixelDiff,
   ContinuousPdfViewer,
@@ -4581,6 +4588,21 @@ async function loadFullManuscriptCompare(file?: string, silent = false): Promise
 }
 
 function renderFullManuscriptView(doc: ReviewDocument): string {
+  try {
+    return renderFullManuscriptViewInner(doc)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return (
+      `<div class="empty-state">` +
+      `<h3>${L('双栏视图渲染异常', 'Dual-column view render error')}</h3>` +
+      `<p class="empty-sub">${escapeHtml(msg)}</p>` +
+      `<button type="button" class="btn primary sm" data-action="retry-full-compare">${icon('refresh', 13)}${L('重新加载双栏视图', 'Retry')}</button>` +
+      `</div>`
+    )
+  }
+}
+
+function renderFullManuscriptViewInner(doc: ReviewDocument): string {
   if (!fullCompareData && !fullCompareLoading && !fullCompareError) {
     void loadFullManuscriptCompare(fullCompareFile ?? doc.mainTex)
   }
@@ -7220,33 +7242,53 @@ async function boot(): Promise<void> {
     }
   })
 
-  orca.plugin.on('studio.sessionUpdated', (ev) => {
-    if (!currentDoc || ev.worktreePath !== currentDoc.worktreePath) return
-    if (currentDoc.customTargetRef && !ev.document.customTargetRef && ev.autoSynced) {
-      currentDoc.remoteMirror = ev.document.remoteMirror
-      currentDoc.checkpoints = ev.document.checkpoints
-      currentDoc.availableBranches = ev.document.availableBranches
+  const applySessionUpdateDoc = (
+    nextDoc: ReviewDocument,
+    opts?: { autoSynced?: boolean }
+  ) => {
+    if (!currentDoc || nextDoc.worktreePath !== currentDoc.worktreePath) return
+    if (currentDoc.customTargetRef && !nextDoc.customTargetRef && opts?.autoSynced) {
+      currentDoc.remoteMirror = nextDoc.remoteMirror
+      currentDoc.checkpoints = nextDoc.checkpoints
+      currentDoc.availableBranches = nextDoc.availableBranches
       renderCompareBar()
       renderStudioBanners()
       return
     }
     const prevImgSig = (currentDoc.imageChanges ?? []).map((x) => `${x.imageId}:${x.contentHash}`).join('|')
-    const nextImgSig = (ev.document.imageChanges ?? []).map((x) => `${x.imageId}:${x.contentHash}`).join('|')
+    const nextImgSig = (nextDoc.imageChanges ?? []).map((x) => `${x.imageId}:${x.contentHash}`).join('|')
     if (prevImgSig !== nextImgSig) imageAssetsCache.clear()
-    applyCommentDrafts(ev.document)
-    currentDoc = ev.document
+    applyCommentDrafts(nextDoc)
+    currentDoc = nextDoc
     if (streamViewMode === 'full') {
       void loadFullManuscriptCompare(fullCompareFile ?? currentDoc.mainTex, true)
     } else {
       render()
     }
-    if (ev.autoSynced) {
-      const reopened = ev.document.hunks.filter((h) => h.reopenedAfterEdit).length
-      const imgCount = ev.document.imageChanges?.length ?? 0
+    if (opts?.autoSynced) {
+      const reopened = nextDoc.hunks.filter((h) => h.reopenedAfterEdit).length
+      const imgCount = nextDoc.imageChanges?.length ?? 0
       const suffix = reopened > 0 ? `，其中 ${reopened} 处已采纳块被修改已标为待复核` : ''
       const imgPart = imgCount > 0 ? `、${imgCount} 张图片变化` : ''
-      showToast(`检测到外部新改动，已自动同步（共 ${ev.document.hunks.length} 处文字改动${imgPart}${suffix}）`)
+      showToast(`检测到外部新改动，已自动同步（共 ${nextDoc.hunks.length} 处文字改动${imgPart}${suffix}）`)
     }
+  }
+
+  orca.plugin.on('studio.sessionUpdated', (ev) => {
+    if (!currentDoc || ev.worktreePath !== currentDoc.worktreePath) return
+    if (ev.reloadRequired || !ev.document) {
+      void orca.plugin
+        .request('studio.refreshSession', {
+          worktreePath: currentDoc.worktreePath,
+          preserveDecisions: true
+        })
+        .then((res) => {
+          applySessionUpdateDoc(res.document, { autoSynced: ev.autoSynced })
+        })
+        .catch(() => {})
+      return
+    }
+    applySessionUpdateDoc(ev.document, { autoSynced: ev.autoSynced })
   })
 
   orca.plugin.on('studio.liveCloudUpdated', (ev) => {
