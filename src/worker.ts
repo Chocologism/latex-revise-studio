@@ -3537,7 +3537,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const targets = existing.doc.hunks.filter((h) => {
       if (hunkIds && !hunkIds.includes(h.hunkId)) return false
       const p = h.latestProposal
-      return Boolean(p && !p.appliedAt && !p.discarded && !p.structuralMode && p.proposedText)
+      return Boolean(
+        p && !p.appliedAt && !p.discarded && !p.structuralMode && typeof p.proposedText === 'string'
+      )
     })
 
     // Group patches by file for safe bottom-to-top atomic application;
@@ -3674,6 +3676,11 @@ export default function activate(orca: OrcaWorkerApi): void {
               })
           }
         }
+      }
+
+      if (appliedCount > 0) {
+        // Drop hunks whose proposed edit restored exact parity with the baseline (e.g. deleting stray blank spaces)
+        existing.doc.hunks = existing.doc.hunks.filter((h) => h.oldText !== h.newText)
       }
 
       existing.doc.worktreeFingerprint = await computeWorktreeFingerprint({

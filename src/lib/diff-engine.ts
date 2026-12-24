@@ -2489,9 +2489,16 @@ export function applyHunkPatchesToText(
 
     const hintIdx = Math.max(0, Math.min(lineStarts.length - 1, p.hintLine - 1))
     const hintOffset = lineStarts[hintIdx] ?? 0
-    let bestOffset = matches[0]
+    // Prefer whole-line span matches over mid-line prefix/substring hits (critical when `expected` is indentation like `'    '`)
+    const wholeLineMatches = matches.filter(
+      (m) =>
+        (m === 0 || normalized[m - 1] === '\n') &&
+        (m + expected.length === normalized.length || normalized[m + expected.length] === '\n')
+    )
+    const candidateMatches = wholeLineMatches.length > 0 ? wholeLineMatches : matches
+    let bestOffset = candidateMatches[0]
     let bestDist = Math.abs(bestOffset - hintOffset)
-    for (const m of matches.slice(1)) {
+    for (const m of candidateMatches.slice(1)) {
       const dist = Math.abs(m - hintOffset)
       if (dist < bestDist) {
         bestDist = dist
