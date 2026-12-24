@@ -649,8 +649,10 @@ export function renderDiffInlineHtml(
   }
 ): string {
   const trimmed: MarkedSeg[] = segs.map((s) => ({ ...s }))
-  if (trimmed.length > 0) trimmed[0].text = trimmed[0].text.replace(/^\s+/, '')
-  if (trimmed.length > 0) {
+  if (trimmed.length > 0 && trimmed[0].text.trim().length > 0) {
+    trimmed[0].text = trimmed[0].text.replace(/^\s+/, '')
+  }
+  if (trimmed.length > 0 && trimmed[trimmed.length - 1].text.trim().length > 0) {
     trimmed[trimmed.length - 1].text = trimmed[trimmed.length - 1].text.replace(/\s+$/, '')
   }
 
@@ -750,8 +752,10 @@ export function renderDiffSideHtml(
       ? applyOldSideMarks(segs, comments.oldText, comments.marks, mode)
       : segs.map((s) => ({ ...s }))
   if (!comments?.preserveEdgeWhitespace) {
-    if (trimmed.length > 0) trimmed[0].text = trimmed[0].text.replace(/^\s+/, '')
-    if (trimmed.length > 0) {
+    if (trimmed.length > 0 && trimmed[0].text.trim().length > 0) {
+      trimmed[0].text = trimmed[0].text.replace(/^\s+/, '')
+    }
+    if (trimmed.length > 0 && trimmed[trimmed.length - 1].text.trim().length > 0) {
       trimmed[trimmed.length - 1].text = trimmed[trimmed.length - 1].text.replace(/\s+$/, '')
     }
   }

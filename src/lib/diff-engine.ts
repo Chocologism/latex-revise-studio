@@ -2463,10 +2463,18 @@ export function applyHunkPatchesToText(
           p.contextAfter
         )
         if (fallback) {
+          let endOff = fallback.endOffset
+          if (
+            replacement === '' &&
+            (fallback.startOffset === 0 || normalized[fallback.startOffset - 1] === '\n') &&
+            normalized[endOff] === '\n'
+          ) {
+            endOff += 1
+          }
           resolved.push({
             hunkId: p.hunkId,
             startOffset: fallback.startOffset,
-            endOffset: fallback.endOffset,
+            endOffset: endOff,
             replacementText: replacement
           })
           continue
@@ -2491,10 +2499,19 @@ export function applyHunkPatchesToText(
       }
     }
 
+    let endOffset = bestOffset + expected.length
+    if (
+      replacement === '' &&
+      (bestOffset === 0 || normalized[bestOffset - 1] === '\n') &&
+      normalized[endOffset] === '\n'
+    ) {
+      endOffset += 1
+    }
+
     resolved.push({
       hunkId: p.hunkId,
       startOffset: bestOffset,
-      endOffset: bestOffset + expected.length,
+      endOffset,
       replacementText: replacement
     })
   }

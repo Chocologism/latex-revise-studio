@@ -4,7 +4,8 @@ import {
   alignFullManuscriptParagraphs,
   computeThreeWayDiff,
   computeWordDiff,
-  foldLatexCommentLines
+  foldLatexCommentLines,
+  hashText
 } from '../lib/diff-engine'
 import type {
   AvailableBot,
@@ -563,8 +564,15 @@ async function requestOriginalPdf(force = false): Promise<void> {
   }
 }
 
-function getLatestJobForHunk(hunkId: string): RefinementJob | undefined {
-  return jobs.find((j) => j.hunkId === hunkId)
+function getLatestJobForHunk(h: ReviewHunk): RefinementJob | undefined {
+  if (h.latestJobId) {
+    const byId = jobs.find((j) => j.jobId === h.latestJobId)
+    if (byId) return byId
+  }
+  const curHash = hashText(h.status === 'reverted' ? h.oldText : h.newText)
+  return jobs.find(
+    (j) => j.hunkId === h.hunkId && (!j.baseTextHash || j.baseTextHash === curHash)
+  )
 }
 
 function readyProposal(h: ReviewHunk) {
@@ -574,7 +582,7 @@ function readyProposal(h: ReviewHunk) {
 }
 
 function isRunning(h: ReviewHunk): boolean {
-  const s = getLatestJobForHunk(h.hunkId)?.status
+  const s = getLatestJobForHunk(h)?.status
   return s === 'running' || s === 'queued'
 }
 
@@ -969,7 +977,7 @@ function matchesFilter(h: ReviewHunk, kind: FilterKind): boolean {
       return (
         Boolean(readyProposal(h)) ||
         isRunning(h) ||
-        getLatestJobForHunk(h.hunkId)?.status === 'failed'
+        getLatestJobForHunk(h)?.status === 'failed'
       )
     default:
       return true
@@ -1945,7 +1953,7 @@ function getLiveCollaboratorsForHunk(h: ReviewHunk): {
 
 function renderStateHtml(h: ReviewHunk): string {
   const loc = uiLocale()
-  const job = getLatestJobForHunk(h.hunkId)
+  const job = getLatestJobForHunk(h)
   const badges: string[] = []
 
   if (h.liveDirection === 'local-to-cloud') {
@@ -2358,17 +2366,32 @@ function renderDiffHtml(h: ReviewHunk): string {
 
 function renderProposalHtml(h: ReviewHunk): string {
   const proposal = readyProposal(h)
-  const job = getLatestJobForHunk(h.hunkId)
+  const job = getLatestJobForHunk(h)
   const id = escapeHtml(h.hunkId)
   if (proposal) {
     const modeCls = typoMode === 'prose' ? 'prose-mode' : 'code-mode'
+    const isNoOpExplanation = !proposal.structuralMode && proposal.proposedText === h.newText
+    const isBlockDeletion = !proposal.structuralMode && proposal.proposedText === '' && h.newText !== ''
+    if (isNoOpExplanation) {
+      return (
+        `<section class="proposal">` +
+        `<div class="proposal-head"><div class="proposal-title"><strong>🤖 ${L('Bot 审阅解答', 'Bot Answer')}</strong><span class="proposal-quote">回应：${escapeHtml(proposal.comment)}</span></div>` +
+        `<div class="action-group"><button class="btn quiet" data-action="discard-proposal" data-hunk="${id}" data-job="${escapeHtml(proposal.jobId)}">${L('知道了（收起）', 'Got it')}</button></div></div>` +
+        (proposal.rationale ? `<div class="proposal-note">${renderNoteWithMath(proposal.rationale)}</div>` : '') +
+        (proposal.warnings.length > 0
+          ? `<div class="proposal-warn">注意：${escapeHtml(proposal.warnings.join('；'))}</div>`
+          : '') +
+        `</section>`
+      )
+    }
     const pDiff = proposal.structuralMode ? [] : computeWordDiff(h.newText, proposal.proposedText)
     const primaryBtn = proposal.structuralMode
       ? `<button class="btn primary" data-action="refresh">${icon('refresh', 14)}重新读取改动</button>`
-      : `<button class="btn primary" data-action="apply-one" data-hunk="${id}"${isApplying ? ' disabled' : ''}>${icon('fileCheck', 14)}写入 .tex</button>`
+      : `<button class="btn primary" data-action="apply-one" data-hunk="${id}"${isApplying ? ' disabled' : ''}>${icon('fileCheck', 14)}${isBlockDeletion ? L('写入 .tex（删除此块）', 'Delete Block in .tex') : L('写入 .tex', 'Write to .tex')}</button>`
+    const titleLabel = isBlockDeletion ? L('新版本（清空删除此块）', 'Proposed Deletion') : L('新版本', 'Proposal')
     return (
       `<section class="proposal">` +
-      `<div class="proposal-head"><div class="proposal-title"><strong>新版本</strong><span class="proposal-quote">回应：${escapeHtml(proposal.comment)}</span></div>` +
+      `<div class="proposal-head"><div class="proposal-title"><strong>${titleLabel}</strong><span class="proposal-quote">回应：${escapeHtml(proposal.comment)}</span></div>` +
       `<div class="action-group">${primaryBtn}<button class="btn quiet" data-action="discard-proposal" data-hunk="${id}" data-job="${escapeHtml(proposal.jobId)}">丢弃</button></div></div>` +
       (proposal.rationale ? `<div class="proposal-note">${renderNoteWithMath(proposal.rationale)}</div>` : '') +
       (proposal.warnings.length > 0
@@ -2500,7 +2523,7 @@ function isHunkCollapsed(h: ReviewHunk): boolean {
 }
 
 function renderCardHtml(h: ReviewHunk, multiFile: boolean): string {
-  const job = getLatestJobForHunk(h.hunkId)
+  const job = getLatestJobForHunk(h)
   const running = isRunning(h)
   const proposal = readyProposal(h)
   const isCollapsed = isHunkCollapsed(h)

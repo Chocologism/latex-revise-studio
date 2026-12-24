@@ -790,7 +790,9 @@ export class ParallelRefinementScheduler {
       const recoverable =
         job.status === 'running' ||
         job.status === 'queued' ||
-        (job.status === 'failed' && !job.proposal && /重启|超时|timed out|timeout/i.test(job.error || ''))
+        (job.status === 'failed' &&
+          !job.proposal &&
+          /重启|超时|timed out|timeout|缺少 proposedText/i.test(job.error || ''))
       if (!recoverable) continue
 
       const pPath = job.proposalPath || this.resolveProposalPath?.(job) || null
@@ -836,7 +838,9 @@ export class ParallelRefinementScheduler {
       const recoverable =
         job.status === 'running' ||
         job.status === 'queued' ||
-        (job.status === 'failed' && !job.proposal && /重启|超时|timed out|timeout/i.test(job.error || ''))
+        (job.status === 'failed' &&
+          !job.proposal &&
+          /重启|超时|timed out|timeout|缺少 proposedText/i.test(job.error || ''))
       if (!recoverable) continue
       const pPath = job.proposalPath || this.resolveProposalPath?.(job) || null
       const proposal = this.tryReadProposalFromDisk(job, pPath)
@@ -1730,10 +1734,18 @@ export class ParallelRefinementScheduler {
     if (!obj) {
       throw new Error('未能从 Bot 返回内容中解析出有效 JSON 提案')
     }
-    const proposedText = typeof obj.proposedText === 'string' ? obj.proposedText : ''
-    if (!proposedText && !job.structuralMode) {
+    const rawProposed =
+      typeof obj.proposedText === 'string'
+        ? obj.proposedText
+        : typeof obj.proposed_text === 'string'
+          ? obj.proposed_text
+          : typeof obj.replacementText === 'string'
+            ? obj.replacementText
+            : undefined
+    if (rawProposed === undefined && !job.structuralMode) {
       throw new Error('返回的提案缺少 proposedText 字段')
     }
+    const proposedText = rawProposed ?? ''
     return {
       jobId: job.jobId,
       hunkId: job.hunkId,

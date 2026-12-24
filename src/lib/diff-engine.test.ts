@@ -250,3 +250,17 @@ test('alignFullManuscriptParagraphs with 3-way baseText classifies online multi-
     'Expected local abbreviation edit in same paragraph to remain local-edit (green)'
   )
 })
+
+test('applyHunkPatchesToText cleanly deletes whole-line blocks without leaving an orphan blank line when replacementText is empty', () => {
+  const doc = ['% comment above', '    ', '', 'Finding the system...'].join('\n')
+  const patched = applyHunkPatchesToText(doc, [
+    {
+      hunkId: 'H03',
+      expectedText: '    ',
+      replacementText: '',
+      hintLine: 2
+    }
+  ])
+  assert.deepEqual(patched.applied, ['H03'])
+  assert.equal(patched.nextContent, ['% comment above', '', 'Finding the system...'].join('\n'))
+})
