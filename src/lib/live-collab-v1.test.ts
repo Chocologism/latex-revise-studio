@@ -674,6 +674,33 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
     assert.equal(manualAbsorb.ok, true)
     assert.equal(manualAbsorb.absorbedCount, 1)
 
+    // Regression guard: if a collaborator later edits the EXACT paragraph (`Intro revised locally by Bot (ready to push).`)
+    // that the user previously pushed/accepted (whose local `newText` is stored as `accepted` in `savedHunkStates`),
+    // the new incoming `cloud-to-local` hunk MUST remain `pending` (never inherit stale `accepted` status!).
+    mockOl.simulateCollaboratorEdit({
+      oldSubstring: 'Intro revised locally by Bot (ready to push).',
+      newSubstring: 'Intro further refined online by Prof. Smith after push.',
+      cursorRow0: 3,
+      cursorCol0: 15
+    })
+    await new Promise((r) => setTimeout(r, 320))
+    const afterCollabOnPushed = await worker.request('studio.openReview', { worktreePath: repo })
+    const introCloudEdit = afterCollabOnPushed.document.hunks.find((h) =>
+      h.oldText.includes('Intro further refined online by Prof. Smith after push.')
+    )
+    assert.ok(introCloudEdit, 'Expected new cloud-to-local hunk on previously pushed paragraph')
+    assert.equal(introCloudEdit?.liveDirection, 'cloud-to-local')
+    assert.equal(
+      introCloudEdit?.status,
+      'pending',
+      'Incoming cloud edit on a previously accepted/pushed paragraph must NEVER inherit status=accepted'
+    )
+    const absorbIntro = await worker.request('studio.absorbCloudHunk', {
+      worktreePath: repo,
+      hunkId: introCloudEdit!.hunkId
+    })
+    assert.equal(absorbIntro.ok, true)
+
     // Also verify opt-in auto-absorb toggle (`autoAbsorb: true`) works when explicitly enabled
     const enableAuto = await worker.request('studio.connectLiveCloud', {
       worktreePath: repo,

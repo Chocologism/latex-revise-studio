@@ -440,24 +440,28 @@ function syncDocDecisionLedger(doc: ReviewDocument): void {
   const hunkLedger: Record<string, SavedHunkState> = { ...(doc.savedHunkStates ?? {}) }
   for (const h of doc.hunks ?? []) {
     const key = hunkLedgerKey(h.file, h.newText)
-    if (hasNonDefaultHunkState(h) || key in hunkLedger) {
+    // Incoming unabsorbed cloud-to-local hunks are never locally "accepted"; do not poison the ledger for `newText`
+    const safeStatus: HunkStatus = h.liveDirection === 'cloud-to-local' ? 'pending' : h.status
+    if (hasNonDefaultHunkState({ ...h, status: safeStatus }) || key in hunkLedger) {
       hunkLedger[key] = {
         file: h.file,
+        oldText: h.oldText,
+        ...(h.liveDirection ? { liveDirection: h.liveDirection } : {}),
         newStart: h.newStart,
         newLines: h.newLines,
         newText: h.newText,
         ...(h.contextBefore ? { contextBefore: h.contextBefore } : {}),
-        status: h.status,
+        status: safeStatus,
         ...(h.draftComment ? { draftComment: h.draftComment } : {}),
         ...(h.latestJobId ? { latestJobId: h.latestJobId } : {}),
         ...(h.latestProposal ? { latestProposal: h.latestProposal } : {}),
         ...(h.botChatId ? { botChatId: h.botChatId } : {}),
         ...(h.botChatBotId ? { botChatBotId: h.botChatBotId } : {}),
         ...(h.appliedAiNotes && h.appliedAiNotes.length > 0 ? { appliedAiNotes: h.appliedAiNotes } : {}),
-        ...(h.reopenedAfterEdit ? { reopenedAfterEdit: true } : {}),
-        ...(h.acceptedText !== undefined ? { acceptedText: h.acceptedText } : {}),
-        ...(h.acceptedAt !== undefined ? { acceptedAt: h.acceptedAt } : {}),
-        ...(h.acceptedCommit ? { acceptedCommit: h.acceptedCommit } : {})
+        ...(safeStatus !== 'pending' && h.reopenedAfterEdit ? { reopenedAfterEdit: true } : {}),
+        ...(safeStatus === 'accepted' && h.acceptedText !== undefined ? { acceptedText: h.acceptedText } : {}),
+        ...(safeStatus === 'accepted' && h.acceptedAt !== undefined ? { acceptedAt: h.acceptedAt } : {}),
+        ...(safeStatus === 'accepted' && h.acceptedCommit ? { acceptedCommit: h.acceptedCommit } : {})
       }
     }
   }
@@ -825,8 +829,9 @@ async function buildReviewDocument(
         oldLines: 0,
         newStart: s.newStart,
         newLines: s.newLines,
-        oldText: '',
+        oldText: s.oldText ?? '',
         newText: s.newText,
+        ...(s.liveDirection ? { liveDirection: s.liveDirection } : {}),
         contextBefore: s.contextBefore ?? '',
         contextAfter: '',
         wordDiff: [],
@@ -1095,6 +1100,27 @@ async function buildReviewDocument(
       : undefined
     if (liveDir) {
       h.liveDirection = liveDir
+    }
+    if (liveDir === 'cloud-to-local') {
+      // An unabsorbed incoming cloud edit must NEVER inherit `accepted` from an earlier push of the same local paragraph
+      // (when previously pushed, `savedHunkStates` keyed on `(file, newText)` stored `status: 'accepted'`, and local `newText` is still identical!)
+      h.status = 'pending'
+      h.reopenedAfterEdit = undefined
+      h.acceptedText = undefined
+      h.acceptedAt = undefined
+      h.acceptedCommit = undefined
+      // Strip local `git log -L` commit provenance from pure incoming cloud edits so old local sync commits aren't misattributed
+      h.feedbackItems = h.feedbackItems.filter((f) => f.origin !== 'git-commit')
+    } else if (useLiveCloudBaseline && (h.status === 'accepted' || h.status === 'reverted')) {
+      const prevEntry = prevHunkMap.get(hunkLedgerKey(h.file, h.newText))
+      const cloudChangedSinceAccept =
+        !prevEntry?.oldText ||
+        prevEntry.oldText !== h.oldText ||
+        (liveDir === 'bidirectional-conflict' && prevEntry.liveDirection !== 'bidirectional-conflict')
+      if (cloudChangedSinceAccept) {
+        h.status = 'pending'
+        h.reopenedAfterEdit = undefined
+      }
     }
     const nearby = activeCollabs.filter(
       (c) =>

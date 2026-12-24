@@ -1941,8 +1941,8 @@ function renderStateHtml(h: ReviewHunk): string {
   else if (job?.status === 'running') badges.push(`<span class="state run"><span class="dot"></span>${L('Bot 修改中', 'AI running')}</span>`)
   else if (readyProposal(h)) badges.push(`<span class="state ok"><span class="dot"></span>${L('新版本待确认', 'Proposal ready')}</span>`)
   else if (job?.status === 'failed') badges.push(`<span class="state danger"><span class="dot"></span>${L('修改失败', 'Failed')}</span>`)
-  else if (h.status === 'accepted') badges.push(`<span class="state ok"><span class="dot"></span>${L('已采纳', 'Kept')}</span>`)
-  else if (h.status === 'reverted') badges.push(`<span class="state danger"><span class="dot"></span>${L('已撤回', 'Reverted')}</span>`)
+  else if (h.status === 'accepted' && h.liveDirection !== 'cloud-to-local') badges.push(`<span class="state ok"><span class="dot"></span>${L('已采纳', 'Kept')}</span>`)
+  else if (h.status === 'reverted' && h.liveDirection !== 'cloud-to-local') badges.push(`<span class="state danger"><span class="dot"></span>${L('已撤回', 'Reverted')}</span>`)
   return badges.join('')
 }
 
@@ -2417,6 +2417,12 @@ function showCommentPopover(ids: string[], anchorEl: HTMLElement): void {
 }
 
 function isHunkCollapsed(h: ReviewHunk): boolean {
+  if (h.liveDirection === 'cloud-to-local' || h.liveDirection === 'bidirectional-conflict') {
+    return false
+  }
+  if (getLiveCollaboratorsForHunk(h).inBlock.length > 0) {
+    return false
+  }
   return (
     h.status === 'accepted' &&
     !expandedAcceptedIds.has(h.hunkId) &&

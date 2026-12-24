@@ -608,6 +608,8 @@ export type ReviewDocument = {
 
 export type SavedHunkState = {
   file: string
+  oldText?: string
+  liveDirection?: LiveDirectionKind
   newStart: number
   newLines: number
   newText: string
