@@ -4,6 +4,8 @@ import type {
   HunkSourceKind,
   ReviewHunk,
   ReviewImageChange,
+  ThreeWayDiffSegment,
+  ThreeWayDiffStats,
   WordDiffSegment
 } from '../types'
 
@@ -15,6 +17,7 @@ export type RawDiffHunk = {
   newLines: number
   oldText: string
   newText: string
+  baseText?: string
   contextBefore: string
   contextAfter: string
   isNewFile?: boolean
@@ -199,7 +202,8 @@ export function parseUnifiedDiff(rawDiff: string): RawDiffHunk[] {
 export function tokenizeLatex(text: string): string[] {
   if (!text) return []
   const tokens: string[] = []
-  const re = /(\$[^$\n]+\$|\\[a-zA-Z@]+\*?|\s+|[A-Za-z0-9_'-]+|[\u4e00-\u9fff]|[^\sA-Za-z0-9_'\u4e00-\u9fff\\$]+)/g
+  const re =
+    /(\$\$|\$[^$\n]+\$|\\[a-zA-Z@]+\*?|\\[^a-zA-Z@]|\\|\$|\s+|[A-Za-z0-9_'-]+|[\u4e00-\u9fff]|[^\sA-Za-z0-9_'\u4e00-\u9fff\\$]+|[\s\S])/g
   let m: RegExpExecArray | null
   while ((m = re.exec(text)) !== null) {
     tokens.push(m[0])
@@ -528,6 +532,262 @@ export function computeWordDiffWithMeta(
 
   const res = lcsDiffTokensCore(tokenizeLatex(oldText), tokenizeLatex(newText), 0)
   return { segments: res.segments, sentenceAligned: res.subAligned }
+}
+
+type BaseEditSpan = {
+  bStart: number
+  bEnd: number
+  repText: string
+}
+
+function extractEditsFromBaseDiff(segs: WordDiffSegment[]): BaseEditSpan[] {
+  const edits: BaseEditSpan[] = []
+  let bPos = 0
+  let i = 0
+  while (i < segs.length) {
+    const s = segs[i]
+    if (s.kind === 'equal') {
+      bPos += s.text.length
+      i += 1
+      continue
+    }
+    const bStart = bPos
+    let delLen = 0
+    let repText = ''
+    while (i < segs.length && segs[i].kind !== 'equal') {
+      if (segs[i].kind === 'del') {
+        delLen += segs[i].text.length
+      } else {
+        repText += segs[i].text
+      }
+      i += 1
+    }
+    bPos += delLen
+    edits.push({ bStart, bEnd: bPos, repText })
+  }
+  return edits
+}
+
+function applySubsetEditsToBaseSlice(
+  baseText: string,
+  sliceStart: number,
+  sliceEnd: number,
+  subset: BaseEditSpan[]
+): string {
+  let out = ''
+  let cur = sliceStart
+  for (const e of subset) {
+    if (e.bStart > cur) {
+      out += baseText.slice(cur, e.bStart)
+    }
+    out += e.repText
+    cur = e.bEnd
+  }
+  if (cur < sliceEnd) {
+    out += baseText.slice(cur, sliceEnd)
+  }
+  return out
+}
+
+/**
+ * Exact sentence/token-level 3-way diff (`diff3(baseText, cloudText, localText)`).
+ * Distinguishes:
+ * - `'cloud-edit'` (`local === base && cloud !== base`): online collaborator newly wrote or modified text while local left it untouched (NEVER mistaken for a local deletion!)
+ * - `'local-edit'` (`cloud === base && local !== base`): local author / AI Bot modified text based on baseline while cloud left it untouched
+ * - `'conflict'` (`cloud !== base && local !== base && cloud !== local`): both sides modified the exact same baseline span differently
+ * - `'equal'`: identical in cloud and local
+ *
+ * Mathematically guarantees lossless byte-for-byte reconstruction of all 3 texts.
+ */
+export function computeThreeWayDiff(
+  baseText: string,
+  cloudText: string,
+  localText: string
+): { segments: ThreeWayDiffSegment[]; stats: ThreeWayDiffStats } {
+  if (cloudText === localText) {
+    return {
+      segments: cloudText
+        ? [{ kind: 'equal', baseText, cloudText, localText }]
+        : [],
+      stats: { cloudOnlyCount: 0, localOnlyCount: 0, trueConflictCount: 0 }
+    }
+  }
+
+  const editsBC = extractEditsFromBaseDiff(computeWordDiffWithMeta(baseText, cloudText).segments)
+  const editsBL = extractEditsFromBaseDiff(computeWordDiffWithMeta(baseText, localText).segments)
+
+  const rawSegs: ThreeWayDiffSegment[] = []
+  let i = 0
+  let j = 0
+  let bCursor = 0
+
+  while (i < editsBC.length || j < editsBL.length) {
+    const nextBC = i < editsBC.length ? editsBC[i] : null
+    const nextBL = j < editsBL.length ? editsBL[j] : null
+
+    let clusterStart: number
+    let clusterEnd: number
+    const clusterBC: BaseEditSpan[] = []
+    const clusterBL: BaseEditSpan[] = []
+
+    if (nextBC && (!nextBL || nextBC.bStart <= nextBL.bStart)) {
+      clusterStart = nextBC.bStart
+      clusterEnd = nextBC.bEnd
+      clusterBC.push(nextBC)
+      i += 1
+    } else {
+      clusterStart = nextBL!.bStart
+      clusterEnd = nextBL!.bEnd
+      clusterBL.push(nextBL!)
+      j += 1
+    }
+
+    // Absorb any overlapping or directly adjacent edits from either side into one closed cluster
+    let grew = true
+    while (grew) {
+      grew = false
+      while (i < editsBC.length && editsBC[i].bStart <= clusterEnd) {
+        clusterEnd = Math.max(clusterEnd, editsBC[i].bEnd)
+        clusterBC.push(editsBC[i])
+        i += 1
+        grew = true
+      }
+      while (j < editsBL.length && editsBL[j].bStart <= clusterEnd) {
+        clusterEnd = Math.max(clusterEnd, editsBL[j].bEnd)
+        clusterBL.push(editsBL[j])
+        j += 1
+        grew = true
+      }
+    }
+
+    if (clusterStart > bCursor) {
+      const eq = baseText.slice(bCursor, clusterStart)
+      rawSegs.push({ kind: 'equal', baseText: eq, cloudText: eq, localText: eq })
+    }
+
+    const bSub = baseText.slice(clusterStart, clusterEnd)
+    const cRep = applySubsetEditsToBaseSlice(baseText, clusterStart, clusterEnd, clusterBC)
+    const lRep = applySubsetEditsToBaseSlice(baseText, clusterStart, clusterEnd, clusterBL)
+
+    if (cRep === lRep) {
+      if (cRep.length > 0 || bSub.length > 0) {
+        rawSegs.push({ kind: 'equal', baseText: bSub, cloudText: cRep, localText: lRep })
+      }
+    } else if (lRep === bSub) {
+      rawSegs.push({ kind: 'cloud-edit', baseText: bSub, cloudText: cRep, localText: lRep })
+    } else if (cRep === bSub) {
+      rawSegs.push({ kind: 'local-edit', baseText: bSub, cloudText: cRep, localText: lRep })
+    } else {
+      rawSegs.push({ kind: 'conflict', baseText: bSub, cloudText: cRep, localText: lRep })
+    }
+
+    bCursor = clusterEnd
+  }
+
+  if (bCursor < baseText.length) {
+    const tail = baseText.slice(bCursor)
+    rawSegs.push({ kind: 'equal', baseText: tail, cloudText: tail, localText: tail })
+  }
+
+  // Coalesce adjacent segments of identical kind (including across pure-whitespace 'equal' bridges
+  // so multi-word replacements render as one clean continuous phrase rather than word-by-word fragments)
+  const merged: ThreeWayDiffSegment[] = []
+  for (const seg of rawSegs) {
+    if (!seg.baseText && !seg.cloudText && !seg.localText) continue
+    const prev = merged[merged.length - 1]
+    if (prev && prev.kind === seg.kind) {
+      prev.baseText += seg.baseText
+      prev.cloudText += seg.cloudText
+      prev.localText += seg.localText
+      continue
+    }
+    const prev2 = merged[merged.length - 2]
+    if (
+      prev &&
+      prev.kind === 'equal' &&
+      prev.cloudText.trim().length === 0 &&
+      !prev.cloudText.includes('\n') &&
+      prev2 &&
+      prev2.kind === seg.kind &&
+      seg.kind !== 'equal'
+    ) {
+      prev2.baseText += prev.baseText + seg.baseText
+      prev2.cloudText += prev.cloudText + seg.cloudText
+      prev2.localText += prev.localText + seg.localText
+      merged.pop()
+      continue
+    }
+    merged.push({ ...seg })
+  }
+
+  let cloudOnlyCount = 0
+  let localOnlyCount = 0
+  let trueConflictCount = 0
+  for (const seg of merged) {
+    const hasSubstance =
+      Boolean(seg.baseText.trim() || seg.cloudText.trim() || seg.localText.trim())
+    if (seg.kind === 'cloud-edit' && hasSubstance) cloudOnlyCount += 1
+    else if (seg.kind === 'local-edit' && hasSubstance) localOnlyCount += 1
+    else if (seg.kind === 'conflict' && hasSubstance) trueConflictCount += 1
+  }
+
+  return {
+    segments: merged,
+    stats: { cloudOnlyCount, localOnlyCount, trueConflictCount }
+  }
+}
+
+/**
+ * Losslessly merge ONLY non-conflicting online collaborator edits (`'cloud-edit'`, where `local === base`)
+ * within a co-edited paragraph into `nextLocalText` and advance `nextBaseText` on those spans,
+ * while leaving all `'local-edit'` and `'conflict'` spans 100% untouched.
+ */
+export function mergeNonConflictingCloudIntoLocal(
+  baseText: string,
+  cloudText: string,
+  localText: string
+): {
+  nextBaseText: string
+  nextLocalText: string
+  absorbedCount: number
+  remainingConflicts: number
+  remainingLocalEdits: number
+} {
+  const { segments } = computeThreeWayDiff(baseText, cloudText, localText)
+  let nextBaseText = ''
+  let nextLocalText = ''
+  let absorbedCount = 0
+  let remainingConflicts = 0
+  let remainingLocalEdits = 0
+
+  for (const seg of segments) {
+    if (seg.kind === 'equal') {
+      nextBaseText += seg.cloudText
+      nextLocalText += seg.localText
+    } else if (seg.kind === 'cloud-edit') {
+      nextBaseText += seg.cloudText
+      nextLocalText += seg.cloudText
+      if (seg.cloudText.trim() || seg.baseText.trim()) absorbedCount += 1
+    } else if (seg.kind === 'local-edit') {
+      nextBaseText += seg.baseText
+      nextLocalText += seg.localText
+      if (seg.localText.trim() || seg.baseText.trim()) remainingLocalEdits += 1
+    } else {
+      nextBaseText += seg.baseText
+      nextLocalText += seg.localText
+      if (seg.cloudText.trim() || seg.localText.trim() || seg.baseText.trim()) {
+        remainingConflicts += 1
+      }
+    }
+  }
+
+  return {
+    nextBaseText,
+    nextLocalText,
+    absorbedCount,
+    remainingConflicts,
+    remainingLocalEdits
+  }
 }
 
 export type AlignedManuscriptRow = {

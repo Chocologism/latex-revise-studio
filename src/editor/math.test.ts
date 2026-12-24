@@ -5,8 +5,11 @@ import {
   renderDiffInlineHtml,
   renderDiffSideHtml,
   renderNoteWithMath,
-  renderProseWithMath
+  renderProseWithMath,
+  renderThreeWayInlineHtml,
+  renderThreeWaySideHtml
 } from './math'
+import { computeThreeWayDiff } from '../lib/diff-engine'
 
 test('compiles astrophysics inline and display LaTeX formulas cleanly via offline KaTeX', () => {
   const inline = renderProseWithMath(
@@ -151,4 +154,45 @@ test('injects character-exact live collaborator cursors into split & inline word
     'prose'
   )
   assert.ok(wsOnly.includes('ws-diff-glyph') && wsOnly.includes('␣'), 'whitespace-only diff renders visible ␣ glyph')
+})
+
+test('renders 4-color 3-way paragraph diffs without misclassifying online additions as local deletions', () => {
+  const base =
+    'In order to explain the data, slopes are $-2.94$. Shared anchor sentence. Old short ending.'
+  const local =
+    'In order to explain the data, slopes are $-1.94$. Shared anchor sentence. Old short ending.'
+  const cloud =
+    'In order to explain the Einstein ring, slopes are $-2.94$. Shared anchor sentence. Newly written online sentence 1. Newly written online sentence 2.'
+
+  const { segments, stats } = computeThreeWayDiff(base, cloud, local)
+  assert.ok(stats.cloudOnlyCount >= 2)
+  assert.equal(stats.localOnlyCount, 1)
+  assert.equal(stats.trueConflictCount, 0)
+
+  const cursors = computeBlockCursorOffsets(cloud, 10, [
+    {
+      clientId: 'cid_3w',
+      name: 'Prof. Coauthor',
+      color: '#ec4899',
+      row: 10,
+      column: cloud.indexOf('Newly written online sentence 2')
+    }
+  ])
+
+  const leftHtml = renderThreeWaySideHtml(segments, 'cloud', 'prose', { cursors })
+  const rightHtml = renderThreeWaySideHtml(segments, 'local', 'prose')
+  assert.ok(leftHtml.includes('tw-cloud-new'), 'cloud additions wrapped in purple tw-cloud-new')
+  assert.ok(leftHtml.includes('Newly written online sentence 1'))
+  assert.ok(leftHtml.includes('data-collab-id="cid_3w"'), 'cursor anchored accurately inside 3-way cloud side')
+  assert.ok(rightHtml.includes('tw-base-stale'), 'untouched baseline text styled as muted stale, never green')
+
+  const inlineHtml = renderThreeWayInlineHtml(segments, {
+    hunkId: 'H01',
+    mode: 'prose',
+    allowFold: true,
+    expanded: false,
+    cursors
+  })
+  assert.ok(inlineHtml.includes('tw-cloud-new'))
+  assert.ok(inlineHtml.includes('data-collab-id="cid_3w"'))
 })

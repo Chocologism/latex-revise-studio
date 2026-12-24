@@ -521,6 +521,7 @@ declare module 'orca' {
         worktreePath: string
         hunkId?: string
         allUntouched?: boolean
+        onlyNonConflicting?: boolean
       }
       output: {
         ok: boolean

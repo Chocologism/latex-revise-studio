@@ -415,25 +415,42 @@ export function buildLiveThreeWayHunks(opts: {
 
   for (const reg of reconciled.regions) {
     if (reg.direction === 'synced') continue
+    const baseClean = stripTrailingNewline(reg.baseText)
     const oldClean = stripTrailingNewline(reg.cloudText)
     const newClean = stripTrailingNewline(reg.localText)
     if (oldClean === newClean) continue
 
+    const baseArr = baseClean ? baseClean.split('\n') : []
     const oldArr = oldClean ? oldClean.split('\n') : []
     const newArr = newClean ? newClean.split('\n') : []
 
-    // Trim matching leading/trailing lines inside the region for tight surgical context
+    // Trim matching leading/trailing lines across ALL THREE (base, cloud, local) so 3-way alignment stays exact
     let lead = 0
-    while (lead < oldArr.length && lead < newArr.length && oldArr[lead] === newArr[lead]) {
+    while (
+      lead < baseArr.length &&
+      lead < oldArr.length &&
+      lead < newArr.length &&
+      baseArr[lead] === oldArr[lead] &&
+      oldArr[lead] === newArr[lead]
+    ) {
       lead += 1
     }
+    let tailBase = baseArr.length - 1
     let tailOld = oldArr.length - 1
     let tailNew = newArr.length - 1
-    while (tailOld >= lead && tailNew >= lead && oldArr[tailOld] === newArr[tailNew]) {
+    while (
+      tailBase >= lead &&
+      tailOld >= lead &&
+      tailNew >= lead &&
+      baseArr[tailBase] === oldArr[tailOld] &&
+      oldArr[tailOld] === newArr[tailNew]
+    ) {
+      tailBase -= 1
       tailOld -= 1
       tailNew -= 1
     }
 
+    const baseBody = baseArr.slice(lead, tailBase + 1)
     const oldBody = oldArr.slice(lead, tailOld + 1)
     const newBody = newArr.slice(lead, tailNew + 1)
     if (oldBody.length === 0 && newBody.length === 0) continue
@@ -455,6 +472,7 @@ export function buildLiveThreeWayHunks(opts: {
         newLines: newBody.length,
         oldText: oldBody.join('\n'),
         newText: newBody.join('\n'),
+        baseText: baseBody.join('\n'),
         contextBefore: ctxBefore,
         contextAfter: ctxAfter
       }

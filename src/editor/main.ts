@@ -2,6 +2,7 @@ import type { EditorSession } from 'orca/frame'
 import { resolveLocale, t, type Locale } from '../i18n'
 import {
   alignFullManuscriptParagraphs,
+  computeThreeWayDiff,
   computeWordDiff,
   foldLatexCommentLines
 } from '../lib/diff-engine'
@@ -36,7 +37,9 @@ import {
   renderDiffSideHtml,
   renderInlineCollaboratorCursorHtml,
   renderNoteWithMath,
-  renderProseWithMath
+  renderProseWithMath,
+  renderThreeWayInlineHtml,
+  renderThreeWaySideHtml
 } from './math'
 import {
   computeClientPixelDiff,
@@ -1892,7 +1895,12 @@ function renderStateHtml(h: ReviewHunk): string {
   } else if (h.liveDirection === 'cloud-to-local') {
     badges.push(`<span class="dir-pill cloud-to-local" title="${L('线上协作者新修改且本地未触碰此段（空闲 5 秒自动同步到本地）', 'Incoming cloud edit on untouched local paragraph (auto-syncs after 5s idle)')}">🟣 ${L('云端新改', 'From Cloud')}</span>`)
   } else if (h.liveDirection === 'bidirectional-conflict') {
-    badges.push(`<span class="dir-pill conflict" title="${L('云端协作者与本地同时修改了这一段，请选择保留哪边或让 Bot 融合', 'Both cloud collaborator and local draft modified this paragraph')}">🔴 ${L('双向碰撞', 'Conflict')}</span>`)
+    const hasTrueOverlap = (h.threeWayStats?.trueConflictCount ?? 1) > 0
+    badges.push(
+      hasTrueOverlap
+        ? `<span class="dir-pill conflict" title="${L('本段同时包含云端协作者与本地修改（紫色=云端后来新写，绿/红=本地修改，琥珀框=同句重叠）', 'Paragraph contains both cloud collaborator edits and local edits')}">⚡ ${L('同段双方修改', 'Co-Edited')}</span>`
+        : `<span class="dir-pill coedited-clean" title="${L('云端与本地修改了本段的不同句子，无重叠冲突，可一键并入云端新写内容', 'Cloud and local edited separate sentences in this paragraph — 1-click lossless merge available')}">🔀 ${L('同段异句分改', 'Separable Edits')}</span>`
+    )
   }
 
   if (h.actorName || h.actorKind) {
@@ -2144,6 +2152,27 @@ function renderDiffHtml(h: ReviewHunk): string {
       ? computeBlockCursorOffsets(h.oldText, h.oldStart, hunkLiveCursors)
       : []
 
+  const hasThreeWay =
+    scope === 'full' &&
+    !hideComments &&
+    h.liveDirection === 'bidirectional-conflict' &&
+    Boolean(h.threeWayDiff && h.threeWayDiff.length > 0)
+  const twStats = h.threeWayStats
+  const threeWayLegendBar = hasThreeWay
+    ? `<div class="three-way-legend">` +
+      `<span class="tw-leg-title">🔍 ${L('三方基线智能识别：', '3-Way Provenance:')}</span>` +
+      (twStats && twStats.cloudOnlyCount > 0
+        ? `<span class="tw-leg-item cloud">🟣 ${L(`云端后来新写/修改 ${twStats.cloudOnlyCount} 处（本地未删改）`, `Cloud new/edited (${twStats.cloudOnlyCount})`)}</span>`
+        : '') +
+      (twStats && twStats.localOnlyCount > 0
+        ? `<span class="tw-leg-item local">🟢 ${L(`本地早先修改 ${twStats.localOnlyCount} 处`, `Local edits (${twStats.localOnlyCount})`)}</span>`
+        : '') +
+      (twStats && twStats.trueConflictCount > 0
+        ? `<span class="tw-leg-item conflict">⚡ ${L(`同处双向修改 ${twStats.trueConflictCount} 处（悬停看原稿）`, `Overlapping (${twStats.trueConflictCount})`)}</span>`
+        : `<span class="tw-leg-item clean">✓ ${L('双方改在不同句子，可一键无损并入云端新写', 'Disjoint sentences — safe 1-click merge')}</span>`) +
+      `</div>`
+    : ''
+
   if (diffMode === 'split') {
     const endLine = h.newStart + Math.max(1, h.newLines) - 1
     const marks =
@@ -2158,6 +2187,17 @@ function renderDiffHtml(h: ReviewHunk): string {
     const rightAction = editing
       ? `<span class="split-editing-badge">${saving ? '保存中…' : '编辑中'}</span>`
       : `<button class="split-edit-btn" data-action="start-inline-edit" data-hunk="${id}" title="直接编辑这段修订稿（双击右侧或按 E）">${icon('pencil', 12)}<span>编辑</span></button>`
+    const rightRendered = hasThreeWay
+      ? renderThreeWaySideHtml(h.threeWayDiff!, 'local', typoMode)
+      : renderDiffSideHtml(activeDiff, 'new', typoMode)
+    const leftRendered = hasThreeWay
+      ? renderThreeWaySideHtml(h.threeWayDiff!, 'cloud', typoMode, { cursors: cardSideCursors })
+      : renderDiffSideHtml(
+          activeDiff,
+          'old',
+          typoMode,
+          hideComments ? undefined : { oldText: activeLeftText, marks, cursors: cardSideCursors }
+        )
     const rightBody = editing
       ? `<div class="inline-edit-wrap">` +
         `<textarea class="inline-edit-area" data-inline-edit="${id}" spellcheck="false" aria-label="直接编辑 ${id} 修订稿"${saving ? ' disabled' : ''}>${escapeHtml(draft)}</textarea>` +
@@ -2167,7 +2207,7 @@ function renderDiffHtml(h: ReviewHunk): string {
         `<button class="btn quiet" data-action="cancel-inline-edit" data-hunk="${id}"${saving ? ' disabled' : ''}>取消</button>` +
         `<button class="btn primary" data-action="save-inline-edit" data-hunk="${id}"${saving ? ' disabled' : ''}>${saving ? `${icon('loader', 13, 'spin')}保存中` : `${icon('check', 13)}保存`}</button>` +
         `</div></div></div>`
-      : `<div class="diff-text ${modeCls} split-col-editable" data-split-editable="${id}" title="双击直接编辑修订稿">${renderDiffSideHtml(activeDiff, 'new', typoMode)}</div>`
+      : `<div class="diff-text ${modeCls} split-col-editable" data-split-editable="${id}" title="双击直接编辑修订稿">${rightRendered}</div>`
     const leftLabel =
       scope === 'incremental'
         ? h.acceptedText !== undefined
@@ -2185,9 +2225,10 @@ function renderDiffHtml(h: ReviewHunk): string {
     }
     return (
       scopeBar +
+      threeWayLegendBar +
       commentFoldBanner +
       `<div class="split-diff">` +
-      `<div class="split-col"><div class="split-col-head"><div class="split-col-label">${leftLabel}</div></div><div class="diff-text ${modeCls}">${renderDiffSideHtml(activeDiff, 'old', typoMode, hideComments ? undefined : { oldText: activeLeftText, marks, cursors: cardSideCursors })}</div></div>` +
+      `<div class="split-col"><div class="split-col-head"><div class="split-col-label">${leftLabel}</div></div><div class="diff-text ${modeCls}">${leftRendered}</div></div>` +
       `<div class="split-col"><div class="split-col-head"><div class="split-col-label">${L('本地工作稿', 'Draft')} L${h.newStart}${endLine > h.newStart ? `–${endLine}` : ''}</div>${rightAction}</div>${rightBody}</div>` +
       `</div>`
     )
@@ -2203,6 +2244,20 @@ function renderDiffHtml(h: ReviewHunk): string {
   const showCtx = typoMode === 'code'
   const before = showCtx && h.contextBefore.trim() ? `<div class="diff-context before">${escapeHtml(h.contextBefore.trim())}</div>` : ''
   const after = showCtx && h.contextAfter.trim() ? `<div class="diff-context after">${escapeHtml(h.contextAfter.trim())}</div>` : ''
+  if (hasThreeWay) {
+    return (
+      scopeBar +
+      threeWayLegendBar +
+      commentFoldBanner +
+      `<div>${before}<div class="diff-text ${modeCls}">${renderThreeWayInlineHtml(h.threeWayDiff!, {
+        hunkId: h.hunkId,
+        mode: typoMode,
+        allowFold: true,
+        expanded: expandedLongDiffIds.has(h.hunkId),
+        cursors: cardSideCursors
+      })}</div>${after}</div>`
+    )
+  }
   const isCloudReversedInline = h.liveDirection === 'cloud-to-local' && scope === 'full'
   const inlineDiff = isCloudReversedInline
     ? computeWordDiff(
@@ -2404,14 +2459,17 @@ function renderCardHtml(h: ReviewHunk, multiFile: boolean): string {
       `${isPushingThis ? `${icon('loader', 13, 'spin')}${L('同步中…', 'Syncing…')}` : `${icon('download', 13)}${L('同步到本地', 'Sync to Local')}`}</button>` +
       `<span class="inline-edit-hint">${autoOn ? L('空闲 5s 自动同步', 'Auto-syncs in 5s') : L('本地文件尚未改动', 'Local file untouched')}</span>`
   } else if (!ro && h.liveDirection === 'bidirectional-conflict') {
+    const cloudOnlyN = h.threeWayStats?.cloudOnlyCount ?? 0
     primaryLiveBtns =
-      `<button class="btn primary" data-action="push-hunk-cloud" data-hunk="${id}" data-conflict-res="use-local"${isPushingThis ? ' disabled' : ''}>` +
-      `${isPushingThis ? `${icon('loader', 13, 'spin')}` : icon('cloudUpload', 13)}${L('用本地推上云', 'Push Local')}</button>` +
-      `<button class="btn" data-action="push-hunk-cloud" data-hunk="${id}" data-conflict-res="use-cloud"${isPushingThis ? ' disabled' : ''}>` +
-      `${icon('download', 13)}${L('采用云端版', 'Use Cloud')}</button>` +
+      (cloudOnlyN > 0
+        ? `<button class="btn primary cloud-absorb-btn" data-action="absorb-partial-cloud-hunk" data-hunk="${id}"${isPushingThis ? ' disabled' : ''} title="${L('仅将云端协作者后来新写/修改且本地未触碰的内容（紫色部分）无损并入本地工作稿，100% 保留你本地的修改', 'Losslessly merge ONLY non-conflicting cloud edits (purple) into your local draft while preserving all local edits')}">` +
+          `${isPushingThis ? `${icon('loader', 13, 'spin')}${L('并入中…', 'Merging…')}` : `${icon('download', 13)}${L(`并入云端新写 (${cloudOnlyN})`, `Merge Cloud Additions (${cloudOnlyN})`)}`}</button>`
+        : '') +
       (resolvedAiEngine !== 'none'
-        ? `<button class="btn quiet" data-action="merge-conflict-bot" data-hunk="${id}">${icon('sparkles', 13)}${L('让 Bot 融合', 'Bot Merge')}</button>`
-        : '')
+        ? `<button class="btn${cloudOnlyN > 0 ? '' : ' primary'}" data-action="merge-conflict-bot" data-hunk="${id}" title="${L('把原稿基线、云端新写与本地修改三份文本同时交给 AI Bot 智能融合（完整保留云端新增句子与本地计算结果）', 'Send Base + Cloud + Local to AI Bot for intelligent 3-way fusion')}">${icon('sparkles', 13)}${L('让 Bot 融合三方', '3-Way Bot Merge')}</button>`
+        : '') +
+      `<button class="btn quiet" data-action="push-hunk-cloud" data-hunk="${id}" data-conflict-res="use-cloud"${isPushingThis ? ' disabled' : ''} title="${L('放弃本段本地修改，整段改用云端版本', 'Replace entire local paragraph with cloud version')}">${L('整段改用云端', 'Use Cloud All')}</button>` +
+      `<button class="btn quiet" data-action="push-hunk-cloud" data-hunk="${id}" data-conflict-res="use-local"${isPushingThis ? ' disabled' : ''} title="${L('用本地整段覆盖云端（若云端有紫色新写内容会先弹窗确认防误删）', 'Overwrite cloud paragraph with local draft')}">${L('整段推本地', 'Overwrite Cloud')}</button>`
   } else if (canCloudPush && h.status !== 'reverted') {
     primaryLiveBtns =
       `<button class="btn primary cloud-push-btn" data-action="push-hunk-cloud" data-hunk="${id}"${isPushingThis ? ' disabled' : ''} title="${L('仅将这一处改动通过无损 ShareJS OT 实时推上 Overleaf（不影响未审阅块与线上批注）', 'Surgically push ONLY this block to Overleaf via real-time ShareJS OT')}">` +
@@ -4780,7 +4838,6 @@ function renderFullManuscriptViewInner(doc: ReviewDocument): string {
         }
         rightInner = `<div class="diff-text ${modeCls} full-cell-body"><span class="tok-eq">${renderProseWithMath(rightSource, typoMode)}</span></div>`
       } else {
-        const segs = computeWordDiff(leftSource, rightSource)
         const rowCursors = hideComments
           ? []
           : computeBlockCursorOffsets(row.leftText, row.leftStartLine, collabsHere)
@@ -4793,9 +4850,52 @@ function renderFullManuscriptViewInner(doc: ReviewDocument): string {
                 )
                 .join('')}</div>`
             : ''
+        let rowThreeWay =
+          !hideComments &&
+          matchedHunk?.liveDirection === 'bidirectional-conflict' &&
+          matchedHunk.baseText !== undefined &&
+          matchedHunk.oldText === leftSource &&
+          matchedHunk.newText === rightSource
+            ? matchedHunk.threeWayDiff ??
+              computeThreeWayDiff(matchedHunk.baseText, leftSource, rightSource).segments
+            : null
+        if (
+          !rowThreeWay &&
+          !hideComments &&
+          matchedHunk?.liveDirection === 'bidirectional-conflict' &&
+          matchedHunk.baseText !== undefined
+        ) {
+          const idxL = leftSource.indexOf(matchedHunk.oldText)
+          const idxR = rightSource.indexOf(matchedHunk.newText)
+          if (idxL >= 0 && idxR >= 0) {
+            const leadEq = leftSource.slice(0, idxL)
+            const tailEq = leftSource.slice(idxL + matchedHunk.oldText.length)
+            if (
+              rightSource.slice(0, idxR) === leadEq &&
+              rightSource.slice(idxR + matchedHunk.newText.length) === tailEq
+            ) {
+              rowThreeWay = computeThreeWayDiff(
+                leadEq + matchedHunk.baseText + tailEq,
+                leftSource,
+                rightSource
+              ).segments
+            }
+          }
+        }
+
+        const segs = rowThreeWay ? [] : computeWordDiff(leftSource, rightSource)
         leftInner =
           cursorBanner +
-          `<div class="diff-text ${modeCls} full-cell-body">${renderDiffSideHtml(segs, 'old', typoMode, rowCursors.length > 0 ? { oldText: leftSource, marks: [], cursors: rowCursors } : undefined)}</div>`
+          `<div class="diff-text ${modeCls} full-cell-body">${
+            rowThreeWay
+              ? renderThreeWaySideHtml(rowThreeWay, 'cloud', typoMode, { cursors: rowCursors })
+              : renderDiffSideHtml(
+                  segs,
+                  'old',
+                  typoMode,
+                  rowCursors.length > 0 ? { oldText: leftSource, marks: [], cursors: rowCursors } : undefined
+                )
+          }</div>`
 
         if (matchedHunk && editingHunkIds.has(matchedHunk.hunkId)) {
           const hid = escapeHtml(matchedHunk.hunkId)
@@ -4815,12 +4915,19 @@ function renderFullManuscriptViewInner(doc: ReviewDocument): string {
             const hid = escapeHtml(matchedHunk.hunkId)
             const pushing = pushingHunkIds.has(matchedHunk.hunkId)
             const canPush = Boolean(doc.isLiveCloudBaseline || doc.remoteBinding?.cookieConfigured)
+            const cloudOnlyN = matchedHunk.threeWayStats?.cloudOnlyCount ?? 0
             const pushOrAbsorbBtn =
               matchedHunk.liveDirection === 'cloud-to-local'
-                ? `<button type="button" class="btn primary sm" data-action="absorb-cloud-hunk" data-hunk="${hid}"${pushing ? ' disabled' : ''}>${icon('download', 12)}${L('同步到本地', 'Sync Local')}</button>`
+                ? `<button type="button" class="btn primary sm cloud-absorb-btn" data-action="absorb-cloud-hunk" data-hunk="${hid}"${pushing ? ' disabled' : ''}>${icon('download', 12)}${L('同步到本地', 'Sync Local')}</button>`
                 : matchedHunk.liveDirection === 'bidirectional-conflict'
-                  ? `<button type="button" class="btn primary sm" data-action="push-hunk-cloud" data-hunk="${hid}" data-conflict-res="use-local"${pushing ? ' disabled' : ''}>${icon('cloudUpload', 12)}${L('推本地', 'Push Local')}</button>` +
-                    `<button type="button" class="btn sm" data-action="push-hunk-cloud" data-hunk="${hid}" data-conflict-res="use-cloud"${pushing ? ' disabled' : ''}>${L('用云端', 'Use Cloud')}</button>`
+                  ? (cloudOnlyN > 0
+                      ? `<button type="button" class="btn primary sm cloud-absorb-btn" data-action="absorb-partial-cloud-hunk" data-hunk="${hid}"${pushing ? ' disabled' : ''}>${icon('download', 12)}${L(`并入云端新写 (${cloudOnlyN})`, `Merge Cloud (${cloudOnlyN})`)}</button>`
+                      : '') +
+                    (resolvedAiEngine !== 'none'
+                      ? `<button type="button" class="btn sm" data-action="merge-conflict-bot" data-hunk="${hid}">${icon('sparkles', 12)}${L('Bot 融合三方', '3-Way Bot')}</button>`
+                      : '') +
+                    `<button type="button" class="btn quiet sm" data-action="push-hunk-cloud" data-hunk="${hid}" data-conflict-res="use-cloud"${pushing ? ' disabled' : ''}>${L('用云端', 'Use Cloud')}</button>` +
+                    `<button type="button" class="btn quiet sm" data-action="push-hunk-cloud" data-hunk="${hid}" data-conflict-res="use-local"${pushing ? ' disabled' : ''}>${L('推本地', 'Overwrite')}</button>`
                   : canPush
                     ? `<button type="button" class="btn primary sm" data-action="push-hunk-cloud" data-hunk="${hid}"${pushing ? ' disabled' : ''}>${pushing ? icon('loader', 12, 'spin') : icon('cloudUpload', 12)}${L('推此段上云', 'Push')}</button>`
                     : `<button type="button" class="btn sm" data-action="set-status" data-hunk="${hid}" data-status="accepted">${icon('check', 12)}${L('采纳', 'Keep')}</button>`
@@ -4831,18 +4938,23 @@ function renderFullManuscriptViewInner(doc: ReviewDocument): string {
               renderStateHtml(matchedHunk) +
               `<div class="action-group" style="margin-left:auto">` +
               pushOrAbsorbBtn +
-              (matchedHunk.liveDirection !== 'cloud-to-local'
+              (matchedHunk.liveDirection !== 'cloud-to-local' &&
+              matchedHunk.liveDirection !== 'bidirectional-conflict'
                 ? `<button type="button" class="btn quiet sm" data-action="set-status" data-hunk="${hid}" data-status="reverted">${icon('undo', 12)}${L('撤回', 'Revert')}</button>`
                 : '') +
               `<button type="button" class="btn quiet sm" data-action="start-inline-edit" data-hunk="${hid}">${icon('pencil', 12)}${L('编辑', 'Edit')}</button>` +
-              (resolvedAiEngine !== 'none'
+              (resolvedAiEngine !== 'none' && matchedHunk.liveDirection !== 'bidirectional-conflict'
                 ? `<button type="button" class="btn quiet sm" data-action="full-open-composer" data-hunk="${hid}">${icon('sparkles', 12)}Bot</button>`
                 : '') +
               `</div></div>`
           }
           rightInner =
             actionBar +
-            `<div class="diff-text ${modeCls} full-cell-body"${matchedHunk && !data.isReadOnly ? ` data-split-editable="${escapeHtml(matchedHunk.hunkId)}"` : ''}>${renderDiffSideHtml(segs, 'new', typoMode)}</div>`
+            `<div class="diff-text ${modeCls} full-cell-body"${matchedHunk && !data.isReadOnly ? ` data-split-editable="${escapeHtml(matchedHunk.hunkId)}"` : ''}>${
+              rowThreeWay
+                ? renderThreeWaySideHtml(rowThreeWay, 'local', typoMode)
+                : renderDiffSideHtml(segs, 'new', typoMode)
+            }</div>`
         }
       }
 
@@ -5433,6 +5545,22 @@ async function handleAction(el: HTMLElement): Promise<void> {
     case 'push-hunk-cloud': {
       if (!hunkId || pushingHunkIds.has(hunkId)) return
       const conflictRes = el.dataset.conflictRes as 'use-local' | 'use-cloud' | undefined
+      if (conflictRes === 'use-local') {
+        const targetHunk = currentDoc.hunks.find((x) => x.hunkId === hunkId)
+        const cloudAdditions = targetHunk?.threeWayStats?.cloudOnlyCount ?? 0
+        if (cloudAdditions > 0) {
+          const ok = await showConfirmDialog({
+            title: L('防止误删云端协作者新写内容', 'Protect Co-Author Cloud Additions'),
+            message: L(
+              `本段检测到云端协作者有 ${cloudAdditions} 处后来新写/修改的文字（紫色高亮部分），尚未并入你的本地工作稿。\n\n如果直接「整段推本地」，会把对方新写的内容从云端覆盖删掉！\n\n强烈建议取消并先点击「并入云端新写」或「让 Bot 融合三方」。确定仍要强制覆盖云端吗？`,
+              `This paragraph contains ${cloudAdditions} new/edited span(s) written online by a collaborator (highlighted in purple).\n\nOverwriting with your local paragraph will DELETE their newly written text! Cancel and click "Merge Cloud Additions" or "3-Way Bot Merge" instead?`
+            ),
+            confirmLabel: L('强制覆盖云端', 'Overwrite Anyway'),
+            danger: true
+          })
+          if (!ok) return
+        }
+      }
       pushingHunkIds.add(hunkId)
       render()
       try {
@@ -5554,6 +5682,29 @@ async function handleAction(el: HTMLElement): Promise<void> {
       }
       return
     }
+    case 'absorb-partial-cloud-hunk': {
+      if (!hunkId || pushingHunkIds.has(hunkId)) return
+      pushingHunkIds.add(hunkId)
+      render()
+      try {
+        const res = await orca.plugin.request('studio.absorbCloudHunk', {
+          worktreePath: currentDoc.worktreePath,
+          hunkId,
+          onlyNonConflicting: true
+        })
+        if (res.document) {
+          applyCommentDrafts(res.document)
+          currentDoc = res.document
+        }
+        fullCompareData = null
+        if (res.ok) showToast(res.summary || L('已无损并入云端新写内容', 'Merged non-conflicting cloud additions'))
+        else showToast(res.error || L('局部并入未完成', 'Partial merge skipped'), 'error')
+      } finally {
+        pushingHunkIds.delete(hunkId)
+        render()
+      }
+      return
+    }
     case 'absorb-cloud-hunk': {
       if (!hunkId || pushingHunkIds.has(hunkId)) return
       pushingHunkIds.add(hunkId)
@@ -5599,9 +5750,16 @@ async function handleAction(el: HTMLElement): Promise<void> {
       focusedHunkId = hunkId
       openComposerIds.add(hunkId)
       if (!hunk.draftComment.trim()) {
+        const baseBlock = hunk.baseText
+          ? `【共同原稿基线（双方修改前的版本）】：\n${hunk.baseText}\n\n`
+          : ''
         const prompt =
-          `请将云端协作者刚刚在线修改的版本与我本地修改的版本自然融合，保留双方的有效学术修改并消除冲突：\n` +
-          `【云端最新段落】：\n${hunk.oldText}\n`
+          `请对比以下三方版本，将「云端协作者最新修改/扩写」与「我本地早先的修改」做严谨的三方学术融合：\n` +
+          `1. 必须完整保留云端协作者后来新扩写的句子与最新符号/物理量约定（绝对不能误删云端新增段落）；\n` +
+          `2. 将我本地修改稿中已算出的具体数值、补充的文献或文字优化准确融入对应位置（包括填入云端预留的 XXX 占位符）；\n` +
+          `3. 若双方对同一物理量的维度或符号定义有调整（例如二维投影 vs 三维分布），请按物理一致性统一符号与数值并在说明中指出。\n\n` +
+          baseBlock +
+          `【云端协作者最新段落】：\n${hunk.oldText}\n`
         hunk.draftComment = prompt
         commentDrafts.set(draftKey(currentDoc.worktreePath, hunkId), prompt)
         persistDraftsSoon()

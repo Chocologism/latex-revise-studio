@@ -8,9 +8,11 @@ import {
   applyHunkPatchesToText,
   attachMetadataToHunks,
   attachMetadataToImageChanges,
+  computeThreeWayDiff,
   computeWordDiff,
   hashText,
   mergeGitProvenance,
+  mergeNonConflictingCloudIntoLocal,
   mergeParsedChangelogs,
   naturalCompareNames,
   parseChangelogMarkdown,
@@ -901,6 +903,7 @@ async function buildReviewDocument(
 
   let effectiveRawHunks: RawDiffHunk[] = collected.rawHunks
   const liveDirectionMap = new Map<string, LiveDirectionKind>()
+  const liveBaseTextMap = new Map<string, string>()
   if (useLiveCloudBaseline && cloudDocs) {
     const liveHunks: RawDiffHunk[] = []
     const handledFiles = new Set<string>()
@@ -948,10 +951,11 @@ async function buildReviewDocument(
       })
       for (const item of threeWayItems) {
         liveHunks.push(item.rawHunk)
-        liveDirectionMap.set(
-          `${item.rawHunk.file}::${item.rawHunk.oldStart}::${item.rawHunk.newStart}`,
-          item.liveDirection
-        )
+        const key = `${item.rawHunk.file}::${item.rawHunk.oldStart}::${item.rawHunk.newStart}`
+        liveDirectionMap.set(key, item.liveDirection)
+        if (item.rawHunk.baseText !== undefined) {
+          liveBaseTextMap.set(key, item.rawHunk.baseText)
+        }
       }
     }
     for (const rh of collected.rawHunks) {
@@ -1039,9 +1043,16 @@ async function buildReviewDocument(
 
     if (liveDir === 'bidirectional-conflict') {
       const cDoc = cloudDocs?.get(h.file)
+      const rawBase = liveBaseTextMap.get(`${h.file}::${h.oldStart}::${h.newStart}`)
+      if (rawBase !== undefined) {
+        h.baseText = rawBase
+        const threeWay = computeThreeWayDiff(rawBase, h.oldText, h.newText)
+        h.threeWayDiff = threeWay.segments
+        h.threeWayStats = threeWay.stats
+      }
       h.actorKind = 'merged'
-      h.actorName = cDoc?.lastEditedBy ? `${cDoc.lastEditedBy} ⇄ 本地修改` : '云端 ⇄ 本地同段碰撞'
-      h.actorColor = cDoc?.lastEditedColor || '#ef4444'
+      h.actorName = cDoc?.lastEditedBy ? `${cDoc.lastEditedBy} ⇄ 本地修改` : '云端 ⇄ 本地同段修改'
+      h.actorColor = cDoc?.lastEditedColor || '#f59e0b'
     } else if (liveDir === 'cloud-to-local') {
       const cloudProv =
         (matchedProv?.actorKind === 'cloud-collaborator' ? matchedProv : null) ??
@@ -4715,41 +4726,105 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
 
-  orca.panels.handle('studio.absorbCloudHunk', async ({ worktreePath, hunkId, allUntouched }) => {
-    const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
-    if (remoteEnv) {
-      return toCleanJson(
-        await relay.request(
-          remoteEnv,
-          'studio.absorbCloudHunk',
-          { worktreePath, hunkId, allUntouched },
-          30_000
+  orca.panels.handle(
+    'studio.absorbCloudHunk',
+    async ({ worktreePath, hunkId, allUntouched, onlyNonConflicting }) => {
+      const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
+      if (remoteEnv) {
+        return toCleanJson(
+          await relay.request(
+            remoteEnv,
+            'studio.absorbCloudHunk',
+            { worktreePath, hunkId, allUntouched, onlyNonConflicting },
+            30_000
+          )
         )
-      )
-    }
+      }
 
-    const existing = readSessionFile(worktreePath)
-    if (!existing) return { ok: false, absorbedCount: 0, error: '未找到审阅会话文件，请先刷新' }
-    if (existing.doc.isReadOnly) {
-      return { ok: false, absorbedCount: 0, error: '只读预览模式不支持写入本地文件' }
-    }
-    const repoRoot = existing.doc.repoRoot || existing.doc.worktreePath
-    const cloudDocs = liveCollab.getAllCloudDocs(repoRoot)
-    if (!cloudDocs) {
-      return { ok: false, absorbedCount: 0, error: '实时云端尚未连接，请先连接云端' }
-    }
+      const existing = readSessionFile(worktreePath)
+      if (!existing) return { ok: false, absorbedCount: 0, error: '未找到审阅会话文件，请先刷新' }
+      if (existing.doc.isReadOnly) {
+        return { ok: false, absorbedCount: 0, error: '只读预览模式不支持写入本地文件' }
+      }
+      const repoRoot = existing.doc.repoRoot || existing.doc.worktreePath
+      const cloudDocs = liveCollab.getAllCloudDocs(repoRoot)
+      if (!cloudDocs) {
+        return { ok: false, absorbedCount: 0, error: '实时云端尚未连接，请先连接云端' }
+      }
 
-    return await withWriteLock(existing.doc.worktreePath, async () => {
-      let absorbedCount = 0
+      return await withWriteLock(existing.doc.worktreePath, async () => {
+        let absorbedCount = 0
+        let customSummary = ''
 
-      if (hunkId && !allUntouched) {
-        const hunk = existing.doc.hunks.find((h) => h.hunkId === hunkId)
-        if (!hunk) return { ok: false, absorbedCount: 0, error: `未找到改动块 ${hunkId}` }
-        const absLocal = path.join(existing.doc.worktreePath, hunk.file)
-        const cDoc = cloudDocs.get(hunk.file)
-        if (!cDoc) return { ok: false, absorbedCount: 0, error: `云端未找到文档 ${hunk.file}` }
+        if (hunkId && !allUntouched) {
+          const hunk = existing.doc.hunks.find((h) => h.hunkId === hunkId)
+          if (!hunk) return { ok: false, absorbedCount: 0, error: `未找到改动块 ${hunkId}` }
+          const absLocal = path.join(existing.doc.worktreePath, hunk.file)
+          const cDoc = cloudDocs.get(hunk.file)
+          if (!cDoc) return { ok: false, absorbedCount: 0, error: `云端未找到文档 ${hunk.file}` }
 
-        if (!fs.existsSync(absLocal)) {
+          if (onlyNonConflicting && hunk.baseText !== undefined && fs.existsSync(absLocal)) {
+            const partial = mergeNonConflictingCloudIntoLocal(
+              hunk.baseText,
+              hunk.oldText,
+              hunk.newText
+            )
+            if (partial.absorbedCount <= 0 || partial.nextLocalText === hunk.newText) {
+              return {
+                ok: false,
+                absorbedCount: 0,
+                error: '该段所有差异均为双方同句重叠修改，无法自动分拆，请使用「让 Bot 融合三方」或直接双击编辑'
+              }
+            }
+            const curLocal = fs.readFileSync(absLocal, 'utf8')
+            const patchedLocal = applyHunkPatchesToText(curLocal, [
+              {
+                hunkId: hunk.hunkId,
+                expectedText: hunk.newText,
+                replacementText: partial.nextLocalText,
+                hintLine: hunk.newStart,
+                contextBefore: hunk.contextBefore,
+                contextAfter: hunk.contextAfter,
+                allowAnchoredFallback: true
+              }
+            ])
+            if (patchedLocal.applied.length === 0) {
+              return {
+                ok: false,
+                absorbedCount: 0,
+                error: patchedLocal.skipped[0]?.reason || '本地文件已变化，请先刷新审阅台'
+              }
+            }
+            fs.writeFileSync(absLocal, patchedLocal.nextContent, 'utf8')
+
+            const prevAnchor = await ensureSyncedAnchorForFile({
+              repoRoot,
+              gitCwd: existing.doc.worktreePath,
+              baseCommit: existing.doc.baseCommit,
+              relFile: hunk.file,
+              cloudText: cDoc.text,
+              localText: patchedLocal.nextContent
+            })
+            const patchedAnchor = applyHunkPatchesToText(prevAnchor, [
+              {
+                hunkId: hunk.hunkId,
+                expectedText: hunk.baseText,
+                replacementText: partial.nextBaseText,
+                hintLine: hunk.oldStart,
+                contextBefore: hunk.contextBefore,
+                contextAfter: hunk.contextAfter,
+                allowAnchoredFallback: true
+              }
+            ])
+            const nextAnchor =
+              patchedAnchor.applied.length > 0 ? patchedAnchor.nextContent : prevAnchor
+            writeSyncedAnchorText(repoRoot, hunk.file, nextAnchor)
+            absorbedCount = partial.absorbedCount
+            customSummary =
+              partial.remainingConflicts > 0
+                ? `已无损并入 ${absorbedCount} 处云端新写内容（保留本地修改，仅剩 ${partial.remainingConflicts} 处同句重叠待确认）`
+                : `已无损并入 ${absorbedCount} 处云端新写内容，本段已转为纯本地待推修改`
+          } else if (!fs.existsSync(absLocal)) {
           fs.mkdirSync(path.dirname(absLocal), { recursive: true })
           fs.writeFileSync(absLocal, cDoc.text, 'utf8')
           writeSyncedAnchorText(repoRoot, hunk.file, cDoc.text)
@@ -4850,7 +4925,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return toCleanJson({
         ok: true,
         absorbedCount,
-        summary: `已同步 ${absorbedCount} 处云端改动到本地工作稿`,
+        summary: customSummary || `已同步 ${absorbedCount} 处云端改动到本地工作稿`,
         document: cleanDoc
       })
     })
@@ -5167,6 +5242,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     let leftText = ''
     let rightText = ''
+    let baseText: string | undefined
     let leftTitle = ''
     let rightTitle = ''
 
@@ -5174,6 +5250,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       leftText = cloudDocs.get(targetFile)?.text ?? ''
       const absLocal = path.join(doc.worktreePath, targetFile)
       rightText = fs.existsSync(absLocal) ? fs.readFileSync(absLocal, 'utf8') : ''
+      baseText = await ensureSyncedAnchorForFile({
+        repoRoot,
+        gitCwd: doc.worktreePath,
+        baseCommit: doc.baseCommit,
+        relFile: targetFile,
+        cloudText: leftText,
+        localText: rightText
+      })
       leftTitle = `🟢 云端实时原稿 (${doc.remoteBinding?.platformLabel || 'Overleaf'})`
       rightTitle = `✍️ 本地工作稿 (${doc.branch})`
     } else {
@@ -5199,6 +5283,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       isReadOnly: Boolean(doc.isReadOnly),
       leftText,
       rightText,
+      ...(baseText !== undefined ? { baseText } : {}),
       collaborators: liveState?.collaborators ?? [],
       recentCloudEdits: (liveState?.recentCloudEdits ?? []).filter((e) => e.file === targetFile)
     } satisfies FullManuscriptComparePayload)

@@ -98,6 +98,21 @@ export type LiveCollaboratorCursor = {
 
 export type LiveDirectionKind = 'local-to-cloud' | 'cloud-to-local' | 'bidirectional-conflict'
 
+export type ThreeWaySegKind = 'equal' | 'cloud-edit' | 'local-edit' | 'conflict'
+
+export type ThreeWayDiffSegment = {
+  kind: ThreeWaySegKind
+  baseText: string
+  cloudText: string
+  localText: string
+}
+
+export type ThreeWayDiffStats = {
+  cloudOnlyCount: number
+  localOnlyCount: number
+  trueConflictCount: number
+}
+
 export type LiveCloudDocSummary = {
   file: string
   remotePath: string
@@ -133,6 +148,8 @@ export type FullManuscriptComparePayload = {
   isReadOnly: boolean
   leftText: string
   rightText: string
+  /** Synced 3-way common ancestor text when `isLiveCloud` is true */
+  baseText?: string
   collaborators: LiveCollaboratorCursor[]
   recentCloudEdits: ProvenanceEntry[]
   error?: string
@@ -300,6 +317,10 @@ export type ReviewHunk = {
   incrementalWordDiff?: WordDiffSegment[]
   /** v1.0 Live 3-way direction & 4-actor provenance */
   liveDirection?: LiveDirectionKind
+  /** Synced 3-way common ancestor text for distinguishing cloud-new edits from local edits */
+  baseText?: string
+  threeWayDiff?: ThreeWayDiffSegment[]
+  threeWayStats?: ThreeWayDiffStats
   actorKind?: ProvenanceActorKind
   actorName?: string
   actorColor?: string

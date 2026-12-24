@@ -1,5 +1,5 @@
 import katex from './vendor/katex/katex.mjs'
-import type { WordDiffSegment } from '../types'
+import type { ThreeWayDiffSegment, WordDiffSegment } from '../types'
 
 /**
  * Common physics, astrophysics (AASTeX / MNRAS / Nature), and manuscript macros
@@ -737,15 +737,23 @@ export function renderDiffSideHtml(
   segs: WordDiffSegment[],
   side: 'old' | 'new',
   mode: 'prose' | 'code',
-  comments?: { oldText: string; marks: SideMark[]; cursors?: SideCursor[] }
+  comments?: {
+    oldText: string
+    marks: SideMark[]
+    cursors?: SideCursor[]
+    preserveEdgeWhitespace?: boolean
+    allowEmpty?: boolean
+  }
 ): string {
   const trimmed: MarkedSeg[] =
     side === 'old' && comments && comments.marks.length > 0
       ? applyOldSideMarks(segs, comments.oldText, comments.marks, mode)
       : segs.map((s) => ({ ...s }))
-  if (trimmed.length > 0) trimmed[0].text = trimmed[0].text.replace(/^\s+/, '')
-  if (trimmed.length > 0) {
-    trimmed[trimmed.length - 1].text = trimmed[trimmed.length - 1].text.replace(/\s+$/, '')
+  if (!comments?.preserveEdgeWhitespace) {
+    if (trimmed.length > 0) trimmed[0].text = trimmed[0].text.replace(/^\s+/, '')
+    if (trimmed.length > 0) {
+      trimmed[trimmed.length - 1].text = trimmed[trimmed.length - 1].text.replace(/\s+$/, '')
+    }
   }
 
   const baseAtoms: DiffAtom[] =
@@ -784,7 +792,308 @@ export function renderDiffSideHtml(
     })
     .join('')
 
+  if (comments?.allowEmpty) {
+    return html
+  }
   return html.trim() || `<span class="tok-eq">${side === 'old' ? '（原稿无此段）' : '（已删除）'}</span>`
+}
+
+/**
+ * Render one side (`cloud` = Left Live Overleaf, `local` = Right Local Draft) of a
+ * co-edited paragraph using true 3-way diff (`Base` vs `Cloud` vs `Local`):
+ * - `'cloud-edit'` (`Local === Base`): online collaborator newly wrote/changed text -> 🟣 Purple on Left (NEVER red strikethrough!), muted gray baseline on Right (NEVER green!)
+ * - `'local-edit'` (`Cloud === Base`): local/Bot changed text -> 🔴 Red strikethrough on Left, 🟢 Green on Right
+ * - `'conflict'` (`Cloud !== Base && Local !== Base`): both changed the exact same phrase -> 🟣⚡ Purple+Amber on Left, 🟢⚡ Green+Amber on Right with original Base tooltip
+ */
+export function renderThreeWaySideHtml(
+  segs3: ThreeWayDiffSegment[],
+  side: 'cloud' | 'local',
+  mode: 'prose' | 'code',
+  opts?: {
+    cursors?: SideCursor[]
+  }
+): string {
+  const sortedCursors = [...(opts?.cursors ?? [])].sort((a, b) => a.offset - b.offset)
+  let ci = 0
+  let cloudOffset = 0
+  const parts: string[] = []
+
+  for (let idx = 0; idx < segs3.length; idx += 1) {
+    const seg = segs3[idx]
+    const segStart = cloudOffset
+    const segEnd = cloudOffset + seg.cloudText.length
+    cloudOffset = segEnd
+    const isLast = idx === segs3.length - 1
+
+    const localCursors: SideCursor[] = []
+    if (side === 'cloud') {
+      while (
+        ci < sortedCursors.length &&
+        (sortedCursors[ci].offset < segEnd ||
+          (sortedCursors[ci].offset === segEnd && (isLast || seg.cloudText.length === 0)))
+      ) {
+        localCursors.push({
+          ...sortedCursors[ci],
+          offset: Math.max(0, sortedCursors[ci].offset - segStart)
+        })
+        ci += 1
+      }
+    }
+
+    if (seg.kind === 'equal') {
+      const txt = side === 'cloud' ? seg.cloudText : seg.localText
+      if (side === 'cloud' && localCursors.length > 0) {
+        parts.push(
+          renderDiffSideHtml([{ kind: 'equal', text: txt }], 'old', mode, {
+            oldText: txt,
+            marks: [],
+            cursors: localCursors,
+            preserveEdgeWhitespace: true,
+            allowEmpty: true
+          })
+        )
+      } else if (txt) {
+        parts.push(`<span class="tok-eq">${renderProseWithMath(txt, mode)}</span>`)
+      }
+      continue
+    }
+
+    if (seg.kind === 'cloud-edit') {
+      if (side === 'cloud') {
+        if (!seg.cloudText) {
+          if (localCursors.length > 0) {
+            parts.push(localCursors.map(renderInlineCollaboratorCursorHtml).join(''))
+          }
+          continue
+        }
+        const inner = renderDiffSideHtml([{ kind: 'del', text: seg.cloudText }], 'old', mode, {
+          oldText: seg.cloudText,
+          marks: [],
+          cursors: localCursors,
+          preserveEdgeWhitespace: true,
+          allowEmpty: true
+        })
+        parts.push(
+          `<span class="tw-cloud-new" title="☁️ 云端协作者后来新写/修改的内容（本地并未删改此处）">${inner}</span>`
+        )
+      } else if (seg.baseText) {
+        const inner = renderDiffSideHtml([{ kind: 'del', text: seg.baseText }], 'old', mode, {
+          oldText: seg.baseText,
+          marks: [],
+          preserveEdgeWhitespace: true,
+          allowEmpty: true
+        })
+        parts.push(
+          `<span class="tw-base-stale" title="原稿旧文（本地未曾修改此处，云端协作者已更新为左栏紫色内容）">${inner}</span>`
+        )
+      }
+      continue
+    }
+
+    if (seg.kind === 'local-edit') {
+      if (side === 'cloud') {
+        if (!seg.cloudText && localCursors.length > 0) {
+          parts.push(localCursors.map(renderInlineCollaboratorCursorHtml).join(''))
+        } else if (seg.cloudText) {
+          parts.push(
+            renderDiffSideHtml([{ kind: 'del', text: seg.cloudText }], 'old', mode, {
+              oldText: seg.cloudText,
+              marks: [],
+              cursors: localCursors,
+              preserveEdgeWhitespace: true,
+              allowEmpty: true
+            })
+          )
+        }
+      } else if (seg.localText) {
+        parts.push(
+          renderDiffSideHtml([{ kind: 'add', text: seg.localText }], 'new', mode, {
+            oldText: '',
+            marks: [],
+            preserveEdgeWhitespace: true,
+            allowEmpty: true
+          })
+        )
+      }
+      continue
+    }
+
+    // `seg.kind === 'conflict'`: both sides modified the exact same baseline span differently
+    const baseClean = seg.baseText.replace(/\s+/g, ' ').trim().slice(0, 160)
+    const tip = baseClean
+      ? `⚡ 双方同时修改了此处 · 原稿基线为：${baseClean}`
+      : '⚡ 双方在此同一位置各自写入了不同内容'
+    if (side === 'cloud') {
+      const inner = seg.cloudText
+        ? renderDiffSideHtml([{ kind: 'del', text: seg.cloudText }], 'old', mode, {
+            oldText: seg.cloudText,
+            marks: [],
+            cursors: localCursors,
+            preserveEdgeWhitespace: true,
+            allowEmpty: true
+          })
+        : localCursors.map(renderInlineCollaboratorCursorHtml).join('')
+      if (inner) parts.push(`<span class="tw-conflict-cloud" title="${escapeHtml(tip)}">${inner}</span>`)
+    } else if (seg.localText) {
+      const inner = renderDiffSideHtml([{ kind: 'add', text: seg.localText }], 'new', mode, {
+        oldText: '',
+        marks: [],
+        preserveEdgeWhitespace: true,
+        allowEmpty: true
+      })
+      parts.push(`<span class="tw-conflict-local" title="${escapeHtml(tip)}">${inner}</span>`)
+    }
+  }
+
+  if (side === 'cloud') {
+    while (ci < sortedCursors.length) {
+      parts.push(renderInlineCollaboratorCursorHtml(sortedCursors[ci]))
+      ci += 1
+    }
+  }
+
+  const joined = parts.join('').replace(/^\s+|\s+$/g, '')
+  return joined || `<span class="tok-eq">${side === 'cloud' ? '（云端无此段）' : '（本地无此段）'}</span>`
+}
+
+export function renderThreeWayInlineHtml(
+  segs3: ThreeWayDiffSegment[],
+  opts: {
+    hunkId: string
+    mode: 'prose' | 'code'
+    allowFold: boolean
+    expanded: boolean
+    cursors?: SideCursor[]
+  }
+): string {
+  const sortedCursors = [...(opts.cursors ?? [])].sort((a, b) => a.offset - b.offset)
+  let ci = 0
+  let cloudOffset = 0
+  const parts: string[] = []
+
+  for (let idx = 0; idx < segs3.length; idx += 1) {
+    const seg = segs3[idx]
+    const segStart = cloudOffset
+    const segEnd = cloudOffset + seg.cloudText.length
+    cloudOffset = segEnd
+    const isLast = idx === segs3.length - 1
+
+    const localCursors: SideCursor[] = []
+    while (
+      ci < sortedCursors.length &&
+      (sortedCursors[ci].offset < segEnd ||
+        (sortedCursors[ci].offset === segEnd && (isLast || seg.cloudText.length === 0)))
+    ) {
+      localCursors.push({
+        ...sortedCursors[ci],
+        offset: Math.max(0, sortedCursors[ci].offset - segStart)
+      })
+      ci += 1
+    }
+
+    if (seg.kind === 'equal') {
+      if (localCursors.length === 0 && opts.allowFold && !opts.expanded && seg.cloudText.length > 260) {
+        if (idx === 0) {
+          const tail = safeCutTailOutsideMath(seg.cloudText, 120)
+          const hiddenWords = Math.max(1, Math.round((seg.cloudText.length - tail.length) / 6))
+          parts.push(
+            `<button class="fold-pill" data-action="expand-long-diff" data-hunk="${escapeHtml(opts.hunkId)}">前文 ${hiddenWords} 词</button><span class="tok-eq">${renderProseWithMath(tail, opts.mode)}</span>`
+          )
+          continue
+        }
+        if (idx === segs3.length - 1) {
+          const head = safeCutHeadOutsideMath(seg.cloudText, 120)
+          const hiddenWords = Math.max(1, Math.round((seg.cloudText.length - head.length) / 6))
+          parts.push(
+            `<span class="tok-eq">${renderProseWithMath(head, opts.mode)}</span><button class="fold-pill" data-action="expand-long-diff" data-hunk="${escapeHtml(opts.hunkId)}">后文 ${hiddenWords} 词</button>`
+          )
+          continue
+        }
+      }
+      parts.push(
+        renderDiffSideHtml([{ kind: 'equal', text: seg.cloudText }], 'old', opts.mode, {
+          oldText: seg.cloudText,
+          marks: [],
+          cursors: localCursors,
+          preserveEdgeWhitespace: true,
+          allowEmpty: true
+        })
+      )
+      continue
+    }
+
+    if (seg.kind === 'cloud-edit') {
+      const cloudHtml = seg.cloudText
+        ? renderDiffSideHtml([{ kind: 'del', text: seg.cloudText }], 'old', opts.mode, {
+            oldText: seg.cloudText,
+            marks: [],
+            cursors: localCursors,
+            preserveEdgeWhitespace: true,
+            allowEmpty: true
+          })
+        : localCursors.map(renderInlineCollaboratorCursorHtml).join('')
+      if (cloudHtml) {
+        parts.push(
+          `<span class="tw-cloud-new" title="☁️ 云端协作者新写/修改（本地未删改）">${cloudHtml}</span>`
+        )
+      }
+      continue
+    }
+
+    if (seg.kind === 'local-edit') {
+      const sub: WordDiffSegment[] = [
+        ...(seg.cloudText ? [{ kind: 'del' as const, text: seg.cloudText }] : []),
+        ...(seg.localText ? [{ kind: 'add' as const, text: seg.localText }] : [])
+      ]
+      parts.push(
+        renderDiffInlineHtml(sub, {
+          hunkId: opts.hunkId,
+          mode: opts.mode,
+          allowFold: false,
+          expanded: true,
+          ...(localCursors.length > 0
+            ? { cursors: { refText: seg.cloudText, side: 'old', list: localCursors } }
+            : {})
+        })
+      )
+      continue
+    }
+
+    // Conflict
+    const baseClean = seg.baseText.replace(/\s+/g, ' ').trim().slice(0, 160)
+    const tip = baseClean ? `⚡ 双方同处修改 · 原稿基线：${baseClean}` : '⚡ 双方同处修改'
+    const cHtml = seg.cloudText
+      ? renderDiffSideHtml([{ kind: 'del', text: seg.cloudText }], 'old', opts.mode, {
+          oldText: seg.cloudText,
+          marks: [],
+          cursors: localCursors,
+          preserveEdgeWhitespace: true,
+          allowEmpty: true
+        })
+      : localCursors.map(renderInlineCollaboratorCursorHtml).join('')
+    const lHtml = seg.localText
+      ? renderDiffSideHtml([{ kind: 'add', text: seg.localText }], 'new', opts.mode, {
+          oldText: '',
+          marks: [],
+          preserveEdgeWhitespace: true,
+          allowEmpty: true
+        })
+      : ''
+    parts.push(
+      `<span class="tw-inline-conflict" title="${escapeHtml(tip)}">` +
+        `<span class="tw-conflict-cloud"><span class="tw-side-tag">☁️</span>${cHtml}</span>` +
+        `<span class="tw-conflict-sep">⇄</span>` +
+        `<span class="tw-conflict-local"><span class="tw-side-tag">✍️</span>${lHtml}</span>` +
+        `</span>`
+    )
+  }
+
+  while (ci < sortedCursors.length) {
+    parts.push(renderInlineCollaboratorCursorHtml(sortedCursors[ci]))
+    ci += 1
+  }
+
+  return parts.join('').replace(/^\s+|\s+$/g, '')
 }
 
 /**

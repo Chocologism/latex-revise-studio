@@ -9,8 +9,10 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from '../worker'
 import {
   alignFullManuscriptParagraphs,
+  computeThreeWayDiff,
   computeWordDiffWithMeta,
-  foldLatexCommentLines
+  foldLatexCommentLines,
+  mergeNonConflictingCloudIntoLocal
 } from './diff-engine'
 import { reconcileThreeWayDocument, splitIntoParagraphBlocks } from './live-three-way'
 import { appendProvenanceEntry } from './provenance-ledger'
@@ -437,6 +439,62 @@ test('v1.0 three-way paragraph reconciliation auto-absorbs untouched cloud edits
   assert.ok(absorbed.nextLocalText.includes('Paragraph 3 refined locally by AI Bot.'))
   // Concurrent conflict on Paragraph 4 NEVER overwrites local text silently
   assert.ok(absorbed.nextLocalText.includes('Paragraph 4 local version.'))
+})
+
+test('v1.2 intra-paragraph 3-way diff separates online co-author additions from earlier local edits and merges non-conflicting cloud spans losslessly', () => {
+  const base =
+    'In order to explain the data, 2D slopes range from $-2.94$ to $-\\infty$. ' +
+    'In these four models, 99\\% mass is enclosed within XXX pc. ' +
+    'Both sharp truncation and compact size are explained by tidal stripping. ' +
+    'Although models have comparable evidence ($\\Delta\\ln\\mathcal{Z} < 3$), they predict different inner distributions.'
+
+  // Local edited earlier based on `base`: updated `-2.94 -> -1.94` and `XXX pc -> 1.9 kpc`, leaving trailing sentence untouched
+  const local = base
+    .replace('$-2.94$', '$-1.94$')
+    .replace(
+      'In these four models, 99\\% mass is enclosed within XXX pc.',
+      'In the three finite-mass models, 99\\% projected mass is enclosed within $1.9 \\pm 0.1$ kpc.'
+    )
+
+  // Collaborator later edited online: changed `the data -> the Einstein ring`, `2D -> logarithmic`, touched the XXX sentence, AND appended brand-new sentences at the end!
+  const cloud = base
+    .replace('the data', 'the Einstein ring')
+    .replace('2D slopes', 'logarithmic slopes')
+    .replace(
+      'In these four models, 99\\% mass is enclosed within XXX pc.',
+      'In these four models, mass within the Einstein radius is XXX, and 99\\% is within XXX pc.'
+    )
+    .replace(
+      'Although models have comparable evidence ($\\Delta\\ln\\mathcal{Z} < 3$), they predict different inner distributions.',
+      'For the inner distribution, the models predict distinct features. The BPL model predicts a central image. Although these four models have comparable evidence ($\\Delta\\ln\\mathcal{Z} < 3$), resolved light rules out PM. These features constrain dark matter.'
+    )
+
+  const tw = computeThreeWayDiff(base, cloud, local)
+  // Lossless byte-for-byte identity for all 3 versions
+  assert.equal(tw.segments.map((s) => s.baseText).join(''), base)
+  assert.equal(tw.segments.map((s) => s.cloudText).join(''), cloud)
+  assert.equal(tw.segments.map((s) => s.localText).join(''), local)
+
+  // Collaborator's new sentences & `Einstein ring` must be classified as `cloud-edit` (NOT local deletions!)
+  const cloudOnlyTexts = tw.segments.filter((s) => s.kind === 'cloud-edit').map((s) => s.cloudText).join(' | ')
+  assert.ok(cloudOnlyTexts.includes('Einstein ring'))
+  assert.ok(cloudOnlyTexts.includes('logarithmic'))
+  assert.ok(cloudOnlyTexts.includes('For the inner distribution'))
+  assert.ok(cloudOnlyTexts.includes('These features constrain dark matter'))
+
+  // Earlier local `-1.94` edit is `local-edit`, and ONLY the `XXX pc` vs `1.9 kpc` sentence is `conflict`
+  const localOnlyTexts = tw.segments.filter((s) => s.kind === 'local-edit').map((s) => s.localText).join(' | ')
+  assert.ok(localOnlyTexts.includes('-1.94'))
+  assert.equal(tw.stats.trueConflictCount, 1)
+
+  // Partial non-conflicting merge brings in ALL newly written cloud sentences while preserving local `-1.94` and `1.9 \pm 0.1 kpc`!
+  const partial = mergeNonConflictingCloudIntoLocal(base, cloud, local)
+  assert.ok(partial.absorbedCount >= 3)
+  assert.equal(partial.remainingConflicts, 1)
+  assert.ok(partial.nextLocalText.includes('Einstein ring'))
+  assert.ok(partial.nextLocalText.includes('These features constrain dark matter.'))
+  assert.ok(partial.nextLocalText.includes('$-1.94$'))
+  assert.ok(partial.nextLocalText.includes('$1.9 \\pm 0.1$ kpc'))
 })
 
 test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator cursors, pushes single hunk via surgical OT, and auto-absorbs incoming cloud edits', async () => {
