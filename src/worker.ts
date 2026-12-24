@@ -607,6 +607,8 @@ type BuildReviewOptions = {
   customTargetRef?: string | null
   reviewFilePathOverride?: string | null
   workspaceMap?: Map<string, string>
+  /** When true, awaits Live Cloud reconnection on cold worker startup before emitting ReviewDocument */
+  awaitLiveCloud?: boolean
 }
 
 function formatShortMirrorTime(iso?: string): string {
@@ -869,9 +871,55 @@ async function buildReviewDocument(
     }
   }
 
-  const resolvedBinding = activeOrcaApi
-    ? (await resolveProjectBinding(activeOrcaApi, repoRoot, paperSlug).catch(() => ({ binding: null }))).binding
-    : (existing?.doc.remoteBinding ?? null)
+  const resolvedProj = activeOrcaApi
+    ? await resolveProjectBinding(activeOrcaApi, repoRoot, paperSlug).catch(() => ({
+        binding: null,
+        platform: null
+      }))
+    : { binding: existing?.doc.remoteBinding ?? null, platform: null }
+  const resolvedBinding = resolvedProj.binding
+
+  // Prevent cold-worker fallback to legacy offline Git mode after Orca idle-reap or plugin reload:
+  // if this session was using Live Cloud (or `awaitLiveCloud` was requested on a configured binding),
+  // reconnect Socket.IO FIRST before computing hunks so the UI never flashes stale offline-mirror state.
+  const repoKeyForLive = canonicalPath(repoRoot)
+  const shouldEnsureLiveBeforeBuild = Boolean(
+    !isReadOnly &&
+      !customTargetRef &&
+      resolvedBase.baseMode !== 'custom' &&
+      process.env.LATEX_REVISE_STUDIO_DISABLE_AUTO_LIVE !== '1' &&
+      activeOrcaApi &&
+      activeLiveCollab &&
+      !liveDisabledRepos.has(repoKeyForLive) &&
+      resolvedBinding?.cookieConfigured &&
+      (existing?.doc.isLiveCloudBaseline || opts.awaitLiveCloud) &&
+      !activeLiveCollab.getState(repoRoot)?.connected
+  )
+  if (shouldEnsureLiveBeforeBuild && activeOrcaApi && activeLiveCollab && resolvedBinding) {
+    const { cookie } = await resolveActiveCookie(activeOrcaApi, resolvedProj.platform).catch(() => ({
+      cookie: ''
+    }))
+    if (cookie) {
+      activeLiveCollab.ensureStarted({
+        repoRoot,
+        baseUrl: resolvedBinding.baseUrl,
+        projectId: resolvedBinding.projectId,
+        projectUrl: resolvedBinding.projectUrl,
+        platformLabel: resolvedBinding.platformLabel,
+        cookie,
+        ...(liveAutoAbsorbPrefs.has(repoKeyForLive)
+          ? { autoAbsorb: liveAutoAbsorbPrefs.get(repoKeyForLive) }
+          : {})
+      })
+      const waitDeadline = Date.now() + 6_500
+      while (Date.now() < waitDeadline) {
+        const st = activeLiveCollab.getState(repoRoot)
+        if (!st || st.connected || (!st.connecting && st.error)) break
+        await new Promise((r) => setTimeout(r, 80))
+      }
+    }
+  }
+
   const liveCloudState = activeLiveCollab?.getState(repoRoot) ?? null
   const cloudDocs = activeLiveCollab?.getAllCloudDocs(repoRoot) ?? null
   const useLiveCloudBaseline = Boolean(
@@ -1917,9 +1965,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           targetBranch: cur.doc.branch,
           baseMode: cur.doc.baseMode,
           customBaseRef: cur.doc.customBaseRef,
-          reviewFilePathOverride: cur.path
+          reviewFilePathOverride: cur.path,
+          awaitLiveCloud: true
         })
         activeReviewFiles.set(path.resolve(document.worktreePath), reviewFilePath)
+        if (!document.customTargetRef) {
+          void maybeAutoConnectLiveCloud(document).catch(() => {})
+        }
         entry.lastFingerprint = document.worktreeFingerprint ?? fp
         const cleanDoc = toCleanJson(document)
         postSessionUpdatedSafe(orca, {
@@ -2640,7 +2692,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       baseMode: baseMode ?? prev?.doc.baseMode,
       customBaseRef: customBaseRef ?? prev?.doc.customBaseRef,
       customTargetRef,
-      reviewFilePathOverride: customTargetRef ? undefined : prev?.path
+      reviewFilePathOverride: customTargetRef ? undefined : prev?.path,
+      awaitLiveCloud: !customTargetRef
     })
     if (!document.customTargetRef) {
       activeReviewFiles.set(path.resolve(document.worktreePath), reviewFilePath)

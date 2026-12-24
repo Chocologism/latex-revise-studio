@@ -79,6 +79,7 @@ let pendingFullScrollLine: number | null = null
 let pendingFullScrollCollabId: string | null = null
 let fullLiveRefreshTimer: number | null = null
 let cardsLiveCursorTimer: number | null = null
+let liveKeepAliveTimer: number | null = null
 let diffMode: DiffViewMode = 'inline'
 let typoMode: TypographyMode = 'prose'
 let focusedHunkId: string | null = null
@@ -1930,7 +1931,6 @@ function renderStateHtml(h: ReviewHunk): string {
   if (h.reopenedAfterEdit) badges.push(`<span class="state warn"><span class="dot"></span>${t(loc, 'ed.reopenedBadge')}</span>`)
   if (h.sourceKind === 'untracked') badges.push(`<span class="tag-pill info">${t(loc, 'ed.untrackedBadge')}</span>`)
   else if (h.isDeletedFile) badges.push(`<span class="tag-pill danger">${L('已删除', 'Deleted')}</span>`)
-  else if (h.hasUncommittedChanges && !h.liveDirection) badges.push(`<span class="tag-pill warn">${t(loc, 'ed.uncommittedBadge')}</span>`)
 
   if ((h.appliedAiNotes?.length ?? 0) > 0 && h.actorKind !== 'ai-bot') {
     badges.push(`<span class="tag-pill info">${t(loc, 'ed.aiRefinedBadge')}</span>`)
@@ -3493,10 +3493,17 @@ function renderStudioBanners(): void {
     )
   }
 
-  const isLiveCloudActive = Boolean(doc.isLiveCloudBaseline || doc.liveCloud?.connected)
+  // Never resurrect the legacy pre-v1.0 offline-mirror yellow banner (`检测到线上新改动 · 已隔离存于只读镜像`)
+  // on any project configured for Overleaf cloud sync.
+  const suppressLegacyOfflineMirrorBanner = Boolean(
+    doc.isLiveCloudBaseline ||
+      doc.liveCloud?.connected ||
+      doc.liveCloud?.connecting ||
+      doc.remoteBinding?.cookieConfigured
+  )
   if (
     mirror?.hasUpdates &&
-    !isLiveCloudActive &&
+    !suppressLegacyOfflineMirrorBanner &&
     !previewingOnline &&
     dismissedOnlineMirrorCommit !== mirror.commit
   ) {
@@ -7473,6 +7480,32 @@ async function boot(): Promise<void> {
           else void ensurePdfLoaded(true)
         }
         if (
+          !currentDoc.isReadOnly &&
+          !currentDoc.customTargetRef &&
+          currentDoc.baseMode !== 'custom' &&
+          currentDoc.remoteBinding?.cookieConfigured &&
+          !currentDoc.isLiveCloudBaseline &&
+          !isConnectingLive
+        ) {
+          void orca.plugin
+            .request('studio.connectLiveCloud', {
+              worktreePath: currentDoc.liveWorktreePath || currentDoc.worktreePath,
+              enabled: true
+            })
+            .then((lr) => {
+              if (lr.document && currentDoc) {
+                applyCommentDrafts(lr.document)
+                currentDoc = lr.document
+                fullCompareData = null
+                render()
+              } else if (lr.liveCloud && currentDoc) {
+                currentDoc.liveCloud = lr.liveCloud
+                renderCompareBar()
+              }
+            })
+            .catch(() => {})
+        }
+        if (
           prevFp !== currentDoc.worktreeFingerprint ||
           prevHunks !== currentDoc.hunks.length ||
           prevImgs !== (currentDoc.imageChanges?.length ?? 0)
@@ -7513,11 +7546,53 @@ async function boot(): Promise<void> {
     render()
   })
 
+  // Keep the worker & Overleaf live Socket.IO daemon awake while the review studio tab is open
+  // (prevents Orca's ~5-minute idle worker reaper from dropping live collaboration into cold offline state)
+  if (liveKeepAliveTimer !== null) window.clearInterval(liveKeepAliveTimer)
+  liveKeepAliveTimer = window.setInterval(() => {
+    if (!currentDoc || !currentDoc.worktreePath) return
+    const hasCloud = Boolean(
+      currentDoc.remoteBinding?.cookieConfigured || currentDoc.liveCloud?.connected
+    )
+    if (!hasCloud) return
+    if (
+      !currentDoc.isReadOnly &&
+      !currentDoc.customTargetRef &&
+      currentDoc.baseMode !== 'custom' &&
+      currentDoc.remoteBinding?.cookieConfigured &&
+      !currentDoc.liveCloud?.connected &&
+      !isConnectingLive
+    ) {
+      void orca.plugin
+        .request('studio.connectLiveCloud', {
+          worktreePath: currentDoc.liveWorktreePath || currentDoc.worktreePath,
+          enabled: true
+        })
+        .then((lr) => {
+          if (lr.document && currentDoc) {
+            applyCommentDrafts(lr.document)
+            currentDoc = lr.document
+            fullCompareData = null
+            render()
+          }
+        })
+        .catch(() => {})
+      return
+    }
+    void orca.plugin
+      .request('studio.getJobs', { worktreePath: currentDoc.worktreePath })
+      .catch(() => {})
+  }, 55_000)
+
   window.addEventListener('beforeunload', () => {
     syncWorktreeWatcher(null)
     if (activeJobPollTimer !== null) {
       window.clearInterval(activeJobPollTimer)
       activeJobPollTimer = null
+    }
+    if (liveKeepAliveTimer !== null) {
+      window.clearInterval(liveKeepAliveTimer)
+      liveKeepAliveTimer = null
     }
   })
 
