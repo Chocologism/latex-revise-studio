@@ -7027,6 +7027,11 @@ async function handleAction(el: HTMLElement): Promise<void> {
         void ensurePdfLoaded(true)
         if (res.ok) showToast(`编译完成。${res.summary}`)
         else showToast(`编译失败：${res.error || res.summary}`, 'error')
+      } catch (err) {
+        showToast(
+          `编译异常：${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        )
       } finally {
         isCompiling = false
         render()
