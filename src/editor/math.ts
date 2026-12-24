@@ -216,9 +216,191 @@ export function renderNoteWithMath(raw: string): string {
 type DiffAtom =
   | { type: 'seg'; kind: 'equal' | 'del' | 'add'; text: string; marks?: string[] }
   | { type: 'math-change'; oldMath: string; newMath: string; display: boolean; marks?: string[] }
+  | { type: 'cursor'; cursor: SideCursor }
 
 /** A comment anchored on the original text: [start, end) offsets into the hunk's oldText. */
 export type SideMark = { id: string; start: number; end: number }
+
+/** A live collaborator cursor anchored at a 0-based character offset into the cloud text. */
+export type SideCursor = {
+  clientId: string
+  name: string
+  color: string
+  offset: number
+  labelLoc?: string
+}
+
+export function computeBlockCursorOffsets(
+  blockText: string,
+  blockStartLine: number,
+  cursors: Array<{
+    clientId: string
+    name: string
+    color: string
+    row?: number
+    column?: number
+  }>
+): SideCursor[] {
+  if (!cursors || cursors.length === 0) return []
+  const lines = blockText.split('\n')
+  const lineStarts: number[] = []
+  let acc = 0
+  for (const ln of lines) {
+    lineStarts.push(acc)
+    acc += ln.length + 1
+  }
+  const out: SideCursor[] = []
+  for (const c of cursors) {
+    if (c.row === undefined) continue
+    const relRow = c.row - blockStartLine
+    if (relRow < 0 || relRow >= lines.length) continue
+    const col = Math.max(0, Math.min(lines[relRow].length, c.column ?? 0))
+    out.push({
+      clientId: c.clientId,
+      name: c.name,
+      color: c.color,
+      offset: lineStarts[relRow] + col,
+      labelLoc: `L${c.row}${c.column !== undefined ? `:${c.column}` : ''}`
+    })
+  }
+  return out.sort((a, b) => a.offset - b.offset)
+}
+
+export function renderInlineCollaboratorCursorHtml(c: SideCursor): string {
+  const tip = `${c.name}${c.labelLoc ? ` · ${c.labelLoc}` : ''}`
+  return (
+    `<span class="live-cursor-inline-anchor" data-collab-id="${escapeHtml(c.clientId)}" style="--collab-color:${escapeHtml(c.color)}" title="${escapeHtml(tip)}">` +
+    `<span class="live-cursor-caret"></span>` +
+    `<span class="live-cursor-pill">● ${escapeHtml(c.name)}</span>` +
+    `</span>`
+  )
+}
+
+function snapAtomProseOffset(text: string, offset: number): number {
+  const clamped = Math.max(0, Math.min(text.length, offset))
+  const atomicRe =
+    /(\\begin\{(?:equation|align|eqnarray|gather|multline)\*?\}[\s\S]*?\\end\{(?:equation|align|eqnarray|gather|multline)\*?\}|\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\s|\\)\$|\\[a-zA-Z@]+\*?(?:\[[^\]]*\])*(?:\{[^{}]*\})+)/g
+  let m: RegExpExecArray | null
+  while ((m = atomicRe.exec(text)) !== null) {
+    const s = m.index
+    const e = s + m[0].length
+    if (clamped > s && clamped < e) return e
+  }
+  return clamped
+}
+
+function injectCursorsIntoAtoms(
+  atoms: DiffAtom[],
+  trimmedSegs: MarkedSeg[],
+  refText: string,
+  cursors: SideCursor[],
+  targetSide: 'old' | 'new',
+  mode: 'prose' | 'code'
+): DiffAtom[] {
+  if (!cursors || cursors.length === 0) return atoms
+  const S = trimmedSegs
+    .filter((s) => (targetSide === 'old' ? s.kind !== 'add' : s.kind !== 'del'))
+    .map((s) => s.text)
+    .join('')
+  const map = new Int32Array(refText.length + 1)
+  let j = 0
+  for (let i = 0; i < refText.length; i++) {
+    map[i] = j
+    if (j < S.length && refText[i] === S[j]) j++
+  }
+  map[refText.length] = j
+
+  const mapped = cursors
+    .map((c) => ({
+      pos: map[Math.max(0, Math.min(refText.length, c.offset))],
+      cursor: c
+    }))
+    .sort((a, b) => a.pos - b.pos)
+
+  const out: DiffAtom[] = []
+  let pos = 0
+  let ci = 0
+
+  while (ci < mapped.length && mapped[ci].pos === 0) {
+    out.push({ type: 'cursor', cursor: mapped[ci].cursor })
+    ci++
+  }
+
+  for (const atom of atoms) {
+    if (atom.type === 'cursor') {
+      out.push(atom)
+      continue
+    }
+    if (atom.type === 'math-change') {
+      const spanLen = targetSide === 'old' ? atom.oldMath.length : atom.newMath.length
+      const nextPos = pos + spanLen
+      out.push(atom)
+      while (ci < mapped.length && mapped[ci].pos <= nextPos) {
+        out.push({ type: 'cursor', cursor: mapped[ci].cursor })
+        ci++
+      }
+      pos = nextPos
+      continue
+    }
+
+    const countsOnTarget = targetSide === 'old' ? atom.kind !== 'add' : atom.kind !== 'del'
+    if (!countsOnTarget) {
+      out.push(atom)
+      continue
+    }
+
+    const segStart = pos
+    const segEnd = pos + atom.text.length
+    pos = segEnd
+
+    if (ci >= mapped.length || mapped[ci].pos > segEnd) {
+      out.push(atom)
+      continue
+    }
+
+    let localPos = 0
+    while (ci < mapped.length && mapped[ci].pos <= segEnd) {
+      const rawLocal = Math.max(localPos, Math.min(atom.text.length, mapped[ci].pos - segStart))
+      const safeLocal =
+        mode === 'prose' ? Math.max(localPos, snapAtomProseOffset(atom.text, rawLocal)) : rawLocal
+      if (safeLocal > localPos) {
+        out.push({
+          type: 'seg',
+          kind: atom.kind,
+          text: atom.text.slice(localPos, safeLocal),
+          marks: atom.marks
+        })
+      }
+      out.push({ type: 'cursor', cursor: mapped[ci].cursor })
+      localPos = safeLocal
+      ci++
+    }
+    if (localPos < atom.text.length) {
+      out.push({
+        type: 'seg',
+        kind: atom.kind,
+        text: atom.text.slice(localPos),
+        marks: atom.marks
+      })
+    }
+  }
+
+  while (ci < mapped.length) {
+    out.push({ type: 'cursor', cursor: mapped[ci].cursor })
+    ci++
+  }
+
+  return out
+}
+
+function renderChangedTextWithVisibleWhitespace(text: string, mode: 'prose' | 'code'): string {
+  if (text.length > 0 && text.trim().length === 0) {
+    const hasNl = text.includes('\n')
+    const sym = hasNl ? '↵' : '␣'.repeat(Math.min(3, text.length))
+    return `<span class="ws-diff-glyph" title="${hasNl ? '换行变更' : '空格变更'}">${sym}</span>${mode === 'code' ? escapeHtml(text) : ''}`
+  }
+  return renderProseWithMath(text, mode)
+}
 
 type MarkedSeg = WordDiffSegment & { marks?: string[] }
 
@@ -459,21 +641,41 @@ export function renderDiffInlineHtml(
     mode: 'prose' | 'code'
     allowFold: boolean
     expanded: boolean
+    cursors?: {
+      refText: string
+      side: 'old' | 'new'
+      list: SideCursor[]
+    }
   }
 ): string {
-  const trimmed = segs.map((s) => ({ ...s }))
+  const trimmed: MarkedSeg[] = segs.map((s) => ({ ...s }))
   if (trimmed.length > 0) trimmed[0].text = trimmed[0].text.replace(/^\s+/, '')
   if (trimmed.length > 0) {
     trimmed[trimmed.length - 1].text = trimmed[trimmed.length - 1].text.replace(/\s+$/, '')
   }
 
-  const atoms: DiffAtom[] =
+  const baseAtoms: DiffAtom[] =
     opts.mode === 'prose'
       ? buildMathAwareAtoms(trimmed)
       : trimmed.map((s) => ({ type: 'seg', kind: s.kind, text: s.text }))
 
+  const atoms: DiffAtom[] =
+    opts.cursors && opts.cursors.list.length > 0
+      ? injectCursorsIntoAtoms(
+          baseAtoms,
+          trimmed,
+          opts.cursors.refText,
+          opts.cursors.list,
+          opts.cursors.side,
+          opts.mode
+        )
+      : baseAtoms
+
   return atoms
     .map((atom, idx) => {
+      if (atom.type === 'cursor') {
+        return renderInlineCollaboratorCursorHtml(atom.cursor)
+      }
       if (atom.type === 'math-change') {
         const oldClean = atom.oldMath.trim()
         const newClean = atom.newMath.trim()
@@ -491,10 +693,10 @@ export function renderDiffInlineHtml(
 
       if (!atom.text) return ''
       if (atom.kind === 'del') {
-        return `<span class="tok-del">${renderProseWithMath(atom.text, opts.mode)}</span>`
+        return `<span class="tok-del">${renderChangedTextWithVisibleWhitespace(atom.text, opts.mode)}</span>`
       }
       if (atom.kind === 'add') {
-        return `<span class="tok-add">${renderProseWithMath(atom.text, opts.mode)}</span>`
+        return `<span class="tok-add">${renderChangedTextWithVisibleWhitespace(atom.text, opts.mode)}</span>`
       }
 
       // Fold distant unchanged context inside giant single-line LaTeX paragraphs
@@ -535,7 +737,7 @@ export function renderDiffSideHtml(
   segs: WordDiffSegment[],
   side: 'old' | 'new',
   mode: 'prose' | 'code',
-  comments?: { oldText: string; marks: SideMark[] }
+  comments?: { oldText: string; marks: SideMark[]; cursors?: SideCursor[] }
 ): string {
   const trimmed: MarkedSeg[] =
     side === 'old' && comments && comments.marks.length > 0
@@ -546,13 +748,21 @@ export function renderDiffSideHtml(
     trimmed[trimmed.length - 1].text = trimmed[trimmed.length - 1].text.replace(/\s+$/, '')
   }
 
-  const atoms: DiffAtom[] =
+  const baseAtoms: DiffAtom[] =
     mode === 'prose'
       ? buildMathAwareAtoms(trimmed)
       : trimmed.map((s) => ({ type: 'seg', kind: s.kind, text: s.text, marks: s.marks }))
 
+  const atoms: DiffAtom[] =
+    side === 'old' && comments?.cursors && comments.cursors.length > 0
+      ? injectCursorsIntoAtoms(baseAtoms, trimmed, comments.oldText, comments.cursors, 'old', mode)
+      : baseAtoms
+
   const html = atoms
     .map((atom) => {
+      if (atom.type === 'cursor') {
+        return renderInlineCollaboratorCursorHtml(atom.cursor)
+      }
       if (atom.type === 'math-change') {
         const raw = side === 'old' ? atom.oldMath.trim() : atom.newMath.trim()
         if (!raw) return ''
@@ -565,10 +775,10 @@ export function renderDiffSideHtml(
         return wrapMarks(`<span class="tok-eq">${renderProseWithMath(atom.text, mode)}</span>`, atom.marks)
       }
       if (side === 'old' && atom.kind === 'del') {
-        return wrapMarks(`<span class="tok-del">${renderProseWithMath(atom.text, mode)}</span>`, atom.marks)
+        return wrapMarks(`<span class="tok-del">${renderChangedTextWithVisibleWhitespace(atom.text, mode)}</span>`, atom.marks)
       }
       if (side === 'new' && atom.kind === 'add') {
-        return `<span class="tok-add">${renderProseWithMath(atom.text, mode)}</span>`
+        return `<span class="tok-add">${renderChangedTextWithVisibleWhitespace(atom.text, mode)}</span>`
       }
       return ''
     })

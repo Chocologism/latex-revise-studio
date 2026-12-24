@@ -4569,7 +4569,8 @@ html.light .dir-pill.cloud-to-local {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  margin-left: 6px;
+  margin-left: 4px;
+  margin-right: 3px;
   padding: 0 6px;
   height: 16px;
   border-radius: 999px;
@@ -4582,7 +4583,97 @@ html.light .dir-pill.cloud-to-local {
   vertical-align: middle;
   white-space: nowrap;
   user-select: none;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+
+.live-cursor-inline-anchor {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: baseline;
+  border-radius: 999px;
+  transition: box-shadow 220ms, transform 220ms;
+}
+
+.live-cursor-inline-anchor.cursor-flash {
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--collab-color, #8b5cf6) 40%, transparent);
+  transform: scale(1.06);
+}
+
+.ws-diff-glyph {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  font-weight: 700;
+  padding: 0 2px;
+  opacity: 0.92;
+}
+
+.collab-near-warn.is-inside {
+  background: color-mix(in srgb, var(--collab-color, #ec4899) 24%, transparent);
+  border-color: color-mix(in srgb, var(--collab-color, #ec4899) 70%, transparent);
+  font-weight: 600;
+}
+
+.collab-inline-badge {
+  cursor: pointer;
+  color: var(--fg);
+}
+
+.cards-live-cursor-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, #8b5cf6 32%, var(--line));
+  background: color-mix(in srgb, #8b5cf6 7%, var(--card));
+}
+
+.cs-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg-2);
+  margin-right: 2px;
+}
+
+.cs-items {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cursor-strip-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--collab-color, #8b5cf6) 50%, var(--line));
+  background: color-mix(in srgb, var(--collab-color, #8b5cf6) 14%, var(--bg));
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 140ms, transform 140ms;
+}
+
+.cursor-strip-chip:hover {
+  background: color-mix(in srgb, var(--collab-color, #8b5cf6) 24%, var(--bg));
+}
+
+.cursor-strip-chip .cs-loc {
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.cursor-strip-chip .cs-cta {
+  color: color-mix(in srgb, var(--collab-color, #8b5cf6) 88%, var(--fg));
+  font-weight: 600;
+  font-size: 10.5px;
 }
 
 @media (prefers-reduced-motion: reduce) {

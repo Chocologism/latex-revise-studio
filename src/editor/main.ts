@@ -30,9 +30,11 @@ import type {
 } from '../types'
 import { icon } from './icons'
 import {
+  computeBlockCursorOffsets,
   escapeHtml,
   renderDiffInlineHtml,
   renderDiffSideHtml,
+  renderInlineCollaboratorCursorHtml,
   renderNoteWithMath,
   renderProseWithMath
 } from './math'
@@ -71,7 +73,9 @@ let fullCompareError: string | null = null
 let fullOnlyDiffs = false
 let fullDiffJumpCursor = -1
 let pendingFullScrollLine: number | null = null
+let pendingFullScrollCollabId: string | null = null
 let fullLiveRefreshTimer: number | null = null
+let cardsLiveCursorTimer: number | null = null
 let diffMode: DiffViewMode = 'inline'
 let typoMode: TypographyMode = 'prose'
 let focusedHunkId: string | null = null
@@ -1860,6 +1864,24 @@ function renderPdfFloatingBar(): void {
 
 /* ---------------------------------------------------------------- render */
 
+function getLiveCollaboratorsForHunk(h: ReviewHunk): {
+  inBlock: LiveCollaboratorCursor[]
+  nearby: LiveCollaboratorCursor[]
+} {
+  const all = (currentDoc?.liveCloud?.collaborators ?? h.nearbyCollaborators ?? []).filter(
+    (c) => c.connected && !c.isSelf && (!c.file || c.file === h.file) && c.row !== undefined
+  )
+  if (!currentDoc?.isLiveCloudBaseline || all.length === 0) {
+    return { inBlock: [], nearby: [] }
+  }
+  const blockEnd = h.oldStart + Math.max(1, h.oldLines) - 1
+  const inBlock = all.filter((c) => c.row! >= h.oldStart && c.row! <= blockEnd)
+  const nearby = all.filter(
+    (c) => c.row! >= h.oldStart - 10 && c.row! <= blockEnd + 10 && !inBlock.includes(c)
+  )
+  return { inBlock, nearby }
+}
+
 function renderStateHtml(h: ReviewHunk): string {
   const loc = uiLocale()
   const job = getLatestJobForHunk(h.hunkId)
@@ -1883,13 +1905,18 @@ function renderStateHtml(h: ReviewHunk): string {
     badges.push(`<span class="actor-pill ${kind}"${styleAttr}${titleAttr}>${actorPrefix} ${actorLabel}</span>`)
   }
 
-  if (h.nearbyCollaborators && h.nearbyCollaborators.length > 0) {
-    for (const c of h.nearbyCollaborators.slice(0, 2)) {
-      badges.push(
-        `<button type="button" class="collab-near-warn" style="--collab-color:${escapeHtml(c.color)}" data-action="jump-collaborator" data-file="${escapeHtml(c.file || h.file)}" data-row="${c.row ?? h.oldStart}" title="${L('点击跳转到全文双栏查看协作者实时光标', 'Click to inspect collaborator live cursor in Full Dual-Column View')}">` +
-          `⚠️ ${escapeHtml(c.name)} L${c.row ?? h.oldStart}</button>`
-      )
-    }
+  const { inBlock: liveInBlock, nearby: liveNearby } = getLiveCollaboratorsForHunk(h)
+  for (const c of liveInBlock.slice(0, 3)) {
+    badges.push(
+      `<button type="button" class="collab-near-warn is-inside" style="--collab-color:${escapeHtml(c.color)}" data-action="focus-card-cursor" data-hunk="${escapeHtml(h.hunkId)}" data-collab-id="${escapeHtml(c.clientId)}" title="${L('协作者光标正在此段内！点击滚动到段内精确光标位置', 'Collaborator cursor is inside this paragraph! Click to scroll to exact cursor')}">` +
+        `● ${escapeHtml(c.name)} ${L('正在此段', 'editing')} L${c.row}${c.column !== undefined ? `:${c.column}` : ''}</button>`
+    )
+  }
+  for (const c of liveNearby.slice(0, 2)) {
+    badges.push(
+      `<button type="button" class="collab-near-warn" style="--collab-color:${escapeHtml(c.color)}" data-action="jump-collaborator" data-collab-id="${escapeHtml(c.clientId)}" data-file="${escapeHtml(c.file || h.file)}" data-row="${c.row ?? h.oldStart}" title="${L('协作者光标在此段附近，点击切换到全文双栏查看光标', 'Collaborator cursor nearby — click to open Full Dual-Column View')}">` +
+        `👀 ${escapeHtml(c.name)} L${c.row ?? h.oldStart}</button>`
+    )
   }
 
   if (h.reopenedAfterEdit) badges.push(`<span class="state warn"><span class="dot"></span>${t(loc, 'ed.reopenedBadge')}</span>`)
@@ -2111,6 +2138,12 @@ function renderDiffHtml(h: ReviewHunk): string {
       `</div></div>`
     : ''
 
+  const { inBlock: hunkLiveCursors } = getLiveCollaboratorsForHunk(h)
+  const cardSideCursors =
+    scope === 'full' && !hideComments && hunkLiveCursors.length > 0
+      ? computeBlockCursorOffsets(h.oldText, h.oldStart, hunkLiveCursors)
+      : []
+
   if (diffMode === 'split') {
     const endLine = h.newStart + Math.max(1, h.newLines) - 1
     const marks =
@@ -2154,7 +2187,7 @@ function renderDiffHtml(h: ReviewHunk): string {
       scopeBar +
       commentFoldBanner +
       `<div class="split-diff">` +
-      `<div class="split-col"><div class="split-col-head"><div class="split-col-label">${leftLabel}</div></div><div class="diff-text ${modeCls}">${renderDiffSideHtml(activeDiff, 'old', typoMode, hideComments ? undefined : { oldText: activeLeftText, marks })}</div></div>` +
+      `<div class="split-col"><div class="split-col-head"><div class="split-col-label">${leftLabel}</div></div><div class="diff-text ${modeCls}">${renderDiffSideHtml(activeDiff, 'old', typoMode, hideComments ? undefined : { oldText: activeLeftText, marks, cursors: cardSideCursors })}</div></div>` +
       `<div class="split-col"><div class="split-col-head"><div class="split-col-label">${L('本地工作稿', 'Draft')} L${h.newStart}${endLine > h.newStart ? `–${endLine}` : ''}</div>${rightAction}</div>${rightBody}</div>` +
       `</div>`
     )
@@ -2170,13 +2203,13 @@ function renderDiffHtml(h: ReviewHunk): string {
   const showCtx = typoMode === 'code'
   const before = showCtx && h.contextBefore.trim() ? `<div class="diff-context before">${escapeHtml(h.contextBefore.trim())}</div>` : ''
   const after = showCtx && h.contextAfter.trim() ? `<div class="diff-context after">${escapeHtml(h.contextAfter.trim())}</div>` : ''
-  const inlineDiff =
-    h.liveDirection === 'cloud-to-local' && scope === 'full'
-      ? computeWordDiff(
-          hideComments ? foldLatexCommentLines(h.newText).visibleText : h.newText,
-          activeLeftText
-        )
-      : activeDiff
+  const isCloudReversedInline = h.liveDirection === 'cloud-to-local' && scope === 'full'
+  const inlineDiff = isCloudReversedInline
+    ? computeWordDiff(
+        hideComments ? foldLatexCommentLines(h.newText).visibleText : h.newText,
+        activeLeftText
+      )
+    : activeDiff
   return (
     scopeBar +
     commentFoldBanner +
@@ -2184,7 +2217,16 @@ function renderDiffHtml(h: ReviewHunk): string {
       hunkId: h.hunkId,
       mode: typoMode,
       allowFold: true,
-      expanded: expandedLongDiffIds.has(h.hunkId)
+      expanded: expandedLongDiffIds.has(h.hunkId),
+      ...(cardSideCursors.length > 0
+        ? {
+            cursors: {
+              refText: activeLeftText,
+              side: isCloudReversedInline ? 'new' : 'old',
+              list: cardSideCursors
+            }
+          }
+        : {})
     })}</div>${after}</div>`
   )
 }
@@ -3493,8 +3535,8 @@ function renderCompareBar(): void {
             const posText = shortFile ? ` · ${shortFile}${c.row ? `:L${c.row}` : ''}` : c.row ? ` · L${c.row}` : ''
             return (
               `<button type="button" class="collab-pill${typing ? ' is-typing' : ''}" style="--collab-color:${escapeHtml(c.color)}" ` +
-              `data-action="jump-collaborator" data-file="${escapeHtml(c.file || doc.mainTex)}" data-row="${c.row ?? 1}" ` +
-              `title="${escapeHtml(L(`点击跳转到全文双栏查看 ${c.name} 的实时编辑与光标`, `Jump to ${c.name}'s live cursor in Full Dual-Column View`))}">` +
+              `data-action="jump-collaborator" data-collab-id="${escapeHtml(c.clientId)}" data-file="${escapeHtml(c.file || doc.mainTex)}" data-row="${c.row ?? 1}" ` +
+              `title="${escapeHtml(L(`点击直接定位到 ${c.name} 的实时光标位置`, `Jump directly to ${c.name}'s live cursor`))}">` +
               `<span class="collab-dot"></span>` +
               `<strong>${escapeHtml(c.name)}</strong>` +
               `<span class="collab-loc">${escapeHtml(posText)}</span>` +
@@ -4508,20 +4550,20 @@ function renderBlockWithLiveCursors(
         if (chunk) {
           html += renderProseWithMath(chunk, mode)
         }
-        html += `<span class="live-cursor-caret" style="--collab-color:${escapeHtml(c.color)}" title="${escapeHtml(`${c.name} · L${lineNo}:${rawCol}`)}"></span>`
+        html += renderInlineCollaboratorCursorHtml({
+          clientId: c.clientId,
+          name: c.name,
+          color: c.color,
+          offset: rawCol,
+          labelLoc: `L${lineNo}:${rawCol}`
+        })
         cursorPos = col
       }
       const tail = ln.slice(cursorPos)
       if (tail) {
         html += renderProseWithMath(tail, mode)
       }
-      const linePills = sorted
-        .map(
-          (c) =>
-            `<span class="live-cursor-pill" style="--collab-color:${escapeHtml(c.color)}">● ${escapeHtml(c.name)}</span>`
-        )
-        .join('')
-      return `<span class="live-cursor-line">${html}${linePills}</span>`
+      return `<span class="live-cursor-line">${html}</span>`
     })
     .join('\n')
 }
@@ -4557,10 +4599,23 @@ async function loadFullManuscriptCompare(file?: string, silent = false): Promise
   } finally {
     fullCompareLoading = false
     render()
-    if (pendingFullScrollLine !== null) {
-      const targetLine = pendingFullScrollLine
+    if (pendingFullScrollLine !== null || pendingFullScrollCollabId !== null) {
+      const targetLine = pendingFullScrollLine ?? 1
+      const targetCid = pendingFullScrollCollabId
       pendingFullScrollLine = null
+      pendingFullScrollCollabId = null
       requestAnimationFrame(() => {
+        if (targetCid) {
+          const exactAnchor = document.querySelector(
+            `.live-cursor-inline-anchor[data-collab-id="${CSS.escape(targetCid)}"]`
+          ) as HTMLElement | null
+          if (exactAnchor) {
+            exactAnchor.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            exactAnchor.classList.add('cursor-flash')
+            window.setTimeout(() => exactAnchor.classList.remove('cursor-flash'), 2200)
+            return
+          }
+        }
         const rows = Array.from(document.querySelectorAll('.full-ms-row[data-left-line]')) as HTMLElement[]
         let best: HTMLElement | null = null
         let bestDist = 999999
@@ -4726,29 +4781,21 @@ function renderFullManuscriptViewInner(doc: ReviewDocument): string {
         rightInner = `<div class="diff-text ${modeCls} full-cell-body"><span class="tok-eq">${renderProseWithMath(rightSource, typoMode)}</span></div>`
       } else {
         const segs = computeWordDiff(leftSource, rightSource)
-        let cursorBanner = ''
-        if (collabsHere.length > 0) {
-          const rawLines = row.leftText.split('\n')
-          const activeLinePreviews = collabsHere
-            .map((c) => {
-              const r = c.row ?? row.leftStartLine
-              const idx = r - row.leftStartLine
-              if (idx < 0 || idx >= rawLines.length) return ''
-              return `<div class="diff-text ${modeCls} full-live-raw-preview"><span class="live-line-no">L${r}</span>${renderBlockWithLiveCursors(rawLines[idx], r, [c], typoMode)}</div>`
-            })
-            .filter(Boolean)
-            .join('')
-          cursorBanner =
-            `<div class="full-cursor-banner">${collabsHere
-              .map(
-                (c) =>
-                  `<span class="collab-inline-badge" style="--collab-color:${escapeHtml(c.color)}">● ${escapeHtml(c.name)} ${L('正在编辑此段', 'editing here')} L${c.row}${c.column !== undefined ? `:${c.column}` : ''}</span>`
-              )
-              .join('')}</div>` + activeLinePreviews
-        }
+        const rowCursors = hideComments
+          ? []
+          : computeBlockCursorOffsets(row.leftText, row.leftStartLine, collabsHere)
+        const cursorBanner =
+          collabsHere.length > 0
+            ? `<div class="full-cursor-banner">${collabsHere
+                .map(
+                  (c) =>
+                    `<button type="button" class="collab-inline-badge" style="--collab-color:${escapeHtml(c.color)}" data-action="focus-card-cursor" data-collab-id="${escapeHtml(c.clientId)}">● ${escapeHtml(c.name)} ${L('正在编辑此段', 'editing here')} L${c.row}${c.column !== undefined ? `:${c.column}` : ''}</button>`
+                )
+                .join('')}</div>`
+            : ''
         leftInner =
           cursorBanner +
-          `<div class="diff-text ${modeCls} full-cell-body">${renderDiffSideHtml(segs, 'old', typoMode)}</div>`
+          `<div class="diff-text ${modeCls} full-cell-body">${renderDiffSideHtml(segs, 'old', typoMode, rowCursors.length > 0 ? { oldText: leftSource, marks: [], cursors: rowCursors } : undefined)}</div>`
 
         if (matchedHunk && editingHunkIds.has(matchedHunk.hunkId)) {
           const hid = escapeHtml(matchedHunk.hunkId)
@@ -4884,6 +4931,49 @@ function render(): void {
   if (streamViewMode === 'full') {
     reviewStreamHostEl.innerHTML = renderFullManuscriptView(doc)
   } else {
+    const onlineCollabs = (doc.liveCloud?.collaborators ?? []).filter(
+      (c) => c.connected && !c.isSelf
+    )
+    let liveCursorStripHtml = ''
+    if (doc.isLiveCloudBaseline && onlineCollabs.length > 0) {
+      const itemsHtml = onlineCollabs
+        .map((c) => {
+          const shortF = (c.file || doc.mainTex).split('/').pop() || c.file || doc.mainTex
+          const hostHunk = doc.hunks.find(
+            (h) =>
+              (!c.file || c.file === h.file) &&
+              c.row !== undefined &&
+              c.row >= h.oldStart &&
+              c.row <= h.oldStart + Math.max(1, h.oldLines) - 1
+          )
+          const posLabel = `${shortF}${c.row ? `:L${c.row}` : ''}`
+          if (hostHunk) {
+            return (
+              `<button type="button" class="cursor-strip-chip in-hunk" style="--collab-color:${escapeHtml(c.color)}" ` +
+              `data-action="focus-card-cursor" data-hunk="${escapeHtml(hostHunk.hunkId)}" data-collab-id="${escapeHtml(c.clientId)}" ` +
+              `title="${escapeHtml(L(`点击滚动到 ${hostHunk.hunkId} 段落内的精确光标位置`, `Scroll directly to ${c.name}'s inline cursor in ${hostHunk.hunkId}`))}">` +
+              `<span class="collab-dot"></span><strong>${escapeHtml(c.name)}</strong>` +
+              `<span class="cs-loc">${escapeHtml(posLabel)} · ${L(`位于 ${hostHunk.hunkId}`, `in ${hostHunk.hunkId}`)}</span>` +
+              `<span class="cs-cta">${L('定位光标 →', 'Locate →')}</span></button>`
+            )
+          }
+          return (
+            `<button type="button" class="cursor-strip-chip untouched" style="--collab-color:${escapeHtml(c.color)}" ` +
+            `data-action="jump-collaborator" data-collab-id="${escapeHtml(c.clientId)}" data-file="${escapeHtml(c.file || doc.mainTex)}" data-row="${c.row ?? 1}" ` +
+            `title="${escapeHtml(L(`${c.name} 当前位于未改动正文，点击打开「全文双栏」直接查看实时光标`, `${c.name} is on an unchanged paragraph — click to view cursor in Full Dual-Column View`))}">` +
+            `<span class="collab-dot"></span><strong>${escapeHtml(c.name)}</strong>` +
+            `<span class="cs-loc">${escapeHtml(posLabel)} · ${L('未改动段', 'unchanged text')}</span>` +
+            `<span class="cs-cta">${L('双栏看光标 →', 'Full View →')}</span></button>`
+          )
+        })
+        .join('')
+      liveCursorStripHtml =
+        `<div class="cards-live-cursor-strip">` +
+        `<span class="cs-title">👀 ${L('实时在线光标', 'Live Cursors')}</span>` +
+        `<div class="cs-items">${itemsHtml}</div>` +
+        `</div>`
+    }
+
     const multiFile = new Set(doc.hunks.map((h) => h.file)).size > 1
     const visible = filterHunks(doc)
     const visibleImages = (doc.imageChanges ?? []).filter((im) => matchesImageFilter(im, filter))
@@ -4931,6 +5021,7 @@ function render(): void {
           : ''
 
       reviewStreamHostEl.innerHTML =
+        liveCursorStripHtml +
         `<div class="empty-state"><h3>${copy[filter]}</h3>` +
         (doc.isLiveCloudBaseline && filter === 'all' && actorFilter === 'all'
           ? `<p class="empty-sub">${L('协作者在云端的新输入会以紫色「🟣 云端新改」实时出现在此处与全文双栏中；你也可以随时让 Bot 修改本地工作稿。', 'Incoming collaborator edits appear here live in purple; you can also switch to Full Dual-Column View anytime.')}</p>` +
@@ -4949,6 +5040,7 @@ function render(): void {
         `</div>`
     } else {
       reviewStreamHostEl.innerHTML =
+        liveCursorStripHtml +
         visible.map((h) => renderCardHtml(h, multiFile)).join('') +
         visibleImages.map((im) => renderImageCardHtml(doc, im)).join('') +
         otherHtml
@@ -5263,12 +5355,41 @@ async function handleAction(el: HTMLElement): Promise<void> {
       )
       return
     }
+    case 'focus-card-cursor': {
+      const hid = el.dataset.hunk
+      const cid = el.dataset.collabId
+      if (hid) {
+        expandedAcceptedIds.add(hid)
+        expandedLongDiffIds.add(hid)
+        focusedHunkId = hid
+        render()
+      }
+      requestAnimationFrame(() => {
+        const selector = cid
+          ? `.live-cursor-inline-anchor[data-collab-id="${CSS.escape(cid)}"]`
+          : hid
+            ? `[data-hunk-card="${CSS.escape(hid)}"] .live-cursor-inline-anchor`
+            : '.live-cursor-inline-anchor'
+        const anchor = document.querySelector(selector) as HTMLElement | null
+        if (anchor) {
+          anchor.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          anchor.classList.add('cursor-flash')
+          window.setTimeout(() => anchor.classList.remove('cursor-flash'), 2200)
+        } else if (hid) {
+          const card = document.querySelector(`[data-hunk-card="${CSS.escape(hid)}"]`) as HTMLElement | null
+          card?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        }
+      })
+      return
+    }
     case 'jump-collaborator': {
       const targetFile = el.dataset.file || currentDoc.mainTex
       const targetRow = Number(el.dataset.row || 1)
+      const targetCid = el.dataset.collabId || null
       streamViewMode = 'full'
       fullCompareFile = targetFile
       pendingFullScrollLine = targetRow
+      pendingFullScrollCollabId = targetCid
       await loadFullManuscriptCompare(targetFile)
       return
     }
@@ -7295,15 +7416,34 @@ async function boot(): Promise<void> {
     if (!currentDoc) return
     const liveWt = currentDoc.liveWorktreePath || currentDoc.worktreePath
     if (ev.worktreePath !== currentDoc.worktreePath && ev.worktreePath !== liveWt) return
+    const prevDocsSig = (currentDoc.liveCloud?.docs ?? []).map((d) => `${d.file}:${d.version}`).join('|')
+    const nextDocsSig = (ev.liveCloud?.docs ?? []).map((d) => `${d.file}:${d.version}`).join('|')
     currentDoc.liveCloud = ev.liveCloud
     renderCompareBar()
     renderTimelineBar()
+
+    const activeEl = document.activeElement
+    const isTypingInField =
+      activeEl instanceof HTMLTextAreaElement ||
+      (activeEl instanceof HTMLInputElement && activeEl.type !== 'checkbox')
+
     if (streamViewMode === 'full') {
-      if (fullLiveRefreshTimer !== null) window.clearTimeout(fullLiveRefreshTimer)
-      fullLiveRefreshTimer = window.setTimeout(() => {
-        fullLiveRefreshTimer = null
-        void loadFullManuscriptCompare(fullCompareFile ?? currentDoc?.mainTex, true)
-      }, 140)
+      if (fullCompareData && prevDocsSig === nextDocsSig) {
+        fullCompareData.collaborators = ev.liveCloud.collaborators
+        if (!isTypingInField) render()
+      } else {
+        if (fullLiveRefreshTimer !== null) window.clearTimeout(fullLiveRefreshTimer)
+        fullLiveRefreshTimer = window.setTimeout(() => {
+          fullLiveRefreshTimer = null
+          void loadFullManuscriptCompare(fullCompareFile ?? currentDoc?.mainTex, true)
+        }, 120)
+      }
+    } else if (!isTypingInField) {
+      if (cardsLiveCursorTimer !== null) window.clearTimeout(cardsLiveCursorTimer)
+      cardsLiveCursorTimer = window.setTimeout(() => {
+        cardsLiveCursorTimer = null
+        render()
+      }, 100)
     }
   })
 

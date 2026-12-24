@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
 import type { WordDiffSegment } from '../types'
 import {
+  computeBlockCursorOffsets,
   renderDiffInlineHtml,
   renderDiffSideHtml,
   renderNoteWithMath,
@@ -94,4 +95,60 @@ test('renders citations as readable keys and hides bare grouping braces in prose
   assert.ok(secStar.includes('tex-sec-heading'))
   assert.ok(secStar.includes('Main'))
   assert.equal(renderProseWithMath('\\section*{Main}', 'code'), '\\section*{Main}')
+})
+
+test('injects character-exact live collaborator cursors into split & inline word diffs and renders whitespace-only diffs visibly', () => {
+  const filler = 'Unchanged context sentence repeated cleanly across the long paragraph. '.repeat(8)
+  const oldText = `Slope is $-2.94$ in model. ${filler}Collaborator stands right here watching dark matter.`
+  const col = oldText.indexOf('watching dark matter')
+  const cursors = computeBlockCursorOffsets(oldText, 161, [
+    {
+      clientId: 'cid_collab_live',
+      name: 'Prof. Collab',
+      color: '#ec4899',
+      row: 161,
+      column: col
+    }
+  ])
+  assert.equal(cursors.length, 1)
+
+  const segs: WordDiffSegment[] = [
+    { kind: 'equal', text: 'Slope is $-' },
+    { kind: 'del', text: '2.94' },
+    { kind: 'add', text: '1.94' },
+    { kind: 'equal', text: `$ in model. ${filler}Collaborator stands right here watching dark matter.` }
+  ]
+
+  const splitLeft = renderDiffSideHtml(segs, 'old', 'prose', {
+    oldText,
+    marks: [],
+    cursors
+  })
+  assert.ok(splitLeft.includes('data-collab-id="cid_collab_live"'), 'expected live cursor in split diff')
+  assert.ok(splitLeft.includes('Prof. Collab'))
+  assert.ok(splitLeft.includes('class="katex"'), 'KaTeX math still compiles alongside cursor')
+  assert.ok(!splitLeft.includes('katex-error'))
+
+  const inlineFolded = renderDiffInlineHtml(segs, {
+    hunkId: 'H01',
+    mode: 'prose',
+    allowFold: true,
+    expanded: false,
+    cursors: { refText: oldText, side: 'old', list: cursors }
+  })
+  assert.ok(
+    inlineFolded.includes('data-collab-id="cid_collab_live"'),
+    'expected live cursor never folded away in inline diff'
+  )
+
+  const wsOnly = renderDiffSideHtml(
+    [
+      { kind: 'equal', text: 'wordA' },
+      { kind: 'del', text: ' ' },
+      { kind: 'equal', text: 'wordB' }
+    ],
+    'old',
+    'prose'
+  )
+  assert.ok(wsOnly.includes('ws-diff-glyph') && wsOnly.includes('␣'), 'whitespace-only diff renders visible ␣ glyph')
 })
