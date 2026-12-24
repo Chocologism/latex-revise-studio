@@ -1,7 +1,9 @@
 import { assert, test } from 'orca/testing'
 import {
+  alignFullManuscriptParagraphs,
   applyHunkPatchesToText,
   attachMetadataToHunks,
+  computeThreeWayDiff,
   computeWordDiff,
   parseChangelogMarkdown,
   parseUnifiedDiff
@@ -202,4 +204,49 @@ test('anchored fallback safely applies proposal when external commit edited part
   ])
   assert.equal(rejected.applied.length, 0)
   assert.equal(rejected.skipped.length, 1)
+})
+
+test('alignFullManuscriptParagraphs with 3-way baseText classifies online multi-line rewrites & % comments as cloud-edit even with local tail edits', () => {
+  const baseDoc = [
+    '\\section*{Discussion}',
+    'Unchanged opening paragraph.',
+    '',
+    'Finding the system without a dedicated search indicates that dwarf lenses are common. Wide-field space surveys with \\textit{Euclid} will uncover many lenses. Pairing surveys with follow-up will test dark matter models.'
+  ].join('\n')
+
+  const cloudDoc = [
+    '\\section*{Discussion}',
+    'Unchanged opening paragraph.',
+    '',
+    'As noted above, the discovery was entirely serendipitous, suggesting dwarf lenses are not rare. \\collab{Add some references}.',
+    '%Finding the system without a dedicated search indicates that dwarf lenses are common.',
+    'Pairing surveys with follow-up will test dark matter models.'
+  ].join('\n')
+
+  const localDoc = [
+    '\\section*{Discussion}',
+    'Unchanged opening paragraph.',
+    '',
+    '    ',
+    'Finding the system without a dedicated search indicates that dwarf lenses are common. Wide-field space surveys with \\textit{Euclid} will uncover many lenses. Pairing surveys with follow-up will test DM models.'
+  ].join('\n')
+
+  const rows = alignFullManuscriptParagraphs(cloudDoc, localDoc, baseDoc)
+  const mainRow = rows.find((r) => r.changed && r.leftText.includes('As noted above'))
+  assert.ok(mainRow, 'Expected changed row containing online rewrite')
+  assert.ok(mainRow!.baseText !== undefined)
+
+  const tw = computeThreeWayDiff(mainRow!.baseText!, mainRow!.leftText, mainRow!.rightText)
+  // Online rewrite (`As noted above... \collab{Add some references}`) MUST be `cloud-edit` (purple), NOT `local-edit` (red deletion)!
+  assert.ok(
+    tw.segments.some(
+      (s) => s.kind === 'cloud-edit' && s.cloudText.includes('As noted above')
+    ),
+    'Expected online collaborator rewrite in Full Dual-Column view to be classified as cloud-edit (purple)'
+  )
+  // Local AI Bot abbreviation edit (`dark matter` -> `DM`) MUST remain `local-edit` (green)
+  assert.ok(
+    tw.segments.some((s) => s.kind === 'local-edit' && s.localText.includes('DM')),
+    'Expected local abbreviation edit in same paragraph to remain local-edit (green)'
+  )
 })

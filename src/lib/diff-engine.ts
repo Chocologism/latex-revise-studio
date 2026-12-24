@@ -795,6 +795,8 @@ export type AlignedManuscriptRow = {
   changed: boolean
   leftText: string
   rightText: string
+  /** Synced 3-way baseline text for this row when `baseText` is passed to `alignFullManuscriptParagraphs` */
+  baseText?: string
   leftStartLine: number
   leftEndLine: number
   rightStartLine: number
@@ -849,18 +851,9 @@ function lineSpanOfBlock(block: string, startLine: number): { endLine: number; n
   }
 }
 
-/**
- * Browser-safe paragraph alignment between Left (Live Cloud / Milestone M) and Right (Local Draft / M+1)
- * for Full Dual-Column Manuscript View. Guarantees every line of both documents is rendered in order.
- */
-export function alignFullManuscriptParagraphs(
-  leftText: string,
-  rightText: string
-): AlignedManuscriptRow[] {
-  const leftBlocks = splitManuscriptParagraphs(leftText)
-  const rightBlocks = splitManuscriptParagraphs(rightText)
-  const hL = leftBlocks.map((b) => hashText(b))
-  const hR = rightBlocks.map((b) => hashText(b))
+function lcsBlockAnchors(aBlocks: string[], bBlocks: string[]): Array<[number, number]> {
+  const hL = aBlocks.map((b) => hashText(b))
+  const hR = bBlocks.map((b) => hashText(b))
 
   let pre = 0
   while (pre < hL.length && pre < hR.length && hL[pre] === hR[pre]) pre += 1
@@ -908,15 +901,29 @@ export function alignFullManuscriptParagraphs(
   }
   const tail = hL.length - 1 - sufL
   for (let k = 1; k <= tail; k += 1) anchors.push([sufL + k, sufR + k])
-  anchors.push([leftBlocks.length, rightBlocks.length])
+  return anchors
+}
+
+/**
+ * Browser-safe paragraph alignment between Left (Live Cloud / Milestone M) and Right (Local Draft / M+1)
+ * for Full Dual-Column Manuscript View.
+ * When `baseText` (the synced 3-way anchor) is supplied, performs true 3-way paragraph alignment so every
+ * changed row receives its exact `baseText` — even when online collaborators split, insert, or comment-out
+ * multiple paragraphs or when an adjacent whitespace hunk sits right next to a co-edited paragraph.
+ */
+export function alignFullManuscriptParagraphs(
+  leftText: string,
+  rightText: string,
+  baseText?: string
+): AlignedManuscriptRow[] {
+  const leftBlocks = splitManuscriptParagraphs(leftText)
+  const rightBlocks = splitManuscriptParagraphs(rightText)
 
   const rows: AlignedManuscriptRow[] = []
-  let pL = 0
-  let pR = 0
   let curLineL = 1
   let curLineR = 1
 
-  const pushRow = (lStr: string, rStr: string, changed: boolean) => {
+  const pushRow = (lStr: string, rStr: string, changed: boolean, bStr?: string) => {
     if (!lStr && !rStr) return
     const spanL = lineSpanOfBlock(lStr, curLineL)
     const spanR = lineSpanOfBlock(rStr, curLineR)
@@ -925,6 +932,7 @@ export function alignFullManuscriptParagraphs(
       changed,
       leftText: lStr.replace(/\n$/, ''),
       rightText: rStr.replace(/\n$/, ''),
+      ...(bStr !== undefined ? { baseText: bStr.replace(/\n$/, '') } : {}),
       leftStartLine: curLineL,
       leftEndLine: spanL.endLine,
       rightStartLine: curLineR,
@@ -934,6 +942,68 @@ export function alignFullManuscriptParagraphs(
     curLineR = spanR.nextLine
   }
 
+  if (baseText !== undefined) {
+    const baseBlocks = splitManuscriptParagraphs(baseText)
+    const anchorsBL = lcsBlockAnchors(baseBlocks, leftBlocks)
+    const anchorsBR = lcsBlockAnchors(baseBlocks, rightBlocks)
+    const mapBL = new Map<number, number>()
+    for (const [ib, il] of anchorsBL) mapBL.set(ib, il)
+
+    const triples: Array<[number, number, number]> = []
+    let lastL = -1
+    let lastR = -1
+    for (const [ib, ir] of anchorsBR) {
+      const il = mapBL.get(ib)
+      if (il !== undefined && il > lastL && ir > lastR) {
+        triples.push([ib, il, ir])
+        lastL = il
+        lastR = ir
+      }
+    }
+    triples.push([baseBlocks.length, leftBlocks.length, rightBlocks.length])
+
+    let pB = 0
+    let pL = 0
+    let pR = 0
+    for (const [aB, aL, aR] of triples) {
+      const gapB = baseBlocks.slice(pB, aB)
+      const gapL = leftBlocks.slice(pL, aL)
+      const gapR = rightBlocks.slice(pR, aR)
+
+      if (gapB.length > 0 || gapL.length > 0 || gapR.length > 0) {
+        if (gapB.length === gapL.length && gapL.length === gapR.length) {
+          for (let k = 0; k < gapL.length; k += 1) {
+            pushRow(gapL[k], gapR[k], gapL[k] !== gapR[k], gapB[k])
+          }
+        } else {
+          const joinedB = gapB.join('')
+          const joinedL = gapL.join('')
+          const joinedR = gapR.join('')
+          if (joinedL === joinedR && gapL.length === gapR.length) {
+            for (let k = 0; k < gapL.length; k += 1) {
+              pushRow(gapL[k], gapR[k], false, gapL[k])
+            }
+          } else {
+            pushRow(joinedL, joinedR, joinedL !== joinedR, joinedB)
+          }
+        }
+      }
+
+      if (aB < baseBlocks.length) {
+        pushRow(leftBlocks[aL], rightBlocks[aR], false, baseBlocks[aB])
+      }
+      pB = aB + 1
+      pL = aL + 1
+      pR = aR + 1
+    }
+    return rows
+  }
+
+  const anchors = lcsBlockAnchors(leftBlocks, rightBlocks)
+  anchors.push([leftBlocks.length, rightBlocks.length])
+
+  let pL = 0
+  let pR = 0
   for (const [aL, aR] of anchors) {
     const gapL = leftBlocks.slice(pL, aL)
     const gapR = rightBlocks.slice(pR, aR)

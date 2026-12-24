@@ -2167,6 +2167,7 @@ function renderDiffHtml(h: ReviewHunk): string {
 
   let activeDiff = rawActiveDiff
   let activeLeftText = rawLeftText
+  let activeRightText = h.newText
   let commentFoldBanner = ''
   let commentOnlyCollapsed = false
 
@@ -2176,6 +2177,7 @@ function renderDiffHtml(h: ReviewHunk): string {
     const foldedTotal = foldL.foldedCount + foldR.foldedCount
     if (foldedTotal > 0) {
       activeLeftText = foldL.visibleText
+      activeRightText = foldR.visibleText
       activeDiff = computeWordDiff(foldL.visibleText, foldR.visibleText)
       commentOnlyCollapsed = foldL.visibleText.trim() === foldR.visibleText.trim()
       commentFoldBanner =
@@ -2209,12 +2211,20 @@ function renderDiffHtml(h: ReviewHunk): string {
       ? computeBlockCursorOffsets(h.oldText, h.oldStart, hunkLiveCursors)
       : []
 
-  const hasThreeWay =
-    scope === 'full' &&
-    !hideComments &&
-    h.liveDirection === 'bidirectional-conflict' &&
-    Boolean(h.threeWayDiff && h.threeWayDiff.length > 0)
-  const twStats = h.threeWayStats
+  const activeThreeWay =
+    scope === 'full' && h.liveDirection === 'bidirectional-conflict'
+      ? !hideComments && h.threeWayDiff && h.threeWayDiff.length > 0
+        ? { segments: h.threeWayDiff, stats: h.threeWayStats }
+        : h.baseText !== undefined
+          ? computeThreeWayDiff(
+              hideComments ? foldLatexCommentLines(h.baseText).visibleText : h.baseText,
+              activeLeftText,
+              activeRightText
+            )
+          : null
+      : null
+  const hasThreeWay = Boolean(activeThreeWay && activeThreeWay.segments.length > 0)
+  const twStats = activeThreeWay?.stats ?? h.threeWayStats
   const threeWayLegendBar = hasThreeWay
     ? `<div class="three-way-legend">` +
       `<span class="tw-leg-title">🔍 ${L('三方基线智能识别：', '3-Way Provenance:')}</span>` +
@@ -2246,10 +2256,10 @@ function renderDiffHtml(h: ReviewHunk): string {
       ? `<span class="split-editing-badge">${saving ? '保存中…' : '编辑中'}</span>`
       : `<button class="split-edit-btn" data-action="start-inline-edit" data-hunk="${id}" title="直接编辑这段修订稿（双击右侧或按 E）">${icon('pencil', 12)}<span>编辑</span></button>`
     const rightRendered = hasThreeWay
-      ? renderThreeWaySideHtml(h.threeWayDiff!, 'local', typoMode)
+      ? renderThreeWaySideHtml(activeThreeWay!.segments, 'local', typoMode)
       : renderDiffSideHtml(activeDiff, 'new', typoMode)
     const leftRendered = hasThreeWay
-      ? renderThreeWaySideHtml(h.threeWayDiff!, 'cloud', typoMode, { cursors: cardSideCursors })
+      ? renderThreeWaySideHtml(activeThreeWay!.segments, 'cloud', typoMode, { cursors: cardSideCursors })
       : renderDiffSideHtml(
           activeDiff,
           'old',
@@ -2309,7 +2319,7 @@ function renderDiffHtml(h: ReviewHunk): string {
       scopeBar +
       threeWayLegendBar +
       commentFoldBanner +
-      `<div>${before}<div class="diff-text ${modeCls}">${renderThreeWayInlineHtml(h.threeWayDiff!, {
+      `<div>${before}<div class="diff-text ${modeCls}">${renderThreeWayInlineHtml(activeThreeWay!.segments, {
         hunkId: h.hunkId,
         mode: typoMode,
         allowFold: true,
@@ -4873,7 +4883,11 @@ function renderFullManuscriptViewInner(doc: ReviewDocument): string {
     })
     .join('')
 
-  const aligned = alignFullManuscriptParagraphs(data.leftText, data.rightText)
+  const aligned = alignFullManuscriptParagraphs(
+    data.leftText,
+    data.rightText,
+    data.isLiveCloud ? data.baseText : undefined
+  )
   const diffRowsCount = aligned.filter((r) => r.changed).length
   const cloudUntouchedCount = doc.hunks.filter(
     (h) => h.file === data.file && h.liveDirection === 'cloud-to-local'
@@ -4881,6 +4895,17 @@ function renderFullManuscriptViewInner(doc: ReviewDocument): string {
 
   const modeCls = typoMode === 'prose' ? 'prose-mode' : 'code-mode'
   const fileHunks = doc.hunks.filter((h) => h.file === data.file)
+
+  const scoreOverlappingHunk = (h: ReviewHunk): number => {
+    const hasSubstance = h.oldText.trim().length > 0 || h.newText.trim().length > 0
+    const dirBonus =
+      h.liveDirection === 'bidirectional-conflict'
+        ? 100_000
+        : h.liveDirection === 'cloud-to-local'
+          ? 50_000
+          : 10_000
+    return (hasSubstance ? 1_000_000 : 0) + dirBonus + h.oldText.length + h.newText.length
+  }
 
   const rowsHtml = aligned
     .map((row) => {
@@ -4902,31 +4927,54 @@ function renderFullManuscriptViewInner(doc: ReviewDocument): string {
           Date.now() - e.timestamp < 10 * 60 * 1000
       )
 
-      const matchedHunk = row.changed
-        ? fileHunks.find((h) => {
-            const hEnd = h.newStart + Math.max(1, h.newLines) - 1
-            const oEnd = h.oldStart + Math.max(1, h.oldLines) - 1
-            return (
-              (h.newStart <= row.rightEndLine + 1 && hEnd >= row.rightStartLine - 1) ||
-              (h.oldStart <= row.leftEndLine + 1 && oEnd >= row.leftStartLine - 1)
-            )
+      const strictOverlaps = row.changed
+        ? fileHunks.filter((h) => {
+            const oOverlap =
+              h.oldLines > 0
+                ? h.oldStart <= row.leftEndLine && h.oldStart + h.oldLines - 1 >= row.leftStartLine
+                : h.oldStart >= row.leftStartLine && h.oldStart <= row.leftEndLine
+            const nOverlap =
+              h.newLines > 0
+                ? h.newStart <= row.rightEndLine && h.newStart + h.newLines - 1 >= row.rightStartLine
+                : h.newStart >= row.rightStartLine && h.newStart <= row.rightEndLine
+            return oOverlap || nOverlap
           })
-        : undefined
+        : []
+      const overlappingHunks =
+        strictOverlaps.length > 0
+          ? [...strictOverlaps].sort((a, b) => scoreOverlappingHunk(b) - scoreOverlappingHunk(a))
+          : row.changed
+            ? fileHunks
+                .filter((h) => {
+                  const hEnd = h.newStart + Math.max(1, h.newLines) - 1
+                  const oEnd = h.oldStart + Math.max(1, h.oldLines) - 1
+                  return (
+                    (h.newStart <= row.rightEndLine + 1 && hEnd >= row.rightStartLine - 1) ||
+                    (h.oldStart <= row.leftEndLine + 1 && oEnd >= row.leftStartLine - 1)
+                  )
+                })
+                .sort((a, b) => scoreOverlappingHunk(b) - scoreOverlappingHunk(a))
+            : []
+      const matchedHunk = overlappingHunks[0]
 
       if (
         actorFilter !== 'all' &&
         row.changed &&
-        matchedHunk &&
-        matchedHunk.actorKind !== actorFilter
+        overlappingHunks.length > 0 &&
+        !overlappingHunks.some((h) => h.actorKind === actorFilter)
       ) {
         return ''
       }
 
       let leftSource = row.leftText
       let rightSource = row.rightText
+      let baseSource = row.baseText
       if (hideComments) {
         leftSource = foldLatexCommentLines(leftSource).visibleText
         rightSource = foldLatexCommentLines(rightSource).visibleText
+        if (baseSource !== undefined) {
+          baseSource = foldLatexCommentLines(baseSource).visibleText
+        }
         if (!leftSource.trim() && !rightSource.trim() && collabsHere.length === 0) {
           return ''
         }
@@ -4962,14 +5010,11 @@ function renderFullManuscriptViewInner(doc: ReviewDocument): string {
                 )
                 .join('')}</div>`
             : ''
+        // In Live Cloud mode, EVERY changed row uses direct 3-way diff (`baseSource` vs `leftSource` vs `rightSource`)
+        // in both Prose and Code modes, never misclassifying online collaborator additions as red deletions!
         let rowThreeWay =
-          !hideComments &&
-          matchedHunk?.liveDirection === 'bidirectional-conflict' &&
-          matchedHunk.baseText !== undefined &&
-          matchedHunk.oldText === leftSource &&
-          matchedHunk.newText === rightSource
-            ? matchedHunk.threeWayDiff ??
-              computeThreeWayDiff(matchedHunk.baseText, leftSource, rightSource).segments
+          baseSource !== undefined
+            ? computeThreeWayDiff(baseSource, leftSource, rightSource).segments
             : null
         if (
           !rowThreeWay &&
@@ -4983,6 +5028,7 @@ function renderFullManuscriptViewInner(doc: ReviewDocument): string {
             const leadEq = leftSource.slice(0, idxL)
             const tailEq = leftSource.slice(idxL + matchedHunk.oldText.length)
             if (
+              rightSource.slice(idxR) &&
               rightSource.slice(0, idxR) === leadEq &&
               rightSource.slice(idxR + matchedHunk.newText.length) === tailEq
             ) {
