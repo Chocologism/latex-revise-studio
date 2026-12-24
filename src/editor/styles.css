@@ -3955,29 +3955,39 @@ html.light .dir-pill.cloud-to-local {
 
 /* Cloud-to-local purple diff semantics:
    - Inline mode diffs Local(old) -> Cloud(new), so .tok-add is the collaborator's cloud addition (purple!)
-   - Split & Full Dual-Column diff Cloud(left/old) -> Local(right/new), so left .tok-del is the collaborator's cloud addition (purple, NO strikethrough!) and right .tok-add is the older local text */
-.hunk-card.dir-cloud-to-local .tok-add,
+     and .tok-del is the older local baseline text awaiting sync (unified grey strikethrough!)
+   - Split & Full Dual-Column diff Cloud(left/old) -> Local(right/new), so left .tok-del is the collaborator's cloud addition (purple, NO strikethrough!)
+     and right .tok-add is the older local baseline text awaiting sync (unified grey strikethrough, NO purple underline!) */
+.hunk-card.dir-cloud-to-local :not(.split-col) > .diff-text .tok-add,
 .hunk-card.dir-cloud-to-local .split-col:first-child .tok-del,
 .full-ms-row.dir-cloud-to-local .full-ms-cell.left .tok-del {
-  color: color-mix(in srgb, #a78bfa 78%, var(--fg));
-  background: rgba(139, 92, 246, 0.22);
+  color: color-mix(in srgb, #c4b5fd 86%, var(--fg));
+  background: rgba(139, 92, 246, 0.24);
   text-decoration: none;
-  border-bottom: 1.5px solid rgba(139, 92, 246, 0.72);
+  border-bottom: 1.5px solid rgba(139, 92, 246, 0.78);
   border-radius: 3px;
   padding: 0 2px;
 }
 
-.hunk-card.dir-cloud-to-local .tok-add .katex,
+.hunk-card.dir-cloud-to-local :not(.split-col) > .diff-text .tok-add .katex,
 .hunk-card.dir-cloud-to-local .split-col:first-child .tok-del .katex,
 .full-ms-row.dir-cloud-to-local .full-ms-cell.left .tok-del .katex {
-  color: color-mix(in srgb, #a78bfa 82%, var(--fg));
+  color: color-mix(in srgb, #c4b5fd 86%, var(--fg));
 }
 
+.hunk-card.dir-cloud-to-local :not(.split-col) > .diff-text .tok-del,
+.hunk-card.dir-cloud-to-local :not(.split-col) > .diff-text .tok-del .katex,
 .hunk-card.dir-cloud-to-local .split-col:last-child .tok-add,
-.full-ms-row.dir-cloud-to-local .full-ms-cell.right .tok-add {
-  color: var(--fg-3);
-  background: color-mix(in srgb, var(--fg-3) 14%, transparent);
-  text-decoration: line-through;
+.hunk-card.dir-cloud-to-local .split-col:last-child .tok-add .katex,
+.full-ms-row.dir-cloud-to-local .full-ms-cell.right .tok-add,
+.full-ms-row.dir-cloud-to-local .full-ms-cell.right .tok-add .katex {
+  color: var(--fg-3) !important;
+  background: color-mix(in srgb, var(--fg-3) 14%, transparent) !important;
+  text-decoration: line-through !important;
+  text-decoration-color: color-mix(in srgb, var(--fg-3) 88%, transparent) !important;
+  border-bottom: none !important;
+  border-radius: 2px;
+  padding: 0 2px;
 }
 
 .tok-cloud-synced {
@@ -4166,9 +4176,14 @@ html.light .dir-pill.cloud-to-local {
   color: color-mix(in srgb, #34d399 85%, var(--fg));
 }
 
+.tw-leg-item.stale {
+  background: color-mix(in srgb, var(--fg-3) 16%, transparent);
+  color: var(--fg-2);
+}
+
 /* 3-Way segment visual semantics:
    1. .tw-cloud-new: online collaborator added/edited while local untouched -> PURPLE (no red strikethrough!)
-   2. .tw-base-stale: local still holds older baseline words that cloud updated -> muted gray dotted (no green!)
+   2. .tw-base-stale: local still holds older baseline words that cloud updated -> unified muted gray strikethrough (no green, no purple underline!)
    3. .tw-conflict-cloud / .tw-conflict-local: both edited same baseline phrase -> amber border + purple vs green */
 .tw-cloud-new .tok-del,
 .tw-cloud-new .tok-del .katex {
@@ -4183,11 +4198,12 @@ html.light .dir-pill.cloud-to-local {
 .tw-base-stale .tok-del,
 .tw-base-stale .tok-del .katex {
   color: var(--fg-3) !important;
-  background: color-mix(in srgb, var(--fg-3) 12%, transparent) !important;
-  text-decoration: none !important;
-  border-bottom: 1px dotted var(--fg-3);
+  background: color-mix(in srgb, var(--fg-3) 14%, transparent) !important;
+  text-decoration: line-through !important;
+  text-decoration-color: color-mix(in srgb, var(--fg-3) 88%, transparent) !important;
+  border-bottom: none !important;
   border-radius: 2px;
-  padding: 0 1px;
+  padding: 0 2px;
 }
 
 .tw-conflict-cloud {

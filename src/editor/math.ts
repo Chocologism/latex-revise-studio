@@ -1023,6 +1023,19 @@ export function renderThreeWayInlineHtml(
     }
 
     if (seg.kind === 'cloud-edit') {
+      if (seg.baseText) {
+        const staleHtml = renderDiffSideHtml([{ kind: 'del', text: seg.baseText }], 'old', opts.mode, {
+          oldText: seg.baseText,
+          marks: [],
+          preserveEdgeWhitespace: true,
+          allowEmpty: true
+        })
+        if (staleHtml) {
+          parts.push(
+            `<span class="tw-base-stale" title="原稿旧文（本地未改此处，同步后将替换为紫色云端新内容）">${staleHtml}</span>`
+          )
+        }
+      }
       const cloudHtml = seg.cloudText
         ? renderDiffSideHtml([{ kind: 'del', text: seg.cloudText }], 'old', opts.mode, {
             oldText: seg.cloudText,

@@ -2163,10 +2163,11 @@ function renderDiffHtml(h: ReviewHunk): string {
     ? `<div class="three-way-legend">` +
       `<span class="tw-leg-title">🔍 ${L('三方基线智能识别：', '3-Way Provenance:')}</span>` +
       (twStats && twStats.cloudOnlyCount > 0
-        ? `<span class="tw-leg-item cloud">🟣 ${L(`云端后来新写/修改 ${twStats.cloudOnlyCount} 处（本地未删改）`, `Cloud new/edited (${twStats.cloudOnlyCount})`)}</span>`
+        ? `<span class="tw-leg-item cloud">🟣 ${L(`云端后来新写/修改 ${twStats.cloudOnlyCount} 处`, `Cloud new/edited (${twStats.cloudOnlyCount})`)}</span>` +
+          `<span class="tw-leg-item stale"><s>${L('旧原稿待同步', 'Stale base')}</s></span>`
         : '') +
       (twStats && twStats.localOnlyCount > 0
-        ? `<span class="tw-leg-item local">🟢 ${L(`本地早先修改 ${twStats.localOnlyCount} 处`, `Local edits (${twStats.localOnlyCount})`)}</span>`
+        ? `<span class="tw-leg-item local">🟢 ${L(`本地修改 ${twStats.localOnlyCount} 处`, `Local edits (${twStats.localOnlyCount})`)}</span>`
         : '') +
       (twStats && twStats.trueConflictCount > 0
         ? `<span class="tw-leg-item conflict">⚡ ${L(`同处双向修改 ${twStats.trueConflictCount} 处（悬停看原稿）`, `Overlapping (${twStats.trueConflictCount})`)}</span>`
@@ -5039,10 +5040,17 @@ function renderFullManuscriptViewInner(doc: ReviewDocument): string {
     `<div class="full-ms-col-headers">` +
     `<div class="full-col-title left"><span>${escapeHtml(data.leftTitle)}</span>` +
     (fileCollabs.length > 0
-      ? `<span class="full-col-sub">${escapeHtml(L(`${fileCollabs.length} 人正在此文件在线`, `${fileCollabs.length} online here`))}</span>`
+      ? `<span class="full-col-sub">${escapeHtml(L(`${fileCollabs.length} 人在线`, `${fileCollabs.length} online`))}</span>`
+      : '') +
+    (data.isLiveCloud
+      ? `<span class="full-col-sub">${L('🟣 云端新改 · 🔴 本地删改前原稿', '🟣 Cloud new · 🔴 Replaced by local')}</span>`
       : '') +
     `</div>` +
-    `<div class="full-col-title right"><span>${escapeHtml(data.rightTitle)}</span></div>` +
+    `<div class="full-col-title right"><span>${escapeHtml(data.rightTitle)}</span>` +
+    (data.isLiveCloud
+      ? `<span class="full-col-sub">${L('🟢 本地新改 · ', '🟢 Local edit · ')}<s>${L('灰色删除线=旧原稿待同步', 'Grey strike = stale base')}</s></span>`
+      : '') +
+    `</div>` +
     `</div>` +
     `<div class="full-ms-grid">${rowsHtml || `<div class="empty-state"><p>${L('当前筛选条件下没有差异段落', 'No differing paragraphs match current filter')}</p></div>`}</div>` +
     `</section>`
