@@ -10,6 +10,7 @@ set -euo pipefail
 REPO=""
 BASE_COMMIT=""
 BASE_OVERLAY=""
+TARGET_OVERLAY=""
 MAIN_TEX="main.tex"
 OUT_DIR=""
 TAG="R1.1"
@@ -20,6 +21,7 @@ while [[ $# -gt 0 ]]; do
     --repo) REPO="$2"; shift 2 ;;
     --base) BASE_COMMIT="$2"; shift 2 ;;
     --base-overlay) BASE_OVERLAY="$2"; shift 2 ;;
+    --target-overlay) TARGET_OVERLAY="$2"; shift 2 ;;
     --main) MAIN_TEX="$2"; shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
     --tag) TAG="$2"; shift 2 ;;
@@ -150,6 +152,13 @@ else
   fi
   # Copy current TeX working directory so relative \input, figures, .bib, and .cls resolve during diff compile
   rsync -a --exclude='.git' "$TEX_WORK_DIR/" "$DIFF_WORK/"
+  if [[ -n "$TARGET_OVERLAY" && -d "$TARGET_OVERLAY" ]]; then
+    if [[ "$TEX_SUBDIR" != "." && -d "$TARGET_OVERLAY/$TEX_SUBDIR" ]]; then
+      rsync -a "$TARGET_OVERLAY/$TEX_SUBDIR/" "$DIFF_WORK/"
+    elif [[ "$TEX_SUBDIR" == "." ]]; then
+      rsync -a "$TARGET_OVERLAY/" "$DIFF_WORK/"
+    fi
+  fi
 
   OLD_MAIN_PATH="$OLD_REPO/$MAIN_TEX"
   if [[ -f "$OLD_MAIN_PATH" ]]; then

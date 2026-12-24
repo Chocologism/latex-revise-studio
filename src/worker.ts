@@ -73,6 +73,7 @@ import {
 import { LiveCollabManager } from './lib/live-collab-manager'
 import {
   buildLiveThreeWayHunks,
+  buildThreeWayLatexDiffTarget,
   readAllCloudDocSnapshots,
   readSyncedAnchorText,
   reconcileThreeWayDocument,
@@ -3383,14 +3384,37 @@ export default function activate(orca: OrcaWorkerApi): void {
         : doc.baseCommit
 
     let overlayDir: string | null = null
+    let targetOverlayDir: string | null = null
     if (doc.isLiveCloudBaseline && cloudDocsForPdf && cloudDocsForPdf.size > 0) {
       overlayDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-cloud-diff-base-'))
+      targetOverlayDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lrs-cloud-diff-target-'))
       for (const [relFile, cDoc] of cloudDocsForPdf.entries()) {
         const cleanRel = relFile.replace(/^\/+/, '')
         if (!cleanRel || cleanRel.includes('..')) continue
         const dest = path.join(overlayDir, cleanRel)
         fs.mkdirSync(path.dirname(dest), { recursive: true })
         fs.writeFileSync(dest, cDoc.text, 'utf8')
+
+        const absLocal = path.join(doc.worktreePath, cleanRel)
+        if (fs.existsSync(absLocal) && /\.(?:tex|bib)$/i.test(cleanRel)) {
+          const localText = fs.readFileSync(absLocal, 'utf8')
+          const baseText = await ensureSyncedAnchorForFile({
+            repoRoot: repoRootForPdf,
+            gitCwd: doc.worktreePath,
+            baseCommit: doc.baseCommit,
+            relFile: cleanRel,
+            cloudText: cDoc.text,
+            localText
+          })
+          const targetText = buildThreeWayLatexDiffTarget({
+            baseText,
+            cloudText: cDoc.text,
+            localText
+          })
+          const tDest = path.join(targetOverlayDir, cleanRel)
+          fs.mkdirSync(path.dirname(tDest), { recursive: true })
+          fs.writeFileSync(tDest, targetText, 'utf8')
+        }
       }
     }
 
@@ -3402,6 +3426,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         '--base',
         archiveBaseForDiff,
         ...(overlayDir ? ['--base-overlay', overlayDir] : []),
+        ...(targetOverlayDir ? ['--target-overlay', targetOverlayDir] : []),
         '--main',
         doc.mainTex,
         '--out',
@@ -3483,6 +3508,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     } finally {
       if (overlayDir) {
         fs.rmSync(overlayDir, { recursive: true, force: true })
+      }
+      if (targetOverlayDir) {
+        fs.rmSync(targetOverlayDir, { recursive: true, force: true })
       }
     }
   }

@@ -8,6 +8,7 @@ import {
   parseChangelogMarkdown,
   parseUnifiedDiff
 } from './diff-engine'
+import { buildThreeWayLatexDiffTarget } from './live-three-way'
 
 const SAMPLE_DIFF = `diff --git a/source/main.tex b/source/main.tex
 index 1111111..2222222 100644
@@ -263,4 +264,47 @@ test('applyHunkPatchesToText cleanly deletes whole-line blocks without leaving a
   ])
   assert.deepEqual(patched.applied, ['H03'])
   assert.equal(patched.nextContent, ['    % comment above', '', '    Finding the system...'].join('\n'))
+})
+
+test('buildThreeWayLatexDiffTarget preserves unabsorbed online collaborator additions so Diff PDF never marks them as red deletions', () => {
+  const baseDoc = [
+    '\\abstract{Matter distributions on sub-galactic scales test competing dark matter models.}',
+    '',
+    '\\section*{Main}',
+    'Observations have established dark matter (DM), yet its nature is unknown.',
+    '',
+    'Finding the lens indicates dwarf lenses are common. Future surveys will test dark matter models.'
+  ].join('\n')
+
+  const cloudDoc = [
+    '\\abstract{The nature of dark matter represents a fundamental open question. Matter distributions on sub-galactic scales test competing dark matter models.}',
+    '',
+    '\\section*{Main}',
+    'Observations have established dark matter (DM), yet its nature is unknown.',
+    '',
+    'As noted above, the discovery was serendipitous. Future surveys will test dark matter models.'
+  ].join('\n')
+
+  const localDoc = [
+    '\\abstract{Matter distributions on sub-galactic scales test competing dark matter models.}',
+    '',
+    '\\section*{Main}',
+    'Observations have established dark matter, yet its nature is unknown.',
+    '',
+    'Finding the lens indicates dwarf lenses are common. Future surveys will test DM models.'
+  ].join('\n')
+
+  const diffTarget = buildThreeWayLatexDiffTarget({
+    baseText: baseDoc,
+    cloudText: cloudDoc,
+    localText: localDoc
+  })
+
+  // 1. Collaborator's new opening sentence in \abstract MUST be preserved (zero false red deletion in latexdiff!)
+  assert.ok(diffTarget.includes('The nature of dark matter represents a fundamental open question.'))
+  // 2. Collaborator's rewrite inside co-edited paragraph MUST also be preserved
+  assert.ok(diffTarget.includes('As noted above, the discovery was serendipitous.'))
+  // 3. Genuine local edits (`(DM)` removed in Main, `dark matter` -> `DM` in Discussion) MUST remain so latexdiff marks them!
+  assert.ok(diffTarget.includes('Observations have established dark matter, yet its nature is unknown.'))
+  assert.ok(diffTarget.includes('Future surveys will test DM models.'))
 })

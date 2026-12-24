@@ -2,7 +2,7 @@ import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { LiveDirectionKind } from '../types'
-import { hashText, type RawDiffHunk } from './diff-engine'
+import { hashText, mergeNonConflictingCloudIntoLocal, type RawDiffHunk } from './diff-engine'
 import { getRepoLiveAnchorDir, getRepoLiveSnapshotDir } from './storage-paths'
 
 const STRUCTURAL_BOUNDARY_RE =
@@ -391,6 +391,42 @@ export function reconcileThreeWayDocument(opts: {
 
 function stripTrailingNewline(s: string): string {
   return s.endsWith('\n') ? s.slice(0, -1) : s
+}
+
+/**
+ * Synthesize a 3-way-aware target document for `latexdiff(cloudText, targetText)` in Live Cloud mode:
+ * - Unabsorbed online collaborator additions/edits (`cloud-to-local` paragraphs AND non-conflicting
+ *   `cloud-edit` sentences inside `bidirectional-conflict` paragraphs) are preserved as `cloudText`
+ *   so `Diff PDF` NEVER falsely marks collaborator additions as red strikethrough deletions (`\DIFdel`).
+ * - Genuine local additions, deletions, and true overlapping edits remain intact so `Diff PDF`
+ *   highlights ONLY what the local working draft actually changes relative to the Live Cloud manuscript.
+ */
+export function buildThreeWayLatexDiffTarget(opts: {
+  baseText: string
+  cloudText: string
+  localText: string
+}): string {
+  const normBase = opts.baseText.replace(/\r\n/g, '\n')
+  const normCloud = opts.cloudText.replace(/\r\n/g, '\n')
+  const normLocal = opts.localText.replace(/\r\n/g, '\n')
+  const reconciled = reconcileThreeWayDocument({
+    baseText: normBase,
+    cloudText: normCloud,
+    localText: normLocal,
+    autoAbsorbUntouched: false
+  })
+  const parts: string[] = []
+  for (const reg of reconciled.regions) {
+    if (reg.direction === 'synced' || reg.direction === 'cloud-to-local') {
+      parts.push(reg.cloudText)
+    } else if (reg.direction === 'local-to-cloud') {
+      parts.push(reg.localText)
+    } else {
+      const merged = mergeNonConflictingCloudIntoLocal(reg.baseText, reg.cloudText, reg.localText)
+      parts.push(merged.nextLocalText)
+    }
+  }
+  return parts.join('')
 }
 
 /**
