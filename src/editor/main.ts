@@ -582,7 +582,9 @@ function getLatestJobForHunk(h: ReviewHunk): RefinementJob | undefined {
     const byId = jobs.find((j) => j.jobId === h.latestJobId)
     if (byId) return byId
   }
-  const curHash = hashText(h.status === 'reverted' ? h.oldText : h.newText)
+  const curText = h.status === 'reverted' ? h.oldText : h.newText
+  if (curText.trim().length === 0) return undefined
+  const curHash = hashText(curText)
   return jobs.find(
     (j) => j.hunkId === h.hunkId && (!j.baseTextHash || j.baseTextHash === curHash)
   )
@@ -2286,6 +2288,13 @@ function renderDiffHtml(h: ReviewHunk): string {
       `</div>`
     : ''
 
+  const isBlankLineCountDiff =
+    scope === 'full' &&
+    !hasThreeWay &&
+    h.oldText.trim() === '' &&
+    h.newText.trim() === '' &&
+    h.oldLines !== h.newLines
+
   if (diffMode === 'split') {
     const endLine = h.newStart + Math.max(1, h.newLines) - 1
     const marks =
@@ -2300,17 +2309,29 @@ function renderDiffHtml(h: ReviewHunk): string {
     const rightAction = editing
       ? `<span class="split-editing-badge">${saving ? '保存中…' : '编辑中'}</span>`
       : `<button class="split-edit-btn" data-action="start-inline-edit" data-hunk="${id}" title="直接编辑这段修订稿（双击右侧或按 E）">${icon('pencil', 12)}<span>编辑</span></button>`
-    const rightRendered = hasThreeWay
-      ? renderThreeWaySideHtml(activeThreeWay!.segments, 'local', typoMode)
-      : renderDiffSideHtml(activeDiff, 'new', typoMode)
-    const leftRendered = hasThreeWay
-      ? renderThreeWaySideHtml(activeThreeWay!.segments, 'cloud', typoMode, { cursors: cardSideCursors })
-      : renderDiffSideHtml(
-          activeDiff,
-          'old',
-          typoMode,
-          hideComments ? undefined : { oldText: activeLeftText, marks, cursors: cardSideCursors }
-        )
+    const rightRendered = isBlankLineCountDiff
+      ? `<span class="tok-eq">${
+          h.newLines === 0
+            ? L('（无空行 · 紧接上一行）', '(0 blank lines)')
+            : L(`↵ ${h.newLines} 行空行（仅空行差异，不影响编译）`, `↵ ${h.newLines} blank line(s)`)
+        }</span>`
+      : hasThreeWay
+        ? renderThreeWaySideHtml(activeThreeWay!.segments, 'local', typoMode)
+        : renderDiffSideHtml(activeDiff, 'new', typoMode)
+    const leftRendered = isBlankLineCountDiff
+      ? `<span class="tok-eq">${
+          h.oldLines === 0
+            ? L('（已删去此处空行 · 紧接上一行）', '(0 blank lines — blank line removed)')
+            : L(`↵ ${h.oldLines} 行空行`, `↵ ${h.oldLines} blank line(s)`)
+        }</span>`
+      : hasThreeWay
+        ? renderThreeWaySideHtml(activeThreeWay!.segments, 'cloud', typoMode, { cursors: cardSideCursors })
+        : renderDiffSideHtml(
+            activeDiff,
+            'old',
+            typoMode,
+            hideComments ? undefined : { oldText: activeLeftText, marks, cursors: cardSideCursors }
+          )
     const rightBody = editing
       ? `<div class="inline-edit-wrap">` +
         `<textarea class="inline-edit-area" data-inline-edit="${id}" spellcheck="false" aria-label="直接编辑 ${id} 修订稿"${saving ? ' disabled' : ''}>${escapeHtml(draft)}</textarea>` +
@@ -2359,6 +2380,17 @@ function renderDiffHtml(h: ReviewHunk): string {
   const showCtx = typoMode === 'code'
   const before = showCtx && h.contextBefore.trim() ? `<div class="diff-context before">${escapeHtml(h.contextBefore.trim())}</div>` : ''
   const after = showCtx && h.contextAfter.trim() ? `<div class="diff-context after">${escapeHtml(h.contextAfter.trim())}</div>` : ''
+  if (isBlankLineCountDiff) {
+    const leftName = currentDoc?.isLiveCloudBaseline ? L('云端', 'Cloud') : L('原稿', 'Base')
+    return (
+      scopeBar +
+      commentFoldBanner +
+      `<div>${before}<div class="diff-text ${modeCls}"><span class="tok-eq">${L(
+        `↵ 仅空行数量差异：${leftName} ${h.oldLines} 行空行 ↔ 本地工作稿 ${h.newLines} 行空行（对 LaTeX 编译排版无影响）`,
+        `↵ Blank-line count diff only: ${leftName} ${h.oldLines} line(s) ↔ Draft ${h.newLines} line(s)`
+      )}</span></div>${after}</div>`
+    )
+  }
   if (hasThreeWay) {
     return (
       scopeBar +

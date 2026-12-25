@@ -17,6 +17,7 @@ import {
   mergeParsedChangelogs,
   naturalCompareNames,
   parseChangelogMarkdown,
+  computeHunkStateKey,
   type HunkPatch,
   type ParsedChangelog,
   type RawDiffHunk
@@ -411,8 +412,8 @@ function getReviewFilePath(
   return getSessionFilePath(repoRoot, branch, { isReadOnly: opts?.isReadOnly })
 }
 
-function hunkLedgerKey(file: string, newText: string): string {
-  return `${file}::${newText}`
+function hunkLedgerKey(file: string, newText: string, oldText = '', contextBefore = ''): string {
+  return computeHunkStateKey(file, newText, oldText, contextBefore)
 }
 
 function hasNonDefaultHunkState(h: ReviewHunk): boolean {
@@ -442,9 +443,19 @@ function hasNonDefaultImageState(img: ReviewImageChange): boolean {
  * accepted decisions, acceptedText snapshots, AI notes, or Bot chat bindings.
  */
 function syncDocDecisionLedger(doc: ReviewDocument): void {
-  const hunkLedger: Record<string, SavedHunkState> = { ...(doc.savedHunkStates ?? {}) }
+  const hunkLedger: Record<string, SavedHunkState> = {}
+  for (const [k, saved] of Object.entries(doc.savedHunkStates ?? {})) {
+    // Migrate legacy ambiguous `${file}::` keys for empty `newText` into disambiguated keys
+    if (saved.newText.trim().length === 0 && k === `${saved.file}::`) {
+      if (!saved.oldText && !saved.contextBefore) continue
+      const migratedKey = hunkLedgerKey(saved.file, saved.newText, saved.oldText ?? '', saved.contextBefore ?? '')
+      hunkLedger[migratedKey] = saved
+    } else {
+      hunkLedger[k] = saved
+    }
+  }
   for (const h of doc.hunks ?? []) {
-    const key = hunkLedgerKey(h.file, h.newText)
+    const key = hunkLedgerKey(h.file, h.newText, h.oldText, h.contextBefore)
     // Incoming unabsorbed cloud-to-local hunks are never locally "accepted"; do not poison the ledger for `newText`
     const safeStatus: HunkStatus = h.liveDirection === 'cloud-to-local' ? 'pending' : h.status
     if (hasNonDefaultHunkState({ ...h, status: safeStatus }) || key in hunkLedger) {
@@ -955,7 +966,7 @@ async function buildReviewDocument(
 
     // 2. Overlay current view's hunks/images (positional hunkId/imageId keys ONLY when baseCommit is identical)
     for (const h of existing.doc.hunks) {
-      prevHunkMap.set(hunkLedgerKey(h.file, h.newText), h)
+      prevHunkMap.set(hunkLedgerKey(h.file, h.newText, h.oldText, h.contextBefore), h)
       if (sameBaseAsPrev) prevHunkMap.set(h.hunkId, h)
     }
     for (const img of existing.doc.imageChanges ?? []) {
@@ -1196,8 +1207,20 @@ async function buildReviewDocument(
       h.acceptedCommit = undefined
       // Strip local `git log -L` commit provenance from pure incoming cloud edits so old local sync commits aren't misattributed
       h.feedbackItems = h.feedbackItems.filter((f) => f.origin !== 'git-commit')
+      // Clean up any legacy empty-string baseTextHash (`811c9dc59e3779b1`) proposal misattached from an unrelated deletion hunk
+      if (
+        h.oldText.trim() === '' &&
+        h.newText.trim() === '' &&
+        h.latestProposal?.hunkId &&
+        h.latestProposal.hunkId !== h.hunkId
+      ) {
+        h.latestProposal = undefined
+        h.latestJobId = undefined
+        h.botChatId = undefined
+        h.botChatBotId = undefined
+      }
     } else if (useLiveCloudBaseline && (h.status === 'accepted' || h.status === 'reverted')) {
-      const prevEntry = prevHunkMap.get(hunkLedgerKey(h.file, h.newText))
+      const prevEntry = prevHunkMap.get(hunkLedgerKey(h.file, h.newText, h.oldText, h.contextBefore))
       const cloudChangedSinceAccept =
         !prevEntry?.oldText ||
         prevEntry.oldText !== h.oldText ||
@@ -1848,8 +1871,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   const syncJobIntoReviewDoc = (job: RefinementJob): ReviewDocument | null => {
     const existing = readExistingReviewFile(job.worktreePath)
     if (!existing) return null
+    const emptyTextHash = hashText('')
+    const exactIdMatch = existing.doc.hunks.find(
+      (h) =>
+        h.hunkId === job.hunkId &&
+        (!job.file || h.file === job.file) &&
+        (!job.baseTextHash ||
+          hashText(h.status === 'reverted' ? h.oldText : h.newText) === job.baseTextHash)
+    )
     const hunk =
-      (job.baseTextHash
+      exactIdMatch ??
+      (job.baseTextHash && job.baseTextHash !== emptyTextHash
         ? existing.doc.hunks.find(
             (h) =>
               h.file === job.file &&
@@ -5246,18 +5278,55 @@ export default function activate(orca: OrcaWorkerApi): void {
           absorbedCount = 1
         } else {
           const curLocal = fs.readFileSync(absLocal, 'utf8')
-          const patched = applyHunkPatchesToText(curLocal, [
-            {
-              hunkId: hunk.hunkId,
-              expectedText: hunk.newText,
-              replacementText: hunk.oldText,
-              hintLine: hunk.newStart,
-              contextBefore: hunk.contextBefore,
-              contextAfter: hunk.contextAfter,
-              allowAnchoredFallback: true
+          const isBlankLineCountOnly =
+            hunk.oldText === hunk.newText &&
+            hunk.oldText.trim() === '' &&
+            hunk.oldLines !== hunk.newLines
+          const patched = isBlankLineCountOnly
+            ? { applied: [] as string[], skipped: [], nextContent: curLocal }
+            : applyHunkPatchesToText(curLocal, [
+                {
+                  hunkId: hunk.hunkId,
+                  expectedText: hunk.newText,
+                  replacementText: hunk.oldText,
+                  hintLine: hunk.newStart,
+                  contextBefore: hunk.contextBefore,
+                  contextAfter: hunk.contextAfter,
+                  allowAnchoredFallback: true
+                }
+              ])
+          if (isBlankLineCountOnly) {
+            const eol = curLocal.includes('\r\n') ? '\r\n' : '\n'
+            const lines = curLocal.split(/\r?\n/)
+            const startIdx = Math.max(0, hunk.newStart - 1)
+            const slice = lines.slice(startIdx, startIdx + hunk.newLines)
+            const sliceAllBlank = slice.length === hunk.newLines && slice.every((l) => l.trim() === '')
+            if (sliceAllBlank) {
+              const replacementLines = Array.from({ length: hunk.oldLines }, () => '')
+              lines.splice(startIdx, hunk.newLines, ...replacementLines)
+              const nextLocal = lines.join(eol)
+              fs.writeFileSync(absLocal, nextLocal, 'utf8')
+              const baseText = await ensureSyncedAnchorForFile({
+                repoRoot,
+                gitCwd: existing.doc.worktreePath,
+                baseCommit: existing.doc.baseCommit,
+                relFile: hunk.file,
+                cloudText: cDoc.text,
+                localText: nextLocal
+              })
+              const rec = reconcileThreeWayDocument({
+                baseText,
+                cloudText: cDoc.text,
+                localText: nextLocal,
+                autoAbsorbUntouched: false
+              })
+              writeSyncedAnchorText(repoRoot, hunk.file, rec.nextBaseText)
+              absorbedCount = 1
             }
-          ])
-          if (patched.applied.length > 0) {
+          }
+          if (absorbedCount > 0) {
+            // Blank-line count diff absorbed surgically above
+          } else if (patched.applied.length > 0) {
             fs.writeFileSync(absLocal, patched.nextContent, 'utf8')
             const baseText = await ensureSyncedAnchorForFile({
               repoRoot,

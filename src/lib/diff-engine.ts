@@ -1713,6 +1713,19 @@ function hasMeaningfulContext(ctx?: string): boolean {
  *    with >= 16 chars plus line proximity) — NEVER blindly by positional `hunkId` and NEVER on
  *    blank-line / whitespace-only context like `"\n"`.
  */
+export function computeHunkStateKey(
+  file: string,
+  newText: string,
+  oldText = '',
+  contextBefore = ''
+): string {
+  if (newText.trim().length > 0) {
+    return `${file}::${newText}`
+  }
+  const ctxTail = contextBefore.trim().slice(-80)
+  return `${file}::EMPTY::${oldText}::CTX::${ctxTail}`
+}
+
 function matchPreviousHunks(
   rawHunks: RawDiffHunk[],
   previousHunks: Map<string, ReviewHunk> | undefined,
@@ -1735,11 +1748,22 @@ function matchPreviousHunks(
 
   const claimed = new Set<ReviewHunk>()
 
-  // Pass 1: Exact content match (`file` + `newText`), claiming each previous hunk at most once
+  // Pass 1: Exact content match (`file` + `newText`, disambiguated by `oldText`+`contextBefore` when `newText` is empty)
   for (let i = 0; i < rawHunks.length; i += 1) {
     const raw = rawHunks[i]
-    const direct = previousHunks.get(`${raw.file}::${raw.newText}`)
-    if (direct && !claimed.has(direct) && direct.file === raw.file && direct.newText === raw.newText) {
+    const rawEmpty = raw.newText.trim().length === 0
+    const stateKey = computeHunkStateKey(raw.file, raw.newText, raw.oldText, raw.contextBefore)
+    const direct =
+      previousHunks.get(stateKey) ?? (!rawEmpty ? previousHunks.get(`${raw.file}::${raw.newText}`) : undefined)
+    if (
+      direct &&
+      !claimed.has(direct) &&
+      direct.file === raw.file &&
+      direct.newText === raw.newText &&
+      (!rawEmpty ||
+        (direct.oldText === raw.oldText &&
+          (raw.oldText.trim().length > 0 || direct.contextBefore.trim() === raw.contextBefore.trim())))
+    ) {
       matched[i] = direct
       claimed.add(direct)
       continue
@@ -1749,6 +1773,10 @@ function matchPreviousHunks(
     for (const cand of uniquePrevs) {
       if (claimed.has(cand)) continue
       if (cand.file !== raw.file || cand.newText !== raw.newText) continue
+      if (rawEmpty) {
+        if (cand.oldText !== raw.oldText) continue
+        if (raw.oldText.trim().length === 0 && cand.contextBefore.trim() !== raw.contextBefore.trim()) continue
+      }
       const dist = Math.abs(cand.newStart - raw.newStart)
       if (dist < bestDist) {
         bestDist = dist
