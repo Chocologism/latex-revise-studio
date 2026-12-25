@@ -116,6 +116,7 @@ import {
   getBranchProposalsDir,
   getCacheRoot,
   getCacheStats,
+  getDecisionLedgerPath,
   getSessionFilePath,
   getSessionsDir,
   openPathInOs,
@@ -492,10 +493,88 @@ function syncDocDecisionLedger(doc: ReviewDocument): void {
   if (Object.keys(imageLedger).length > 0) doc.savedImageStates = imageLedger
 }
 
+/**
+ * In-memory cache of the latest lean ReviewDocument per canonical worktreePath,
+ * enabling `<1 ms` read-only snapshot retrieval when `studio.sessionUpdated` sets `reloadRequired: true`
+ * without re-running `git diff`, rewriting disk, or re-broadcasting `studio.sessionUpdated`.
+ */
+const latestClientDocs = new Map<string, ReviewDocument>()
+
+function writeJsonFileAtomic(targetPath: string, jsonText: string): void {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true })
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now().toString(36)}`
+  try {
+    fs.writeFileSync(tmpPath, jsonText, 'utf8')
+    fs.renameSync(tmpPath, targetPath)
+  } catch {
+    try {
+      fs.rmSync(tmpPath, { force: true })
+    } catch {
+      // ignore
+    }
+    fs.writeFileSync(targetPath, jsonText, 'utf8')
+  }
+}
+
+interface DecisionLedgerSidecar {
+  schemaVersion: 1
+  updatedAt: number
+  savedHunkStates?: Record<string, SavedHunkState>
+  savedImageStates?: Record<string, SavedImageState>
+}
+
+function hydrateDocDecisionLedger(filePath: string, doc: ReviewDocument): ReviewDocument {
+  const ledgerPath = getDecisionLedgerPath(filePath)
+  if (!fs.existsSync(ledgerPath)) return doc
+  try {
+    const sidecar = JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as DecisionLedgerSidecar
+    if (sidecar && sidecar.schemaVersion === 1) {
+      const mergedHunks = {
+        ...(sidecar.savedHunkStates ?? {}),
+        ...(doc.savedHunkStates ?? {})
+      }
+      const mergedImages = {
+        ...(sidecar.savedImageStates ?? {}),
+        ...(doc.savedImageStates ?? {})
+      }
+      if (Object.keys(mergedHunks).length > 0) doc.savedHunkStates = mergedHunks
+      if (Object.keys(mergedImages).length > 0) doc.savedImageStates = mergedImages
+    }
+  } catch {
+    // Non-fatal sidecar read failure
+  }
+  return doc
+}
+
+function stripDecisionLedgers(doc: ReviewDocument): ReviewDocument {
+  const { savedHunkStates: _sh, savedImageStates: _si, ...lean } = doc
+  return lean
+}
+
 function writeReviewFileAtomic(filePath: string, doc: ReviewDocument): void {
   syncDocDecisionLedger(doc)
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  fs.writeFileSync(filePath, JSON.stringify(doc, null, 2), 'utf8')
+  const hunkCount = Object.keys(doc.savedHunkStates ?? {}).length
+  const imgCount = Object.keys(doc.savedImageStates ?? {}).length
+  if (hunkCount > 0 || imgCount > 0) {
+    const sidecar: DecisionLedgerSidecar = {
+      schemaVersion: 1,
+      updatedAt: Date.now(),
+      ...(hunkCount > 0 ? { savedHunkStates: doc.savedHunkStates } : {}),
+      ...(imgCount > 0 ? { savedImageStates: doc.savedImageStates } : {})
+    }
+    try {
+      writeJsonFileAtomic(getDecisionLedgerPath(filePath), JSON.stringify(sidecar))
+    } catch {
+      // Non-fatal ledger persistence failure
+    }
+  }
+  // Keep worker-only decision ledgers out of `.revise-review.json` and use compact JSON
+  // so Orca's custom editor file-watcher never pushes multi-hundred-KB ledger bloat into the iframe.
+  const diskDoc = stripDecisionLedgers(doc)
+  writeJsonFileAtomic(filePath, JSON.stringify(diskDoc))
+  if (diskDoc.worktreePath && !diskDoc.customTargetRef && !diskDoc.isReadOnly) {
+    latestClientDocs.set(canonicalPath(diskDoc.worktreePath), diskDoc)
+  }
 }
 
 function findCachedReviewFileForWorktree(
@@ -505,7 +584,9 @@ function findCachedReviewFileForWorktree(
   if (preferredPath && fs.existsSync(preferredPath)) {
     try {
       const doc = JSON.parse(fs.readFileSync(preferredPath, 'utf8')) as ReviewDocument
-      if (doc && doc.schemaVersion === 1) return { path: preferredPath, doc }
+      if (doc && doc.schemaVersion === 1) {
+        return { path: preferredPath, doc: hydrateDocDecisionLedger(preferredPath, doc) }
+      }
     } catch {
       // fall through
     }
@@ -534,7 +615,7 @@ function findCachedReviewFileForWorktree(
       // ignore
     }
   }
-  return best ? { path: best.path, doc: best.doc } : null
+  return best ? { path: best.path, doc: hydrateDocDecisionLedger(best.path, best.doc) } : null
 }
 
 function hasSavedReviewProgress(doc: ReviewDocument): boolean {
@@ -1350,9 +1431,13 @@ function postSessionUpdatedSafe(
     liveCloudDiffUpdated?: boolean
   }
 ): void {
-  const { savedHunkStates: _sh, savedImageStates: _si, ...leanDoc } = payload.document
+  const leanDoc = stripDecisionLedgers(payload.document)
+  if (leanDoc.worktreePath && !leanDoc.customTargetRef && !leanDoc.isReadOnly) {
+    latestClientDocs.set(canonicalPath(leanDoc.worktreePath), leanDoc)
+  }
   const fullEvent = toCleanJson({
     ...payload,
+    generatedAt: leanDoc.generatedAt,
     document: leanDoc
   })
   try {
@@ -1362,6 +1447,7 @@ function postSessionUpdatedSafe(
         'studio.sessionUpdated',
         toCleanJson({
           worktreePath: payload.worktreePath,
+          generatedAt: leanDoc.generatedAt,
           reloadRequired: true,
           ...(payload.autoSynced ? { autoSynced: true } : {}),
           ...(payload.liveCloudDiffUpdated ? { liveCloudDiffUpdated: true } : {})
@@ -2771,9 +2857,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true }
   })
 
-  orca.panels.handle('studio.refreshSession', async ({ worktreePath, preserveDecisions = true, targetBranch, baseMode, customBaseRef, customTargetRef }) => {
+  orca.panels.handle('studio.refreshSession', async ({ worktreePath, preserveDecisions = true, targetBranch, baseMode, customBaseRef, customTargetRef, cachedOnly, silent }) => {
     const remoteEnv = await relay.resolveRemoteEnvForPath(worktreePath)
     if (remoteEnv) {
+      if (cachedOnly && !targetBranch && !baseMode && !customBaseRef && !customTargetRef) {
+        const mem = latestClientDocs.get(canonicalPath(worktreePath))
+        const disk = mem ? null : readSessionFile(worktreePath)
+        const cachedDoc = mem ?? (disk ? stripDecisionLedgers(disk.doc) : null)
+        if (cachedDoc) {
+          return toCleanJson({
+            document: cachedDoc,
+            jobs: scheduler.listJobs(cachedDoc.worktreePath)
+          })
+        }
+      }
       const res = await relay.request<{ document: ReviewDocument; jobs: RefinementJob[] }>(
         remoteEnv,
         'studio.refreshSession',
@@ -2796,13 +2893,27 @@ export default function activate(orca: OrcaWorkerApi): void {
         mirrorPath
       ])
       for (const j of res.jobs ?? []) remoteJobToEnv.set(j.jobId, remoteEnv)
-      const cleanDoc = toCleanJson(doc)
-      postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+      const cleanDoc = toCleanJson(stripDecisionLedgers(doc))
+      if (!silent) {
+        postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+      }
       return toCleanJson({ document: cleanDoc, jobs: res.jobs ?? [] })
     }
 
     await jobsHydrated
     scheduler.reconcileDiskProposals(worktreePath)
+    if (cachedOnly && !targetBranch && !baseMode && !customBaseRef && !customTargetRef) {
+      const mem = latestClientDocs.get(canonicalPath(worktreePath))
+      const disk = mem ? null : readSessionFile(worktreePath)
+      const cachedDoc = mem ?? (disk ? stripDecisionLedgers(disk.doc) : null)
+      if (cachedDoc) {
+        const cleanCached = toCleanJson(cachedDoc)
+        return toCleanJson({
+          document: cleanCached,
+          jobs: scheduler.listJobs(cleanCached.worktreePath)
+        })
+      }
+    }
     const prev = readSessionFile(worktreePath)
     const { reviewFilePath, document } = await buildReviewDocument(worktreePath, {
       preserveExisting: preserveDecisions,
@@ -2818,7 +2929,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       void maybeAutoConnectLiveCloud(document).catch(() => {})
     }
     const cleanDoc = toCleanJson(document)
-    postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+    if (!silent) {
+      postSessionUpdatedSafe(orca, { worktreePath: cleanDoc.worktreePath, document: cleanDoc })
+    }
     return toCleanJson({ document: cleanDoc, jobs: scheduler.listJobs(cleanDoc.worktreePath) })
   })
 

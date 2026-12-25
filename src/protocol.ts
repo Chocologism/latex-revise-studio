@@ -174,6 +174,10 @@ declare module 'orca' {
         baseMode?: BaseRefMode
         customBaseRef?: string
         customTargetRef?: string | null
+        /** Return the latest cached ReviewDocument snapshot without re-running git diff or writing disk */
+        cachedOnly?: boolean
+        /** Suppress re-broadcasting studio.sessionUpdated to avoid feedback loops */
+        silent?: boolean
       }
       output: {
         document: ReviewDocument
@@ -554,6 +558,7 @@ declare module 'orca' {
     'studio.sessionUpdated': {
       worktreePath: string
       document?: ReviewDocument
+      generatedAt?: number
       reloadRequired?: boolean
       autoSynced?: boolean
       liveCloudDiffUpdated?: boolean

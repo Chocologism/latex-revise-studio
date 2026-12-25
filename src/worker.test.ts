@@ -15,7 +15,7 @@ import {
   selectExistingImageChat,
   selectOrcaBotFromList
 } from './lib/refinement-runner'
-import { getBranchProposalsDir } from './lib/storage-paths'
+import { getBranchProposalsDir, getDecisionLedgerPath } from './lib/storage-paths'
 import type { AvailableBot, ReviewDocument, ReviewHunk, ReviewImageChange } from './types'
 import * as main from './worker'
 
@@ -1254,6 +1254,142 @@ test('arbitrary A -> B historical stage comparison isolates pass increments read
     assert.equal(backLive.document!.customTargetRef, undefined)
     assert.equal(backLive.document!.hunks.length, 1)
     assert.equal(backLive.document!.hunks[0].status, 'accepted')
+  } finally {
+    await worker.deactivate()
+    if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+    else process.env.LATEX_REVISE_STUDIO_CACHE_DIR = prevCache
+    if (prevSkip === undefined) delete process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+    else process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = prevSkip
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('large 150-hunk session isolates decision ledger to sidecar, compacts disk JSON, and serves cachedOnly refresh without recursion', async () => {
+  const { root, repo, wt } = createSyntheticWorktree()
+  const prevCache = process.env.LATEX_REVISE_STUDIO_CACHE_DIR
+  const prevSkip = process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN
+  const testCache = path.join(root, '__cache__')
+  process.env.LATEX_REVISE_STUDIO_CACHE_DIR = testCache
+  process.env.LATEX_REVISE_STUDIO_SKIP_CLI_OPEN = '1'
+
+  // Seed 150 independent paragraphs across main.tex and refs.bib so total payload exceeds 235 KiB
+  const baseTexLines = ['\\documentclass{article}', '\\begin{document}']
+  const newTexLines = ['\\documentclass{article}', '\\begin{document}']
+  for (let i = 1; i <= 60; i++) {
+    baseTexLines.push(
+      `Original astrophysical paragraph ${i}: ${'baseline observation analysis '.repeat(14)}end-${i}.`,
+      '',
+      `Unchanged spacer block ${i}A.`,
+      `Unchanged spacer block ${i}B.`,
+      `Unchanged spacer block ${i}C.`,
+      `Unchanged spacer block ${i}D.`,
+      ''
+    )
+    newTexLines.push(
+      `Revised astrophysical paragraph ${i}: ${'refined quantitative model constraint '.repeat(14)}end-${i}.`,
+      '',
+      `Unchanged spacer block ${i}A.`,
+      `Unchanged spacer block ${i}B.`,
+      `Unchanged spacer block ${i}C.`,
+      `Unchanged spacer block ${i}D.`,
+      ''
+    )
+  }
+  baseTexLines.push('\\end{document}', '')
+  newTexLines.push('\\end{document}', '')
+
+  const baseBibLines: string[] = []
+  const newBibLines: string[] = []
+  for (let j = 1; j <= 90; j++) {
+    baseBibLines.push(
+      `@article{ref${j}, author={Author ${j}}, journal={The Astrophysical Journal}, title={Study ${j} ${'detailed bibtex metadata '.repeat(8)}}, year={2024}}`,
+      '',
+      `% Spacer comment ${j}-1`,
+      `% Spacer comment ${j}-2`,
+      `% Spacer comment ${j}-3`,
+      `% Spacer comment ${j}-4`,
+      ''
+    )
+    newBibLines.push(
+      `@article{ref${j}, author={Author ${j}}, journal={\\apj}, title={Study ${j} ${'abbreviated bibtex journal entry '.repeat(8)}}, year={2024}}`,
+      '',
+      `% Spacer comment ${j}-1`,
+      `% Spacer comment ${j}-2`,
+      `% Spacer comment ${j}-3`,
+      `% Spacer comment ${j}-4`,
+      ''
+    )
+  }
+
+  fs.writeFileSync(path.join(repo, 'source', 'main.tex'), baseTexLines.join('\n'), 'utf8')
+  fs.writeFileSync(path.join(repo, 'source', 'refs.bib'), baseBibLines.join('\n'), 'utf8')
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'seed 150 blocks on main'])
+  execFileSync('git', ['-C', wt, 'reset', '-q', '--hard', 'main'])
+  fs.writeFileSync(path.join(wt, 'source', 'main.tex'), newTexLines.join('\n'), 'utf8')
+  fs.writeFileSync(path.join(wt, 'source', 'refs.bib'), newBibLines.join('\n'), 'utf8')
+  execFileSync('git', ['-C', wt, 'add', '-A'])
+  execFileSync('git', ['-C', wt, 'commit', '-q', '-m', 'revise 150 blocks on R1'])
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'notifications:show'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    const opened = await worker.request('studio.openReview', { worktreePath: wt })
+    assert.equal(opened.opened, true)
+    assert.equal(opened.document.hunks.length, 150)
+
+    const acc = await worker.request('studio.setHunkStatus', {
+      worktreePath: wt,
+      hunkId: 'H01',
+      status: 'accepted'
+    })
+    assert.equal(acc.ok, true)
+
+    // 1. `.revise-review.json` on disk MUST be compact single-line JSON with zero savedHunkStates bloat
+    const rawSession = fs.readFileSync(opened.reviewFilePath, 'utf8')
+    assert.equal(rawSession.includes('\n'), false)
+    const parsedSession = JSON.parse(rawSession) as ReviewDocument
+    assert.equal(parsedSession.savedHunkStates, undefined)
+    assert.equal(parsedSession.savedImageStates, undefined)
+
+    // 2. Decision ledger sidecar MUST store the accepted hunk decision and restore across full refresh
+    const ledgerPath = getDecisionLedgerPath(opened.reviewFilePath)
+    assert.equal(fs.existsSync(ledgerPath), true)
+    const parsedLedger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as {
+      savedHunkStates?: Record<string, { status: string }>
+    }
+    assert.ok(parsedLedger.savedHunkStates && Object.keys(parsedLedger.savedHunkStates).length >= 1)
+
+    // 3. cachedOnly + silent refresh returns the 150-hunk snapshot immediately without rewriting disk or triggering IPC refusals
+    const mtimeBefore = fs.statSync(opened.reviewFilePath).mtimeMs
+    const cachedSnap = await worker.request('studio.refreshSession', {
+      worktreePath: wt,
+      preserveDecisions: true,
+      cachedOnly: true,
+      silent: true
+    })
+    const mtimeAfter = fs.statSync(opened.reviewFilePath).mtimeMs
+    assert.equal(cachedSnap.document.hunks.length, 150)
+    assert.equal(cachedSnap.document.hunks[0].status, 'accepted')
+    assert.equal(mtimeAfter, mtimeBefore)
+
+    // 4. Full rebuild still hydrates accepted status from the sidecar ledger
+    const fullRefresh = await worker.request('studio.refreshSession', {
+      worktreePath: wt,
+      preserveDecisions: true,
+      silent: true
+    })
+    assert.equal(fullRefresh.document.hunks.length, 150)
+    assert.equal(fullRefresh.document.hunks[0].status, 'accepted')
+    assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
     if (prevCache === undefined) delete process.env.LATEX_REVISE_STUDIO_CACHE_DIR

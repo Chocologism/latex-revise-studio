@@ -73,6 +73,19 @@ export function getSessionsDir(): string {
   return path.join(getCacheRoot(), 'sessions')
 }
 
+export function getDecisionLedgersDir(): string {
+  return path.join(getCacheRoot(), 'ledgers')
+}
+
+export function getDecisionLedgerPath(sessionFilePath: string): string {
+  const base = path
+    .basename(sessionFilePath)
+    .replace(/\.revise-review\.json$/i, '')
+    .replace(/\.json$/i, '')
+  const h8 = crypto.createHash('sha1').update(path.resolve(sessionFilePath)).digest('hex').slice(0, 8)
+  return path.join(getDecisionLedgersDir(), `${base}__${h8}.ledger.json`)
+}
+
 export function getSessionFilePath(
   repoRoot: string,
   branch: string,
@@ -249,6 +262,7 @@ export function pruneStaleCache(maxTempAgeMs = 14 * 24 * 60 * 60 * 1000): number
           const target = parsed.repoRoot || parsed.worktreePath
           if (target && !fs.existsSync(target) && validHashes.size >= 0) {
             fs.rmSync(full, { force: true })
+            fs.rmSync(getDecisionLedgerPath(full), { force: true })
             removed += 1
           }
         } catch {
@@ -285,7 +299,7 @@ export function pruneStaleCache(maxTempAgeMs = 14 * 24 * 60 * 60 * 1000): number
 export function clearAllCache(): { freedBytes: number; stats: CacheStats } {
   const before = getCacheStats()
   const cacheDir = getCacheRoot()
-  for (const sub of ['repos', 'sessions', 'img-cache', 'img-undo', 'tmp-builds', 'remote-pdfs']) {
+  for (const sub of ['repos', 'sessions', 'ledgers', 'img-cache', 'img-undo', 'tmp-builds', 'remote-pdfs']) {
     const target = path.join(cacheDir, sub)
     try {
       fs.rmSync(target, { recursive: true, force: true })

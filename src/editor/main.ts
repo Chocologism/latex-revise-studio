@@ -63,6 +63,15 @@ let currentDoc: ReviewDocument | null = null
 let jobs: RefinementJob[] = []
 let filter: FilterKind = 'all'
 let actorFilter: ActorFilterKind = 'all'
+let fileFilter = 'all'
+const CARD_WINDOW_STEP = 40
+let renderedCardsLimit = CARD_WINDOW_STEP
+let lastRenderedWorktree = ''
+let cardsSentinelObserver: IntersectionObserver | null = null
+let pendingSessionReplaceTimer: number | null = null
+let pendingSessionReplaceDoc: ReviewDocument | null = null
+let reloadSessionInFlight = false
+let pendingReloadAutoSynced = false
 let streamViewMode: StreamViewMode = 'cards'
 let hideComments = false
 let showTimelineBar = true
@@ -984,10 +993,17 @@ function matchesFilter(h: ReviewHunk, kind: FilterKind): boolean {
   }
 }
 
-function filterHunks(doc: ReviewDocument): ReviewHunk[] {
+function filterHunksWithoutFile(doc: ReviewDocument): ReviewHunk[] {
   return doc.hunks.filter(
     (h) => matchesFilter(h, filter) && (actorFilter === 'all' || h.actorKind === actorFilter)
   )
+}
+
+function filterHunks(doc: ReviewDocument): ReviewHunk[] {
+  const base = filterHunksWithoutFile(doc)
+  if (fileFilter === 'all') return base
+  if (!doc.hunks.some((h) => h.file === fileFilter)) return base
+  return base.filter((h) => h.file === fileFilter)
 }
 
 function iconBtn(
@@ -1503,8 +1519,20 @@ function setFocusedHunk(
   const hunk = currentDoc.hunks.find((h) => h.hunkId === hunkId)
   if (!hunk) return
   focusedHunkId = hunkId
+  let card = document.querySelector(`[data-hunk-card="${CSS.escape(hunkId)}"]`) as HTMLElement | null
+  if (!card && streamViewMode === 'cards') {
+    const vis = filterHunks(currentDoc)
+    const visIdx = vis.findIndex((h) => h.hunkId === hunkId)
+    if (visIdx >= renderedCardsLimit) {
+      renderedCardsLimit = Math.min(
+        vis.length,
+        Math.ceil((visIdx + 1) / CARD_WINDOW_STEP) * CARD_WINDOW_STEP
+      )
+      render()
+      card = document.querySelector(`[data-hunk-card="${CSS.escape(hunkId)}"]`) as HTMLElement | null
+    }
+  }
   document.querySelectorAll('.hunk-card.focused').forEach((el) => el.classList.remove('focused'))
-  const card = document.querySelector(`[data-hunk-card="${CSS.escape(hunkId)}"]`) as HTMLElement | null
   card?.classList.add('focused')
   if (opts.scroll && card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   if (opts.sync === 'force') {
@@ -2710,11 +2738,16 @@ function renderGlobalBar(): void {
   globalBarHostEl.classList.remove('collapsed-pill', 'dragging')
   clearGlobalBarInlinePosition()
   const canBatchPushCloud = Boolean(doc.remoteBinding?.cookieConfigured || doc.isLiveCloudBaseline)
+  const previewHunkIds = [...selectedHunkIds].slice(0, 12)
+  const hiddenHunkSelCount = Math.max(0, selectedHunkIds.size - previewHunkIds.length)
   const selChips =
     selCount > 0
       ? `<div class="global-sel-bar">` +
         `<span class="global-sel-label">${L(`已勾选（${selCount}）：`, `Selected (${selCount}):`)}</span>` +
-        [...selectedHunkIds].map((id) => `<span class="tag-pill info">${escapeHtml(id)}</span>`).join('') +
+        previewHunkIds.map((id) => `<span class="tag-pill info">${escapeHtml(id)}</span>`).join('') +
+        (hiddenHunkSelCount > 0
+          ? `<span class="tag-pill quiet" title="${escapeHtml([...selectedHunkIds].slice(12).join(', '))}">+${hiddenHunkSelCount}</span>`
+          : '') +
         [...selectedImageIds].map((id) => `<span class="tag-pill info">${escapeHtml(id)}</span>`).join('') +
         (canBatchPushCloud
           ? `<button class="btn primary sm" data-action="push-selected-cloud"${isBatchPushingCloud ? ' disabled' : ''}>${
@@ -5193,10 +5226,100 @@ function autoSizeInlineTextarea(ta: HTMLTextAreaElement): void {
   ta.style.height = `${h}px`
 }
 
+function disconnectCardsSentinelObserver(): void {
+  if (cardsSentinelObserver) {
+    cardsSentinelObserver.disconnect()
+    cardsSentinelObserver = null
+  }
+}
+
+function buildCardsWindowSentinelHtml(renderedCount: number, totalCount: number): string {
+  const remaining = totalCount - renderedCount
+  if (remaining <= 0) return ''
+  const step = Math.min(CARD_WINDOW_STEP, remaining)
+  return (
+    `<div class="cards-window-sentinel" data-cards-sentinel="1">` +
+    `<span class="cws-info">${L(
+      `已渲染前 ${renderedCount} / ${totalCount} 处文字改动（向下滚动自动增量加载，保持大稿件流畅响应）`,
+      `Showing ${renderedCount} of ${totalCount} text hunks (scroll to auto-load smoothly)`
+    )}</span>` +
+    `<div class="cws-actions">` +
+    `<button type="button" class="btn sm" data-action="load-more-cards">${L(
+      `加载后 ${step} 处`,
+      `Load Next ${step}`
+    )}</button>` +
+    `<button type="button" class="btn quiet sm" data-action="load-all-cards">${L(
+      `展开全部剩余 (${remaining})`,
+      `Show Remaining (${remaining})`
+    )}</button>` +
+    `</div></div>`
+  )
+}
+
+function appendNextCardWindowChunk(expandAll = false): void {
+  if (!currentDoc || !reviewStreamHostEl || streamViewMode !== 'cards') return
+  const sentinel = reviewStreamHostEl.querySelector('[data-cards-sentinel="1"]') as HTMLElement | null
+  const visible = filterHunks(currentDoc)
+  if (!sentinel || renderedCardsLimit >= visible.length) {
+    disconnectCardsSentinelObserver()
+    sentinel?.remove()
+    return
+  }
+  const multiFile = new Set(currentDoc.hunks.map((h) => h.file)).size > 1
+  const nextLimit = expandAll
+    ? visible.length
+    : Math.min(visible.length, renderedCardsLimit + CARD_WINDOW_STEP)
+  const slice = visible.slice(renderedCardsLimit, nextLimit)
+  renderedCardsLimit = nextLimit
+  if (slice.length > 0) {
+    sentinel.insertAdjacentHTML(
+      'beforebegin',
+      slice.map((h) => renderCardHtml(h, multiFile)).join('')
+    )
+    for (const ta of reviewStreamHostEl.querySelectorAll('textarea[data-inline-edit]')) {
+      autoSizeInlineTextarea(ta as HTMLTextAreaElement)
+    }
+  }
+  if (renderedCardsLimit >= visible.length) {
+    disconnectCardsSentinelObserver()
+    sentinel.remove()
+  } else {
+    const replacement = buildCardsWindowSentinelHtml(renderedCardsLimit, visible.length)
+    sentinel.outerHTML = replacement
+    attachCardsWindowSentinel()
+  }
+}
+
+function attachCardsWindowSentinel(): void {
+  disconnectCardsSentinelObserver()
+  if (!reviewStreamHostEl || typeof IntersectionObserver === 'undefined') return
+  const sentinel = reviewStreamHostEl.querySelector('[data-cards-sentinel="1"]') as HTMLElement | null
+  if (!sentinel) return
+  let scheduled = false
+  cardsSentinelObserver = new IntersectionObserver(
+    (entries) => {
+      if (scheduled) return
+      if (entries.some((e) => e.isIntersecting)) {
+        scheduled = true
+        requestAnimationFrame(() => {
+          scheduled = false
+          appendNextCardWindowChunk(false)
+        })
+      }
+    },
+    {
+      root: reviewPaneEl ?? null,
+      rootMargin: '640px 0px'
+    }
+  )
+  cardsSentinelObserver.observe(sentinel)
+}
+
 function render(): void {
   const root = document.getElementById('root')
   if (!root) return
   mountShell(root)
+  disconnectCardsSentinelObserver()
 
   // Preserve the caret in an open comment box or inline editor across background re-renders.
   const active = document.activeElement as HTMLTextAreaElement | null
@@ -5228,6 +5351,14 @@ function render(): void {
   }
 
   const doc = currentDoc
+  if (doc.worktreePath !== lastRenderedWorktree) {
+    lastRenderedWorktree = doc.worktreePath
+    renderedCardsLimit = CARD_WINDOW_STEP
+    fileFilter = 'all'
+  }
+  if (fileFilter !== 'all' && !doc.hunks.some((h) => h.file === fileFilter)) {
+    fileFilter = 'all'
+  }
   if (streamViewMode === 'full') {
     reviewStreamHostEl.innerHTML = renderFullManuscriptView(doc)
   } else {
@@ -5274,15 +5405,52 @@ function render(): void {
         `</div>`
     }
 
-    const multiFile = new Set(doc.hunks.map((h) => h.file)).size > 1
+    const allHunkFiles = Array.from(new Set(doc.hunks.map((h) => h.file)))
+    const multiFile = allHunkFiles.length > 1
+    const baseMatched = filterHunksWithoutFile(doc)
     const visible = filterHunks(doc)
-    const visibleImages = (doc.imageChanges ?? []).filter((im) => matchesImageFilter(im, filter))
-    const otherHtml = filter === 'all' || filter === 'pending' ? renderOtherFilesSection(doc) : ''
+    let fileFilterBarHtml = ''
+    if (multiFile && filter !== 'images') {
+      const countsByFile = new Map<string, number>()
+      for (const h of baseMatched) {
+        countsByFile.set(h.file, (countsByFile.get(h.file) ?? 0) + 1)
+      }
+      const pillsHtml =
+        `<button type="button" class="file-filter-pill${fileFilter === 'all' ? ' active' : ''}" data-file-filter="all" aria-pressed="${fileFilter === 'all'}">` +
+        `<span>${L('全部文件', 'All Files')}</span><span class="tab-count">${baseMatched.length}</span></button>` +
+        allHunkFiles
+          .map((f) => {
+            const shortName = f.split('/').pop() || f
+            const cnt = countsByFile.get(f) ?? 0
+            return (
+              `<button type="button" class="file-filter-pill${fileFilter === f ? ' active' : ''}" data-file-filter="${escapeHtml(f)}" aria-pressed="${fileFilter === f}" title="${escapeHtml(f)}">` +
+              `<span class="ff-name">${escapeHtml(shortName)}</span><span class="tab-count">${cnt}</span></button>`
+            )
+          })
+          .join('')
+      const allVisibleSelected = visible.length > 0 && visible.every((h) => selectedHunkIds.has(h.hunkId))
+      const selectBatchBtnHtml =
+        !doc.isReadOnly && visible.length > 0
+          ? `<button type="button" class="btn quiet sm" data-action="toggle-select-visible">` +
+            `${allVisibleSelected ? L('取消全选当前列表', 'Deselect Visible') : L(`全选当前列表 (${visible.length})`, `Select Visible (${visible.length})`)}</button>`
+          : ''
+      fileFilterBarHtml =
+        `<div class="cards-file-filter-bar">` +
+        `<div class="cff-pills" role="group" aria-label="${L('按文件筛选', 'Filter by file')}">${pillsHtml}</div>` +
+        (selectBatchBtnHtml ? `<div class="cff-right">${selectBatchBtnHtml}</div>` : '') +
+        `</div>`
+    }
+    const visibleImages =
+      fileFilter === 'all' ? (doc.imageChanges ?? []).filter((im) => matchesImageFilter(im, filter)) : []
+    const otherHtml =
+      fileFilter === 'all' && (filter === 'all' || filter === 'pending') ? renderOtherFilesSection(doc) : ''
     if (visible.length === 0 && visibleImages.length === 0 && !otherHtml) {
       const latestCp = (doc.checkpoints ?? [])[0] ?? null
       const isLastPassClean = filter === 'all' && doc.baseMode === 'last-pass' && latestCp
       const copy: Record<FilterKind, string> = {
-        all: actorFilter !== 'all'
+        all: fileFilter !== 'all'
+          ? L('当前所选文件在该筛选条件下没有改动项。', 'No changes in the selected file match current filters.')
+          : actorFilter !== 'all'
           ? L('当前所选修改人筛选下没有改动项。', 'No changes match the selected author filter.')
           : doc.isLiveCloudBaseline
             ? doc.isOfflineCloudSnapshot
@@ -5304,7 +5472,7 @@ function render(): void {
       }
       const recentCloudList = (doc.liveCloud?.recentCloudEdits ?? []).slice(0, 4)
       const recentCloudHtml =
-        doc.isLiveCloudBaseline && filter === 'all' && actorFilter === 'all' && recentCloudList.length > 0
+        doc.isLiveCloudBaseline && filter === 'all' && actorFilter === 'all' && fileFilter === 'all' && recentCloudList.length > 0
           ? `<div class="recent-cloud-activity">` +
             `<div class="recent-cloud-head">☁️ ${L('近期已同步的云端修改动态', 'Recently Synced Cloud Activity')}</div>` +
             `<ul class="recent-cloud-list">` +
@@ -5327,8 +5495,9 @@ function render(): void {
 
       reviewStreamHostEl.innerHTML =
         liveCursorStripHtml +
+        fileFilterBarHtml +
         `<div class="empty-state"><h3>${copy[filter]}</h3>` +
-        (doc.isLiveCloudBaseline && filter === 'all' && actorFilter === 'all'
+        (doc.isLiveCloudBaseline && filter === 'all' && actorFilter === 'all' && fileFilter === 'all'
           ? `<p class="empty-sub">${L('协作者在云端的新输入会以紫色「🟣 云端新改」实时出现在此处与全文双栏中；你也可以随时让 Bot 修改本地工作稿。', 'Incoming collaborator edits appear here live in purple; you can also switch to Full Dual-Column View anytime.')}</p>` +
             `<button class="btn sm" data-stream-view="full">${icon('bookOpen', 13)}${L('打开全文双栏实时视图', 'Open Full Dual-Column Live View')}</button>` +
             recentCloudHtml
@@ -5337,18 +5506,33 @@ function render(): void {
           ? `<p class="empty-sub">${L('接下来在工作树或通过 Bot 做的新改动都会单独出现在这里；历史已采纳记录随时可点击上方时间线节点查看。', 'New edits made from now on will appear here; click any milestone on the timeline above to inspect prior history.')}</p>` +
             `<button class="btn sm" data-action="pick-base" data-base-mode="merge-base">${L(`切回整轮分叉点（${escapeHtml(doc.defaultBranch || 'main')}）`, `Switch to Full Round (${escapeHtml(doc.defaultBranch || 'main')})`)}</button>`
           : '') +
-        (actorFilter !== 'all'
+        (fileFilter !== 'all'
+          ? `<button class="btn sm" data-file-filter="all">${L('显示全部文件', 'Show All Files')}</button>`
+          : actorFilter !== 'all'
           ? `<button class="btn sm" data-actor-filter="all">${L('重置修改人筛选', 'Show All Authors')}</button>`
           : filter !== 'all'
             ? `<button class="btn" data-filter="all">查看全部</button>`
             : '') +
         `</div>`
     } else {
+      if (focusedHunkId) {
+        const focusedIdx = visible.findIndex((h) => h.hunkId === focusedHunkId)
+        if (focusedIdx >= renderedCardsLimit) {
+          renderedCardsLimit = Math.min(
+            visible.length,
+            Math.ceil((focusedIdx + 1) / CARD_WINDOW_STEP) * CARD_WINDOW_STEP
+          )
+        }
+      }
+      const windowedVisible = visible.slice(0, renderedCardsLimit)
       reviewStreamHostEl.innerHTML =
         liveCursorStripHtml +
-        visible.map((h) => renderCardHtml(h, multiFile)).join('') +
+        fileFilterBarHtml +
+        windowedVisible.map((h) => renderCardHtml(h, multiFile)).join('') +
+        buildCardsWindowSentinelHtml(windowedVisible.length, visible.length) +
         visibleImages.map((im) => renderImageCardHtml(doc, im)).join('') +
         otherHtml
+      attachCardsWindowSentinel()
     }
   }
 
@@ -6380,6 +6564,25 @@ async function handleAction(el: HTMLElement): Promise<void> {
       selectedImageIds.clear()
       render()
       return
+    case 'load-more-cards':
+      appendNextCardWindowChunk(false)
+      return
+    case 'load-all-cards':
+      appendNextCardWindowChunk(true)
+      return
+    case 'toggle-select-visible': {
+      const vis = filterHunks(currentDoc)
+      if (vis.length === 0) return
+      const allSelected = vis.every((h) => selectedHunkIds.has(h.hunkId))
+      if (allSelected) {
+        for (const h of vis) selectedHunkIds.delete(h.hunkId)
+      } else {
+        for (const h of vis) selectedHunkIds.add(h.hunkId)
+        globalBarDismissed = false
+      }
+      render()
+      return
+    }
     case 'toggle-snapshots':
       showSnapshotsDrawer = !showSnapshotsDrawer
       renderGlobalBar()
@@ -7217,15 +7420,26 @@ async function boot(): Promise<void> {
       }
       return
     }
+    const fileBtn = target.closest('[data-file-filter]') as HTMLElement | null
+    if (fileBtn?.dataset.fileFilter) {
+      fileFilter = fileBtn.dataset.fileFilter
+      renderedCardsLimit = CARD_WINDOW_STEP
+      if (reviewPaneEl) reviewPaneEl.scrollTop = 0
+      render()
+      return
+    }
     const actorBtn = target.closest('[data-actor-filter]') as HTMLElement | null
     if (actorBtn?.dataset.actorFilter) {
       actorFilter = actorBtn.dataset.actorFilter as ActorFilterKind
+      renderedCardsLimit = CARD_WINDOW_STEP
+      if (reviewPaneEl) reviewPaneEl.scrollTop = 0
       render()
       return
     }
     const filterBtn = target.closest('[data-filter]') as HTMLElement | null
     if (filterBtn?.dataset.filter) {
       filter = filterBtn.dataset.filter as FilterKind
+      renderedCardsLimit = CARD_WINDOW_STEP
       if (reviewPaneEl) reviewPaneEl.scrollTop = 0
       render()
       return
@@ -7680,18 +7894,45 @@ async function boot(): Promise<void> {
   render()
 
   session.onReplace((nextDoc) => {
-    applyCommentDrafts(nextDoc)
-    currentDoc = nextDoc
-    render()
+    // Skip duplicate file-watcher notifications for snapshots already applied via RPC or studio.sessionUpdated,
+    // and yield to the macrotask queue so Orca's ping -> pong watchdog heartbeat always gets immediate priority.
+    if (
+      currentDoc &&
+      nextDoc.worktreePath === currentDoc.worktreePath &&
+      nextDoc.generatedAt > 0 &&
+      nextDoc.generatedAt <= currentDoc.generatedAt
+    ) {
+      return
+    }
+    pendingSessionReplaceDoc = nextDoc
+    if (pendingSessionReplaceTimer !== null) window.clearTimeout(pendingSessionReplaceTimer)
+    pendingSessionReplaceTimer = window.setTimeout(() => {
+      pendingSessionReplaceTimer = null
+      const docToApply = pendingSessionReplaceDoc
+      pendingSessionReplaceDoc = null
+      if (!docToApply) return
+      if (
+        currentDoc &&
+        docToApply.worktreePath === currentDoc.worktreePath &&
+        docToApply.generatedAt > 0 &&
+        docToApply.generatedAt <= currentDoc.generatedAt
+      ) {
+        return
+      }
+      applyCommentDrafts(docToApply)
+      currentDoc = docToApply
+      render()
+    }, 0)
   })
 
   if (currentDoc.worktreePath) {
     syncWorktreeWatcher(currentDoc.worktreePath, Boolean(currentDoc.isReadOnly))
-    // Always sync stale snapshots immediately on boot (e.g. commits or replaced images made while tab was closed or before plugin upgrade)
+    // Always sync stale snapshots immediately on boot (silent: true avoids re-broadcasting sessionUpdated back to ourselves)
     void orca.plugin
       .request('studio.refreshSession', {
         worktreePath: currentDoc.worktreePath,
-        preserveDecisions: true
+        preserveDecisions: true,
+        silent: true
       })
       .then((res) => {
         if (!currentDoc || res.document.worktreePath !== currentDoc.worktreePath) return
@@ -7828,6 +8069,11 @@ async function boot(): Promise<void> {
   }, 55_000)
 
   window.addEventListener('beforeunload', () => {
+    disconnectCardsSentinelObserver()
+    if (pendingSessionReplaceTimer !== null) {
+      window.clearTimeout(pendingSessionReplaceTimer)
+      pendingSessionReplaceTimer = null
+    }
     syncWorktreeWatcher(null)
     if (activeJobPollTimer !== null) {
       window.clearInterval(activeJobPollTimer)
@@ -7873,16 +8119,31 @@ async function boot(): Promise<void> {
 
   orca.plugin.on('studio.sessionUpdated', (ev) => {
     if (!currentDoc || ev.worktreePath !== currentDoc.worktreePath) return
+    if (ev.generatedAt && currentDoc.generatedAt > 0 && currentDoc.generatedAt >= ev.generatedAt) {
+      return
+    }
     if (ev.reloadRequired || !ev.document) {
+      if (ev.autoSynced) pendingReloadAutoSynced = true
+      if (reloadSessionInFlight) return
+      reloadSessionInFlight = true
       void orca.plugin
         .request('studio.refreshSession', {
           worktreePath: currentDoc.worktreePath,
-          preserveDecisions: true
+          preserveDecisions: true,
+          cachedOnly: true,
+          silent: true
         })
         .then((res) => {
-          applySessionUpdateDoc(res.document, { autoSynced: ev.autoSynced })
+          const autoSynced = pendingReloadAutoSynced || Boolean(ev.autoSynced)
+          pendingReloadAutoSynced = false
+          applySessionUpdateDoc(res.document, { autoSynced })
         })
-        .catch(() => {})
+        .catch(() => {
+          pendingReloadAutoSynced = false
+        })
+        .finally(() => {
+          reloadSessionInFlight = false
+        })
       return
     }
     applySessionUpdateDoc(ev.document, { autoSynced: ev.autoSynced })

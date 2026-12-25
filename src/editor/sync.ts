@@ -102,7 +102,7 @@ export function startReviewSession(): Promise<EditorSession<ReviewDocument>> {
     },
     encode: (doc) => ({
       kind: 'text',
-      text: JSON.stringify(doc, null, 2)
+      text: JSON.stringify(doc)
     }),
     merge: (base, outside, mine) => mergeReviewDocuments(base, outside, mine),
     debounceMs: 250
