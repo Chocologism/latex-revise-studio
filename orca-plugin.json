@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "latex-revise-studio",
   "name": "LaTeX Revise Studio",
-  "version": "1.4.10",
+  "version": "1.4.11",
   "description": "Real-time Overleaf / Overleaf CE co-editing & AI LaTeX review studio: live collaborator cursors and streaming edits, full dual-column manuscript view, per-block surgical ShareJS OT push, single-branch linear milestones with M -> M+1 stepping, 4-actor provenance, figure diffs, and synced PDF preview.",
   "license": "MIT",
   "repository": "https://github.com/Chocologism/latex-revise-studio",

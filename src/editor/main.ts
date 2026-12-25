@@ -901,9 +901,14 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
 
   const canPushImgCloud = Boolean(!ro && doc.remoteBinding?.cookieConfigured && img.status !== 'reverted')
   const imgPushing = pushingImageIds.has(img.imageId)
+  const isDeletedImg = img.changeKind === 'deleted'
   const pushImgBtn = canPushImgCloud
-    ? `<button class="btn primary" data-action="push-img-cloud" data-img="${id}"${imgPushing ? ' disabled' : ''}>${
-        imgPushing ? `${icon('loader', 13, 'spin')}${L('上传中…', 'Uploading…')}` : `${icon('cloudUpload', 13)}${L('采纳并上传云端', 'Accept & Upload')}`
+    ? `<button class="btn ${isDeletedImg ? 'danger' : 'primary'}" data-action="push-img-cloud" data-img="${id}"${imgPushing ? ' disabled' : ''}>${
+        imgPushing
+          ? `${icon('loader', 13, 'spin')}${isDeletedImg ? L('云端删除中…', 'Deleting…') : L('上传中…', 'Uploading…')}`
+          : isDeletedImg
+            ? `${icon('trash', 13)}${L('采纳并从云端删除', 'Accept & Delete on Cloud')}`
+            : `${icon('cloudUpload', 13)}${L('采纳并上传云端', 'Accept & Upload')}`
       }</button>`
     : ''
   const acceptBtn =
@@ -6232,6 +6237,19 @@ async function handleAction(el: HTMLElement): Promise<void> {
     case 'push-img-cloud': {
       const imgId = el.dataset.img
       if (!imgId || pushingImageIds.has(imgId)) return
+      const targetImg = (currentDoc.imageChanges ?? []).find((im) => im.imageId === imgId)
+      if (targetImg?.changeKind === 'deleted') {
+        const ok = await showConfirmDialog({
+          title: L('确认从云端删除该图片文件', 'Confirm Cloud File Deletion'),
+          message: L(
+            `本地已删除图片「${targetImg.file}」${targetImg.texRefs.length === 0 ? '（当前 .tex 正文中未检测到直接引用）' : ''}。\n\n继续操作将同步从 Overleaf 云端项目中删除该文件（若只想在本地标记已审阅、不动云端文件，请点「仅本地采纳」）。确定从云端删除吗？`,
+            `Delete "${targetImg.file}" from the remote Overleaf project as well? (Choose "Accept Locally" instead if you want to keep the file on Overleaf.)`
+          ),
+          confirmLabel: L('从云端删除并采纳', 'Delete on Cloud'),
+          danger: true
+        })
+        if (!ok) return
+      }
       pushingImageIds.add(imgId)
       render()
       try {
