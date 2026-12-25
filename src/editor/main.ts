@@ -2284,7 +2284,9 @@ function renderDiffHtml(h: ReviewHunk): string {
         : '') +
       (twStats && twStats.trueConflictCount > 0
         ? `<span class="tw-leg-item conflict">⚡ ${L(`同处双向修改 ${twStats.trueConflictCount} 处（悬停看原稿）`, `Overlapping (${twStats.trueConflictCount})`)}</span>`
-        : `<span class="tw-leg-item clean">✓ ${L('双方改在不同句子，可一键无损并入云端新写', 'Disjoint sentences — safe 1-click merge')}</span>`) +
+        : twStats && twStats.cloudOnlyCount > 0 && twStats.localOnlyCount > 0
+          ? `<span class="tw-leg-item clean">✓ ${L('双方改在不同句子，可一键无损并入云端新写', 'Disjoint sentences — safe 1-click merge')}</span>`
+          : '') +
       `</div>`
     : ''
 

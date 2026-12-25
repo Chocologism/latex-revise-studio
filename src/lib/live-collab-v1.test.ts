@@ -14,7 +14,11 @@ import {
   foldLatexCommentLines,
   mergeNonConflictingCloudIntoLocal
 } from './diff-engine'
-import { reconcileThreeWayDocument, splitIntoParagraphBlocks } from './live-three-way'
+import {
+  buildLiveThreeWayHunks,
+  reconcileThreeWayDocument,
+  splitIntoParagraphBlocks
+} from './live-three-way'
 import { appendProvenanceEntry } from './provenance-ledger'
 
 interface MockOtOp {
@@ -889,4 +893,36 @@ test('v1.0 live Overleaf daemon + single-branch studio: tracks collaborator curs
     else process.env.LATEX_REVISE_STUDIO_AUTO_ABSORB_MS = prevAbsorbMs
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('pure local EOF BibTeX additions are classified as local-to-cloud even when Overleaf omits trailing EOF newline', () => {
+  const entry1 = ['@article{ref1,', '  author = {Author One},', '  year = {2025}', '}'].join('\n')
+  const addedLocal = [
+    '@article{tulin2018dark,',
+    '  title = {Dark matter self-interactions},',
+    '  year = {2018}',
+    '}',
+    '',
+    '@article{navarro1997universal,',
+    '  title = {A Universal Density Profile},',
+    '  year = {1997}',
+    '}'
+  ].join('\n')
+
+  // POSIX/Git base ends with `\n`, Overleaf ShareJS cloudText has no trailing `\n`, local appends new BibTeX entries
+  const baseText = `${entry1}\n`
+  const cloudText = entry1
+  const localText = `${entry1}\n\n${addedLocal}\n`
+
+  const hunks = buildLiveThreeWayHunks({
+    file: 'source/sn-bibliography.bib',
+    baseText,
+    cloudText,
+    localText
+  })
+  assert.equal(hunks.length, 1)
+  assert.equal(hunks[0].liveDirection, 'local-to-cloud')
+  assert.equal(hunks[0].rawHunk.oldLines, 0)
+  assert.equal(hunks[0].rawHunk.oldText, '')
+  assert.ok(hunks[0].rawHunk.newText.includes('@article{tulin2018dark,'))
 })

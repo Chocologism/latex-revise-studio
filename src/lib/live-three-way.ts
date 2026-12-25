@@ -229,7 +229,11 @@ export function reconcileThreeWayDocument(opts: {
       return
     }
 
-    if (cStr !== bStr && lStr === bStr) {
+    const bTrim = stripTrailingNewline(bStr)
+    const cTrim = stripTrailingNewline(cStr)
+    const lTrim = stripTrailingNewline(lStr)
+
+    if (cStr !== bStr && (lStr === bStr || (lTrim === bTrim && cTrim !== bTrim))) {
       // Pure incoming cloud edit on an untouched local paragraph!
       if (opts.autoAbsorbUntouched) {
         nextBaseParts.push(cStr)
@@ -267,7 +271,7 @@ export function reconcileThreeWayDocument(opts: {
       return
     }
 
-    if (cStr === bStr && lStr !== bStr) {
+    if (lStr !== bStr && (cStr === bStr || (cTrim === bTrim && lTrim !== bTrim))) {
       // Pure local / AI Bot unpushed edit
       nextBaseParts.push(bStr)
       nextLocalParts.push(lStr)
@@ -498,17 +502,35 @@ export function buildLiveThreeWayHunks(opts: {
     const afterLineIdx = oldStart - 1 + oldBody.length
     const ctxAfter = cloudLinesAll.slice(afterLineIdx, afterLineIdx + 2).join('\n')
 
+    const baseJoined = baseBody.join('\n')
+    const oldJoined = oldBody.join('\n')
+    const newJoined = newBody.join('\n')
+    let effectiveDirection: LiveDirectionKind = reg.direction
+    if (
+      oldJoined === baseJoined &&
+      oldBody.length === baseBody.length &&
+      (newJoined !== baseJoined || newBody.length !== baseBody.length)
+    ) {
+      effectiveDirection = 'local-to-cloud'
+    } else if (
+      newJoined === baseJoined &&
+      newBody.length === baseBody.length &&
+      (oldJoined !== baseJoined || oldBody.length !== baseBody.length)
+    ) {
+      effectiveDirection = 'cloud-to-local'
+    }
+
     out.push({
-      liveDirection: reg.direction,
+      liveDirection: effectiveDirection,
       rawHunk: {
         file: opts.file,
         oldStart,
         oldLines: oldBody.length,
         newStart,
         newLines: newBody.length,
-        oldText: oldBody.join('\n'),
-        newText: newBody.join('\n'),
-        baseText: baseBody.join('\n'),
+        oldText: oldJoined,
+        newText: newJoined,
+        baseText: baseJoined,
         contextBefore: ctxBefore,
         contextAfter: ctxAfter
       }

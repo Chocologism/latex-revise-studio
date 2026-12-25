@@ -1191,9 +1191,24 @@ async function buildReviewDocument(
   const activeCollabs = (liveCloudState?.collaborators ?? []).filter((c) => c.connected && !c.isSelf)
 
   for (const h of hunks) {
-    const liveDir = useLiveCloudBaseline
+    let liveDir = useLiveCloudBaseline
       ? liveDirectionMap.get(`${h.file}::${h.oldStart}::${h.newStart}`)
       : undefined
+    const rawBase =
+      useLiveCloudBaseline && liveDir
+        ? liveBaseTextMap.get(`${h.file}::${h.oldStart}::${h.newStart}`)
+        : undefined
+    let precomputedThreeWay: ReturnType<typeof computeThreeWayDiff> | undefined
+    if (liveDir === 'bidirectional-conflict' && rawBase !== undefined) {
+      const tw = computeThreeWayDiff(rawBase, h.oldText, h.newText)
+      if (tw.stats.cloudOnlyCount === 0 && tw.stats.trueConflictCount === 0 && tw.stats.localOnlyCount > 0) {
+        liveDir = 'local-to-cloud'
+      } else if (tw.stats.localOnlyCount === 0 && tw.stats.trueConflictCount === 0 && tw.stats.cloudOnlyCount > 0) {
+        liveDir = 'cloud-to-local'
+      } else {
+        precomputedThreeWay = tw
+      }
+    }
     if (liveDir) {
       h.liveDirection = liveDir
     }
@@ -1259,10 +1274,9 @@ async function buildReviewDocument(
 
     if (liveDir === 'bidirectional-conflict') {
       const cDoc = cloudDocs?.get(h.file)
-      const rawBase = liveBaseTextMap.get(`${h.file}::${h.oldStart}::${h.newStart}`)
       if (rawBase !== undefined) {
         h.baseText = rawBase
-        const threeWay = computeThreeWayDiff(rawBase, h.oldText, h.newText)
+        const threeWay = precomputedThreeWay ?? computeThreeWayDiff(rawBase, h.oldText, h.newText)
         h.threeWayDiff = threeWay.segments
         h.threeWayStats = threeWay.stats
       }
