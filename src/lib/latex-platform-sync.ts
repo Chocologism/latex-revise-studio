@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -428,6 +429,28 @@ function mapLocalToRemotePath(localRel: string, hasSourceSubdir: boolean): strin
 type LastPushedRecord = {
   pushedAt: number
   fileBlobHashes: Record<string, string>
+  /** Raw file SHA-1 (`im.newFileHash`) or `'__DELETED__'` for binary/image files already synced to Overleaf Cloud */
+  syncedRawFileStates?: Record<string, string>
+}
+
+export async function readLastSyncedRawFileStates(
+  storage: OrcaWorkerApi['storage'] | undefined | null,
+  repoRoot: string
+): Promise<Record<string, string>> {
+  if (!storage) return {}
+  try {
+    const raw = (await storage.get(LAST_PUSH_STORAGE_KEY)) as Record<string, LastPushedRecord> | undefined
+    const absKey = path.resolve(repoRoot)
+    let realKey = absKey
+    try {
+      realKey = fs.realpathSync(absKey)
+    } catch {
+      // ignore
+    }
+    return raw?.[realKey]?.syncedRawFileStates ?? raw?.[absKey]?.syncedRawFileStates ?? {}
+  } catch {
+    return {}
+  }
 }
 
 async function readLastPushedBlobs(
@@ -455,12 +478,20 @@ async function recordLastPushedBlobs(
     const key = path.resolve(repoRoot)
     const raw = ((await orca.storage.get(LAST_PUSH_STORAGE_KEY)) as Record<string, LastPushedRecord> | undefined) ?? {}
     const existing = raw[key]?.fileBlobHashes ?? {}
+    const existingRawStates = raw[key]?.syncedRawFileStates ?? {}
     const nextHashes: Record<string, string> = { ...existing }
+    const nextRawStates: Record<string, string> = { ...existingRawStates }
     for (const rel of files) {
       const abs = path.join(worktreePath, rel)
       if (!fs.existsSync(abs)) {
         delete nextHashes[rel]
+        nextRawStates[rel] = '__DELETED__'
         continue
+      }
+      try {
+        nextRawStates[rel] = crypto.createHash('sha1').update(fs.readFileSync(abs)).digest('hex')
+      } catch {
+        // ignore raw sha1 failure
       }
       try {
         const blob = (await runGit(worktreePath, ['hash-object', abs])).trim()
@@ -469,7 +500,11 @@ async function recordLastPushedBlobs(
         // ignore single file failure
       }
     }
-    raw[key] = { pushedAt: Date.now(), fileBlobHashes: nextHashes }
+    raw[key] = {
+      pushedAt: Date.now(),
+      fileBlobHashes: nextHashes,
+      syncedRawFileStates: nextRawStates
+    }
     await orca.storage.set(LAST_PUSH_STORAGE_KEY, raw)
   } catch {
     // non-fatal storage failure

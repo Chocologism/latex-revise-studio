@@ -104,6 +104,7 @@ const composerStructural = new Set<string>()
 const composerRunner = new Map<string, string>()
 const openRationaleIds = new Set<string>()
 const expandedAcceptedIds = new Set<string>()
+const expandedAcceptedImgIds = new Set<string>()
 const expandedLongDiffIds = new Set<string>()
 const hunkDiffScopeMode = new Map<string, 'incremental' | 'full'>()
 const editingHunkIds = new Set<string>()
@@ -815,7 +816,9 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
     `<span class="tag-pill neutral">${escapeHtml(img.format.toUpperCase())}</span>`
   ]
   if (img.isUntracked) badges.push(`<span class="tag-pill info">未跟踪</span>`)
-  else if (img.hasUncommittedChanges) badges.push(`<span class="tag-pill warn">${t(uiLocale(), 'ed.uncommittedBadge')}</span>`)
+  else if (img.hasUncommittedChanges && !doc.isLiveCloudBaseline) {
+    badges.push(`<span class="tag-pill warn">${t(uiLocale(), 'ed.uncommittedBadge')}</span>`)
+  }
   if (img.reopenedAfterEdit) badges.push(`<span class="state warn"><span class="dot"></span>已更新·待复核</span>`)
   if (assets?.diffPercent !== undefined && hasBoth) {
     badges.push(`<span class="tag-pill neutral">像素变化 ${assets.diffPercent}%</span>`)
@@ -902,13 +905,14 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
   const canPushImgCloud = Boolean(!ro && doc.remoteBinding?.cookieConfigured && img.status !== 'reverted')
   const imgPushing = pushingImageIds.has(img.imageId)
   const isDeletedImg = img.changeKind === 'deleted'
+  const isAcceptedImg = img.status === 'accepted'
   const pushImgBtn = canPushImgCloud
-    ? `<button class="btn ${isDeletedImg ? 'danger' : 'primary'}" data-action="push-img-cloud" data-img="${id}"${imgPushing ? ' disabled' : ''}>${
+    ? `<button class="btn ${isAcceptedImg ? 'quiet' : isDeletedImg ? 'danger' : 'primary'}" data-action="push-img-cloud" data-img="${id}"${imgPushing ? ' disabled' : ''}>${
         imgPushing
           ? `${icon('loader', 13, 'spin')}${isDeletedImg ? L('云端删除中…', 'Deleting…') : L('上传中…', 'Uploading…')}`
           : isDeletedImg
-            ? `${icon('trash', 13)}${L('采纳并从云端删除', 'Accept & Delete on Cloud')}`
-            : `${icon('cloudUpload', 13)}${L('采纳并上传云端', 'Accept & Upload')}`
+            ? `${icon('trash', 13)}${isAcceptedImg ? L('同步从云端删除', 'Delete on Cloud') : L('采纳并从云端删除', 'Accept & Delete on Cloud')}`
+            : `${icon('cloudUpload', 13)}${isAcceptedImg ? L('同步上传云端', 'Upload to Cloud') : L('采纳并上传云端', 'Accept & Upload')}`
       }</button>`
     : ''
   const acceptBtn =
@@ -960,9 +964,24 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
     img.feedbackItems ?? [],
     Boolean(img.needsDecision && img.status === 'pending')
   )
+  const isImgCollapsed =
+    img.status === 'accepted' &&
+    !expandedAcceptedImgIds.has(img.imageId) &&
+    !imgJobRunning &&
+    !openImageComposerIds.has(img.imageId) &&
+    !img.reopenedAfterEdit
+  const imgCollapseBtn =
+    img.status === 'accepted' && !img.reopenedAfterEdit
+      ? iconBtn(
+          isImgCollapsed ? 'chevronDown' : 'chevronUp',
+          isImgCollapsed ? L('展开已采纳图表卡片', 'Expand accepted figure') : L('收起已采纳图表卡片', 'Collapse accepted figure'),
+          `data-action="toggle-img-collapse" data-img="${id}"`
+        )
+      : ''
+
   return (
-    `<article class="hunk-card image-card${img.status === 'accepted' ? ' accepted' : ''}${img.status === 'reverted' ? ' reverted' : ''}${selectedImg ? ' batch-selected' : ''}" data-image-card="${id}">` +
-    `<div class="hunk-header">` +
+    `<article class="hunk-card image-card${isImgCollapsed ? ' collapsed' : ''}${img.status === 'reverted' ? ' reverted' : ''}${selectedImg ? ' batch-selected' : ''}" data-image-card="${id}">` +
+    `<div class="hunk-header"${img.status === 'accepted' ? ` data-action="toggle-img-collapse" data-img="${id}"` : ''}>` +
     `<div class="hunk-meta">` +
     (!ro
       ? `<label class="batch-check" title="勾选以打包派发给 Bot"><input type="checkbox" data-select-img="${id}"${selectedImg ? ' checked' : ''} /></label>`
@@ -972,7 +991,7 @@ function renderImageCardHtml(doc: ReviewDocument, img: ReviewImageChange): strin
     `<span class="hunk-lines" title="${escapeHtml(img.file)}">${escapeHtml(img.oldFile ? `${img.oldFile} → ${img.file}` : img.file)}</span>` +
     badges.join('') +
     `</div>` +
-    `<div class="hunk-tools">${modeBar}</div>` +
+    `<div class="hunk-tools">${!isImgCollapsed ? modeBar : ''}${imgCollapseBtn}</div>` +
     `</div>` +
     `<div class="hunk-body">` +
     imgRationaleHtml +
@@ -6671,6 +6690,14 @@ async function handleAction(el: HTMLElement): Promise<void> {
       }
       return
     }
+    case 'toggle-img-collapse': {
+      const imgId = el.dataset.img
+      if (!imgId) return
+      if (expandedAcceptedImgIds.has(imgId)) expandedAcceptedImgIds.delete(imgId)
+      else expandedAcceptedImgIds.add(imgId)
+      render()
+      return
+    }
     case 'set-img-status': {
       const imgId = el.dataset.img
       const status = (el.dataset.status as 'pending' | 'accepted' | 'reverted') || 'accepted'
@@ -6688,6 +6715,7 @@ async function handleAction(el: HTMLElement): Promise<void> {
         applyCommentDrafts(res.document)
         currentDoc = res.document
       }
+      expandedAcceptedImgIds.delete(imgId)
       render()
       return
     }

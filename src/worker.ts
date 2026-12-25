@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -64,6 +65,7 @@ import {
   loadPlatformConfigs,
   mergeBranchIntoDefault,
   mergeOnlineUpdatesIntoWorktree,
+  readLastSyncedRawFileStates,
   REMOTE_MIRROR_REF,
   resolveActiveCookie,
   resolveProjectBinding,
@@ -1160,7 +1162,35 @@ async function buildReviewDocument(
     sameComparisonTarget ? prevHunkMap : undefined,
     { sameBaseCommit: sameLiveOrGitBase }
   )
-  const metaImages = attachMetadataToImageChanges(collected.imageChanges, effectiveParsed)
+  let effectiveImageChanges = collected.imageChanges
+  let effectiveOtherFiles = collected.otherFiles
+  if (useLiveCloudBaseline && !isReadOnly && !customTargetRef && activeOrcaApi) {
+    const syncedRawStates = await readLastSyncedRawFileStates(activeOrcaApi.storage, repoRoot)
+    if (Object.keys(syncedRawStates).length > 0) {
+      effectiveImageChanges = collected.imageChanges
+        .filter((im) => {
+          const curState = im.changeKind === 'deleted' ? '__DELETED__' : (im.newFileHash || '')
+          return !(curState && syncedRawStates[im.file] === curState)
+        })
+        .map((im, idx) => ({
+          ...im,
+          imageId: `IMG${String(idx + 1).padStart(2, '0')}`
+        }))
+      effectiveOtherFiles = collected.otherFiles.filter((of) => {
+        if (of.changeKind === 'deleted') return syncedRawStates[of.file] !== '__DELETED__'
+        const abs = path.join(gitCwd, of.file)
+        if (!fs.existsSync(abs)) return true
+        try {
+          const sha = crypto.createHash('sha1').update(fs.readFileSync(abs)).digest('hex')
+          return syncedRawStates[of.file] !== sha
+        } catch {
+          return true
+        }
+      })
+    }
+  }
+
+  const metaImages = attachMetadataToImageChanges(effectiveImageChanges, effectiveParsed)
 
   const provenance = await collectProvenanceForDiff({
     cwd: gitCwd,
@@ -1436,7 +1466,7 @@ async function buildReviewDocument(
     generatedAt: Date.now(),
     hunks,
     imageChanges: finalImageChanges,
-    otherFiles: collected.otherFiles,
+    otherFiles: effectiveOtherFiles,
     unmatchedDecisions,
     verifyWithAdvisor: effectiveParsed.verifyWithAdvisor,
     lastCompileSummary: sameComparisonTarget ? existing?.doc.lastCompileSummary : undefined,
@@ -5590,6 +5620,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       return await withWriteLock(existing.doc.worktreePath, async () => {
         let pushedHunks = 0
         let pushedImages = 0
+        let deletedImages = 0
+        let uploadedImages = 0
         const failed: { id: string; error: string }[] = []
 
         // Sort selected hunks bottom-to-top per file so earlier line numbers stay invariant
@@ -5670,9 +5702,11 @@ export default function activate(orca: OrcaWorkerApi): void {
               if (failedFileSet.has(im.file)) {
                 const f = imgPush.failedFiles.find((x) => x.file === im.file)
                 failed.push({ id: im.imageId, error: f?.error || imgPush.error || '图片上传失败' })
-              } else if (imgPush.ok || imgPush.pushedCount > 0) {
+              } else if (imgPush.ok || imgPush.pushedCount > 0 || imgPush.deletedCount > 0) {
                 im.status = 'accepted'
                 pushedImages += 1
+                if (im.changeKind === 'deleted') deletedImages += 1
+                else uploadedImages += 1
               } else {
                 failed.push({ id: im.imageId, error: imgPush.error || '图片上传失败' })
               }
@@ -5696,7 +5730,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
         const parts: string[] = []
         if (pushedHunks > 0) parts.push(`已实时推送 ${pushedHunks} 处改动到云端`)
-        if (pushedImages > 0) parts.push(`已上传 ${pushedImages} 张图表`)
+        if (uploadedImages > 0) parts.push(`已上传 ${uploadedImages} 张图表到云端`)
+        if (deletedImages > 0) parts.push(`已从云端删除 ${deletedImages} 张废弃图表`)
         if (failed.length > 0) parts.push(`${failed.length} 项未成功（${failed[0].error}）`)
 
         return toCleanJson({
