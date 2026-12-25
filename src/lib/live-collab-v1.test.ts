@@ -926,3 +926,23 @@ test('pure local EOF BibTeX additions are classified as local-to-cloud even when
   assert.equal(hunks[0].rawHunk.oldText, '')
   assert.ok(hunks[0].rawHunk.newText.includes('@article{tulin2018dark,'))
 })
+
+test('surgical ShareJS push handles EOF pure-insertion BibTeX blocks with repeated closing contextBefore', async () => {
+  const { execFileSync: runPy } = await import('node:child_process')
+  const pyCode = [
+    'import sys, os',
+    'sys.path.insert(0, os.path.abspath("src/lib"))',
+    'import overleaf_live_daemon as d',
+    'cloud = "\\n\\n".join([f"@article{{ref{i},\\n  archiveprefix = {{arXiv}}\\n}}" for i in range(1, 6)])',
+    'ctx_b = "  archiveprefix = {arXiv}\\n}"',
+    'new_txt = "\\n@article{tulin2018dark,\\n  year = {2018}\\n}"',
+    'span = d.locate_unique_hunk_span(cloud, "", ctx_b, "", 20)',
+    'assert span == (len(cloud), len(cloud)), f"unexpected span: {span} vs {len(cloud)}"',
+    's, e = span',
+    'patched = cloud[:s] + ("\\n" if (s > 0 and not cloud[:s].endswith("\\n")) else "") + new_txt + cloud[e:]',
+    'assert patched.endswith("}\\n\\n@article{tulin2018dark,\\n  year = {2018}\\n}"), repr(patched[-80:])',
+    'print("PY_EOF_PUSH_OK")'
+  ].join('\n')
+  const out = runPy('python3', ['-c', pyCode], { encoding: 'utf8' }).trim()
+  assert.equal(out, 'PY_EOF_PUSH_OK')
+})

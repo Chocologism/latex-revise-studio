@@ -364,6 +364,8 @@ export class LiveCollabManager {
     contextBefore: string
     contextAfter: string
     oldStart: number
+    oldLines?: number
+    newLines?: number
   }): Promise<PushSingleHunkResult> {
     const entry = this.daemons.get(this.normalizeKey(opts.repoRoot))
     if (!entry || !entry.connected) {
@@ -378,7 +380,9 @@ export class LiveCollabManager {
         newText: opts.newText,
         contextBefore: opts.contextBefore,
         contextAfter: opts.contextAfter,
-        oldStart: opts.oldStart
+        oldStart: opts.oldStart,
+        ...(opts.oldLines !== undefined ? { oldLines: opts.oldLines } : {}),
+        ...(opts.newLines !== undefined ? { newLines: opts.newLines } : {})
       },
       25_000
     )

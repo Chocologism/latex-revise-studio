@@ -136,31 +136,81 @@ def locate_unique_hunk_span(
                     return (best, best + span_len)
         return None
 
-    # Pure insertion (`old_text == ""`): anchor strictly between context_before and context_after
+    # Pure insertion (`old_text == ""`): anchor between context_before and context_after,
+    # using line-offset proximity (`approx_offset`) to disambiguate repeated context (e.g. `.bib` entry closings `}`)
+    def _pick_closest_ins(candidates: list[int], max_dist: int = 1600) -> tuple[int, int] | None:
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return (candidates[0], candidates[0])
+        best = min(candidates, key=lambda c: abs(c - approx_offset))
+        if abs(best - approx_offset) <= max_dist:
+            return (best, best)
+        return None
+
+    def _find_ctx_b_hits(require_line_start: bool = True) -> list[int]:
+        out: list[int] = []
+        pos = 0
+        while True:
+            idx = norm_cloud.find(ctx_b, pos)
+            if idx < 0:
+                break
+            pos = idx + 1
+            if require_line_start and idx > 0 and norm_cloud[idx - 1] != "\n":
+                continue
+            ins_at = idx + len(ctx_b)
+            if ins_at < len(norm_cloud) and norm_cloud[ins_at] == "\r":
+                ins_at += 1
+            if ins_at < len(norm_cloud) and norm_cloud[ins_at] == "\n":
+                ins_at += 1
+            out.append(ins_at)
+        return out
+
     if ctx_b and ctx_a:
-        seam = f"{ctx_b}\n{ctx_a}"
-        idx = norm_cloud.find(seam)
-        if idx >= 0 and norm_cloud.find(seam, idx + 1) < 0:
-            ins_at = idx + len(ctx_b) + 1
-            return (ins_at, ins_at)
-        # Insertion at end of context_before when context_after follows after blank line
-        idx_b = norm_cloud.find(ctx_b)
-        if idx_b >= 0 and norm_cloud.find(ctx_b, idx_b + 1) < 0:
-            ins_at = idx_b + len(ctx_b)
-            if ins_at < len(norm_cloud) and norm_cloud[ins_at] == "\n":
-                ins_at += 1
-            return (ins_at, ins_at)
+        for seam in (f"{ctx_b}\n{ctx_a}", f"{ctx_b}\r\n{ctx_a}", f"{ctx_b}\n\n{ctx_a}"):
+            hits: list[int] = []
+            pos = 0
+            while True:
+                idx = norm_cloud.find(seam, pos)
+                if idx < 0:
+                    break
+                pos = idx + 1
+                ins_at = idx + len(ctx_b)
+                if ins_at < len(norm_cloud) and norm_cloud[ins_at] == "\r":
+                    ins_at += 1
+                if ins_at < len(norm_cloud) and norm_cloud[ins_at] == "\n":
+                    ins_at += 1
+                hits.append(ins_at)
+            picked = _pick_closest_ins(hits)
+            if picked is not None:
+                return picked
+        picked_b = _pick_closest_ins(_find_ctx_b_hits(True) or _find_ctx_b_hits(False))
+        if picked_b is not None:
+            return picked_b
     elif ctx_b:
-        idx_b = norm_cloud.find(ctx_b)
-        if idx_b >= 0 and norm_cloud.find(ctx_b, idx_b + 1) < 0:
-            ins_at = idx_b + len(ctx_b)
-            if ins_at < len(norm_cloud) and norm_cloud[ins_at] == "\n":
-                ins_at += 1
-            return (ins_at, ins_at)
+        # Fast exact EOF anchor when inserting new lines at the end of a file
+        stripped_cloud = norm_cloud.rstrip("\r\n")
+        if old_start_line >= max(1, len(lines)) and stripped_cloud.endswith(ctx_b):
+            return (len(norm_cloud), len(norm_cloud))
+        picked_b = _pick_closest_ins(_find_ctx_b_hits(True) or _find_ctx_b_hits(False))
+        if picked_b is not None:
+            return picked_b
     elif ctx_a:
-        idx_a = norm_cloud.find(ctx_a)
-        if idx_a >= 0 and norm_cloud.find(ctx_a, idx_a + 1) < 0:
-            return (idx_a, idx_a)
+        if old_start_line <= 2 and norm_cloud.startswith(ctx_a):
+            return (0, 0)
+        hits_a: list[int] = []
+        pos = 0
+        while True:
+            idx = norm_cloud.find(ctx_a, pos)
+            if idx < 0:
+                break
+            pos = idx + 1
+            if idx > 0 and norm_cloud[idx - 1] != "\n":
+                continue
+            hits_a.append(idx)
+        picked_a = _pick_closest_ins(hits_a)
+        if picked_a is not None:
+            return picked_a
     elif not norm_cloud.strip():
         return (0, 0)
 
@@ -663,8 +713,41 @@ class OverleafLiveDaemon:
             }
 
         s, e = span
-        norm_new = new_text.replace("\r\n", "\n").replace("\r", "\n") if "\r" not in doc_buf.text else new_text
-        patched_cloud = doc_buf.text[:s] + norm_new + doc_buf.text[e:]
+        eol = "\r\n" if "\r\n" in doc_buf.text else "\n"
+        norm_new = new_text.replace("\r\n", "\n").replace("\r", "\n")
+        if eol == "\r\n":
+            norm_new = norm_new.replace("\n", "\r\n")
+
+        old_lines_raw = cmd.get("oldLines")
+        new_lines_raw = cmd.get("newLines")
+        is_pure_insertion = (
+            s == e
+            and not old_text
+            and (old_lines_raw is None or int(old_lines_raw) == 0)
+        )
+        is_pure_deletion = (
+            s < e
+            and not new_text
+            and (new_lines_raw is None or int(new_lines_raw) == 0)
+        )
+
+        if is_pure_insertion:
+            prefix_nl = eol if (s > 0 and not doc_buf.text[:s].endswith("\n")) else ""
+            suffix_nl = eol if (e < len(doc_buf.text)) else ""
+            patched_cloud = doc_buf.text[:s] + prefix_nl + norm_new + suffix_nl + doc_buf.text[e:]
+        elif is_pure_deletion:
+            del_s, del_e = s, e
+            if del_e < len(doc_buf.text) and doc_buf.text[del_e : del_e + len(eol)] == eol:
+                del_e += len(eol)
+            elif (
+                del_e == len(doc_buf.text)
+                and del_s >= len(eol)
+                and doc_buf.text[del_s - len(eol) : del_s] == eol
+            ):
+                del_s -= len(eol)
+            patched_cloud = doc_buf.text[:del_s] + doc_buf.text[del_e:]
+        else:
+            patched_cloud = doc_buf.text[:s] + norm_new + doc_buf.text[e:]
         if patched_cloud == doc_buf.text:
             return {
                 "ok": True,

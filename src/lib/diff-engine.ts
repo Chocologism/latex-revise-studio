@@ -2452,21 +2452,115 @@ export function applyHunkPatchesToText(
     const replacement = p.replacementText.replace(/\r\n/g, '\n')
 
     if (!expected) {
-      // Pure deletion revert (re-inserting deleted text at hintLine using contextBefore)
+      // Pure insertion / pure deletion revert: locate insertion point closest to hintLine
+      // (disambiguating repeated context lines like BibTeX `archiveprefix = {arXiv}\n}`)
       const ctx = (p.contextBefore ?? '').replace(/\r\n/g, '\n')
+      const ctxAfter = (p.contextAfter ?? '').replace(/\r\n/g, '\n')
+      const hintOffset =
+        p.hintLine > lineStarts.length
+          ? normalized.length
+          : (lineStarts[Math.max(0, Math.min(lineStarts.length - 1, p.hintLine - 1))] ?? 0)
+
       if (ctx) {
-        const ctxIdx = normalized.indexOf(ctx)
-        if (ctxIdx !== -1) {
-          const insertPos = ctxIdx + ctx.length
-          const prefixNl = normalized[insertPos] === '\n' ? '\n' : ''
+        const candidatePositions: number[] = []
+        if (ctxAfter) {
+          const seam = `${ctx}\n${ctxAfter}`
+          let sPos = normalized.indexOf(seam)
+          while (sPos !== -1) {
+            candidatePositions.push(sPos + ctx.length)
+            sPos = normalized.indexOf(seam, sPos + 1)
+          }
+        }
+        if (candidatePositions.length === 0) {
+          let cPos = normalized.indexOf(ctx)
+          while (cPos !== -1) {
+            if (cPos === 0 || normalized[cPos - 1] === '\n') {
+              candidatePositions.push(cPos + ctx.length)
+            }
+            cPos = normalized.indexOf(ctx, cPos + 1)
+          }
+          if (candidatePositions.length === 0) {
+            let anyPos = normalized.indexOf(ctx)
+            while (anyPos !== -1) {
+              candidatePositions.push(anyPos + ctx.length)
+              anyPos = normalized.indexOf(ctx, anyPos + 1)
+            }
+          }
+        }
+        if (candidatePositions.length > 0) {
+          let bestEndOfCtx = candidatePositions[0]
+          let bestDist = Math.abs(bestEndOfCtx - hintOffset)
+          for (const cand of candidatePositions.slice(1)) {
+            const d = Math.abs(cand - hintOffset)
+            if (d < bestDist) {
+              bestDist = d
+              bestEndOfCtx = cand
+            }
+          }
+          // Preserve classic mid-line `\n` splice (`startOffset = bestEndOfCtx`, `prefixNl = '\n'`)
+          // AND support EOF when `normalized` has or lacks a trailing `\n`!
+          if (bestEndOfCtx < normalized.length && normalized[bestEndOfCtx] === '\n') {
+            const afterNl = bestEndOfCtx + 1
+            if (afterNl === normalized.length) {
+              resolved.push({
+                hunkId: p.hunkId,
+                startOffset: afterNl,
+                endOffset: afterNl,
+                replacementText: `${replacement}\n`
+              })
+            } else {
+              resolved.push({
+                hunkId: p.hunkId,
+                startOffset: bestEndOfCtx,
+                endOffset: bestEndOfCtx,
+                replacementText: `\n${replacement}`
+              })
+            }
+          } else {
+            const prefixNl = bestEndOfCtx > 0 && normalized[bestEndOfCtx - 1] !== '\n' ? '\n' : ''
+            const suffixNl = bestEndOfCtx < normalized.length ? '\n' : ''
+            resolved.push({
+              hunkId: p.hunkId,
+              startOffset: bestEndOfCtx,
+              endOffset: bestEndOfCtx,
+              replacementText: `${prefixNl}${replacement}${suffixNl}`
+            })
+          }
+          continue
+        }
+      } else if (ctxAfter) {
+        const afterHits: number[] = []
+        let aPos = normalized.indexOf(ctxAfter)
+        while (aPos !== -1) {
+          if (aPos === 0 || normalized[aPos - 1] === '\n') afterHits.push(aPos)
+          aPos = normalized.indexOf(ctxAfter, aPos + 1)
+        }
+        if (afterHits.length > 0) {
+          let bestAfter = afterHits[0]
+          let bestDist = Math.abs(bestAfter - hintOffset)
+          for (const cand of afterHits.slice(1)) {
+            const d = Math.abs(cand - hintOffset)
+            if (d < bestDist) {
+              bestDist = d
+              bestAfter = cand
+            }
+          }
           resolved.push({
             hunkId: p.hunkId,
-            startOffset: insertPos,
-            endOffset: insertPos,
-            replacementText: `${prefixNl}${replacement}`
+            startOffset: bestAfter,
+            endOffset: bestAfter,
+            replacementText: `${replacement}\n`
           })
           continue
         }
+      } else if (!normalized.trim()) {
+        resolved.push({
+          hunkId: p.hunkId,
+          startOffset: 0,
+          endOffset: 0,
+          replacementText: replacement
+        })
+        continue
       }
       skipped.push({ hunkId: p.hunkId, reason: '纯删除块无法精确定位插入上下文，请在源码手动恢复' })
       continue

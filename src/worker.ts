@@ -5606,7 +5606,9 @@ export default function activate(orca: OrcaWorkerApi): void {
             newText: hunk.newText,
             contextBefore: hunk.contextBefore,
             contextAfter: hunk.contextAfter,
-            oldStart: hunk.oldStart
+            oldStart: hunk.oldStart,
+            oldLines: hunk.oldLines,
+            newLines: hunk.newLines
           })
           if (!res.ok) {
             failed.push({ id: hunk.hunkId, error: res.error || '单条 OT 推送失败' })
