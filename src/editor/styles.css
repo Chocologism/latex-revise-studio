@@ -965,13 +965,10 @@ html:not(.light) .pdf-pages-stack.warm-tint .pdf-page-canvas {
   background: var(--card);
   min-width: 0;
   overflow: hidden;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 180px;
   transition: border-color 150ms, opacity 150ms;
 }
 
 .hunk-card.focused {
-  content-visibility: visible;
   border-color: color-mix(in srgb, var(--ring) 55%, var(--line));
 }
 

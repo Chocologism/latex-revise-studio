@@ -72,6 +72,10 @@ let pendingSessionReplaceTimer: number | null = null
 let pendingSessionReplaceDoc: ReviewDocument | null = null
 let reloadSessionInFlight = false
 let pendingReloadAutoSynced = false
+let isImeComposing = false
+let lastReviewScrollAt = 0
+let deferredBackgroundRender = false
+let deferredBackgroundRenderTimer: number | null = null
 let streamViewMode: StreamViewMode = 'cards'
 let hideComments = false
 let showTimelineBar = true
@@ -496,7 +500,7 @@ async function loadComments(): Promise<void> {
     comments = []
   }
   commentMarksForPath = null
-  render()
+  requestBackgroundRender()
   if (pdfKind === 'original') void applyCommentMarks()
 }
 
@@ -615,7 +619,7 @@ function syncActiveJobHeartbeat(): void {
       .then((res) => {
         if (!currentDoc || currentDoc.worktreePath !== wt) return
         applyIncomingJobs(res.jobs)
-        render()
+        requestBackgroundRender()
       })
       .catch(() => {
         // Transient worker wake/network hiccup; next heartbeat retries
@@ -1093,7 +1097,7 @@ async function ensureBotsLoaded(force = false): Promise<void> {
       if (res.resolvedAiEngine) resolvedAiEngine = res.resolvedAiEngine
       botsLoaded = true
       if (uiLocale() !== prevLocale || resolvedAiEngine !== prevAi) {
-        render()
+        requestBackgroundRender()
       }
       if (mentionState) {
         const ta = findMentionTextarea(mentionState.targetKey)
@@ -1678,9 +1682,14 @@ function mountShell(root: HTMLElement): void {
       })
     }
   })
-  reviewPaneEl?.addEventListener('scroll', () => {
-    if (mentionState) closeMentionPopover()
-  })
+  reviewPaneEl?.addEventListener(
+    'scroll',
+    () => {
+      lastReviewScrollAt = Date.now()
+      if (mentionState) closeMentionPopover()
+    },
+    { passive: true }
+  )
 
   if (pdfScrollHostEl) {
     pdfViewer = new ContinuousPdfViewer(pdfScrollHostEl, {
@@ -5315,13 +5324,229 @@ function attachCardsWindowSentinel(): void {
   cardsSentinelObserver.observe(sentinel)
 }
 
+interface ViewportScrollAnchor {
+  selector: string | null
+  offsetFromPaneTop: number
+  fallbackScrollTop: number
+}
+
+function captureViewportScrollAnchor(preferredHunkId?: string | null): ViewportScrollAnchor {
+  const fallbackScrollTop = reviewPaneEl ? reviewPaneEl.scrollTop : 0
+  if (!reviewPaneEl || !reviewStreamHostEl) {
+    return { selector: null, offsetFromPaneTop: 0, fallbackScrollTop }
+  }
+  const paneRect = reviewPaneEl.getBoundingClientRect()
+  if (paneRect.height <= 0) {
+    return { selector: null, offsetFromPaneTop: 0, fallbackScrollTop }
+  }
+  const isOverlappingPane = (el: HTMLElement) => {
+    const r = el.getBoundingClientRect()
+    return r.height > 0 && r.bottom > paneRect.top + 6 && r.top < paneRect.bottom - 6
+  }
+
+  // 1. Prefer anchoring to a visible card that has active focus or an open composer / inline editor
+  const candidateHunkIds: string[] = []
+  if (preferredHunkId) candidateHunkIds.push(preferredHunkId)
+  for (const hid of openComposerIds) if (!candidateHunkIds.includes(hid)) candidateHunkIds.push(hid)
+  for (const hid of editingHunkIds) if (!candidateHunkIds.includes(hid)) candidateHunkIds.push(hid)
+  if (focusedHunkId && !candidateHunkIds.includes(focusedHunkId)) candidateHunkIds.push(focusedHunkId)
+
+  for (const hid of candidateHunkIds) {
+    const sel = `[data-hunk-card="${CSS.escape(hid)}"]`
+    const el = reviewStreamHostEl.querySelector(sel) as HTMLElement | null
+    if (el && isOverlappingPane(el)) {
+      return {
+        selector: sel,
+        offsetFromPaneTop: el.getBoundingClientRect().top - paneRect.top,
+        fallbackScrollTop
+      }
+    }
+  }
+
+  // 2. Otherwise anchor to the topmost visible card or dual-column row inside the viewport
+  const items = reviewStreamHostEl.querySelectorAll(
+    '[data-hunk-card], [data-image-card], .full-ms-row[data-right-line]'
+  )
+  for (const node of items) {
+    const el = node as HTMLElement
+    if (!isOverlappingPane(el)) continue
+    let selector: string | null = null
+    if (el.dataset.hunkCard) {
+      selector = `[data-hunk-card="${CSS.escape(el.dataset.hunkCard)}"]`
+    } else if (el.dataset.imageCard) {
+      selector = `[data-image-card="${CSS.escape(el.dataset.imageCard)}"]`
+    } else if (el.dataset.rightLine) {
+      selector = `.full-ms-row[data-right-line="${CSS.escape(el.dataset.rightLine)}"]`
+    }
+    if (selector) {
+      return {
+        selector,
+        offsetFromPaneTop: el.getBoundingClientRect().top - paneRect.top,
+        fallbackScrollTop
+      }
+    }
+  }
+  return { selector: null, offsetFromPaneTop: 0, fallbackScrollTop }
+}
+
+function restoreViewportScrollAnchor(anchor: ViewportScrollAnchor): void {
+  if (!reviewPaneEl) return
+  reviewPaneEl.scrollTop = anchor.fallbackScrollTop
+  if (!anchor.selector || !reviewStreamHostEl) return
+  const el = reviewStreamHostEl.querySelector(anchor.selector) as HTMLElement | null
+  if (!el) return
+  const paneTop = reviewPaneEl.getBoundingClientRect().top
+  const currentOffset = el.getBoundingClientRect().top - paneTop
+  const delta = currentOffset - anchor.offsetFromPaneTop
+  if (Math.abs(delta) >= 0.5) {
+    reviewPaneEl.scrollTop += delta
+  }
+}
+
+function buildCardsLiveCursorStripHtml(doc: ReviewDocument): string {
+  const onlineCollabs = (doc.liveCloud?.collaborators ?? []).filter(
+    (c) => c.connected && !c.isSelf
+  )
+  if (!doc.isLiveCloudBaseline || onlineCollabs.length === 0) return ''
+  const itemsHtml = onlineCollabs
+    .map((c) => {
+      const shortF = (c.file || doc.mainTex).split('/').pop() || c.file || doc.mainTex
+      const hostHunk = doc.hunks.find(
+        (h) =>
+          (!c.file || c.file === h.file) &&
+          c.row !== undefined &&
+          c.row >= h.oldStart &&
+          c.row <= h.oldStart + Math.max(1, h.oldLines) - 1
+      )
+      const posLabel = `${shortF}${c.row ? `:L${c.row}` : ''}`
+      if (hostHunk) {
+        return (
+          `<button type="button" class="cursor-strip-chip in-hunk" style="--collab-color:${escapeHtml(c.color)}" ` +
+          `data-action="focus-card-cursor" data-hunk="${escapeHtml(hostHunk.hunkId)}" data-collab-id="${escapeHtml(c.clientId)}" ` +
+          `title="${escapeHtml(L(`点击滚动到 ${hostHunk.hunkId} 段落内的精确光标位置`, `Scroll directly to ${c.name}'s inline cursor in ${hostHunk.hunkId}`))}">` +
+          `<span class="collab-dot"></span><strong>${escapeHtml(c.name)}</strong>` +
+          `<span class="cs-loc">${escapeHtml(posLabel)} · ${L(`位于 ${hostHunk.hunkId}`, `in ${hostHunk.hunkId}`)}</span>` +
+          `<span class="cs-cta">${L('定位光标 →', 'Locate →')}</span></button>`
+        )
+      }
+      return (
+        `<button type="button" class="cursor-strip-chip untouched" style="--collab-color:${escapeHtml(c.color)}" ` +
+        `data-action="jump-collaborator" data-collab-id="${escapeHtml(c.clientId)}" data-file="${escapeHtml(c.file || doc.mainTex)}" data-row="${c.row ?? 1}" ` +
+        `title="${escapeHtml(L(`${c.name} 当前位于未改动正文，点击打开「全文双栏」直接查看实时光标`, `${c.name} is on an unchanged paragraph — click to view cursor in Full Dual-Column View`))}">` +
+        `<span class="collab-dot"></span><strong>${escapeHtml(c.name)}</strong>` +
+        `<span class="cs-loc">${escapeHtml(posLabel)} · ${L('未改动段', 'unchanged text')}</span>` +
+        `<span class="cs-cta">${L('双栏看光标 →', 'Full View →')}</span></button>`
+      )
+    })
+    .join('')
+  return (
+    `<div class="cards-live-cursor-strip">` +
+    `<span class="cs-title">👀 ${L('实时在线光标', 'Live Cursors')}</span>` +
+    `<div class="cs-items">${itemsHtml}</div>` +
+    `</div>`
+  )
+}
+
+function updateCardsLiveCursorStripInPlace(): void {
+  if (!currentDoc || !reviewStreamHostEl || streamViewMode !== 'cards') return
+  const nextHtml = buildCardsLiveCursorStripHtml(currentDoc)
+  const existing = reviewStreamHostEl.querySelector('.cards-live-cursor-strip') as HTMLElement | null
+  if (!existing && !nextHtml) return
+  const anchor = captureViewportScrollAnchor()
+  if (existing && nextHtml) {
+    existing.outerHTML = nextHtml
+  } else if (existing && !nextHtml) {
+    existing.remove()
+  } else if (!existing && nextHtml) {
+    reviewStreamHostEl.insertAdjacentHTML('afterbegin', nextHtml)
+  }
+  restoreViewportScrollAnchor(anchor)
+}
+
+function isUserBusyEditingOrScrolling(): boolean {
+  if (isImeComposing) return true
+  const activeEl = document.activeElement
+  if (
+    activeEl instanceof HTMLTextAreaElement ||
+    (activeEl instanceof HTMLInputElement &&
+      activeEl.type !== 'checkbox' &&
+      activeEl.type !== 'radio' &&
+      activeEl.type !== 'range')
+  ) {
+    return true
+  }
+  const sinceScroll = Date.now() - lastReviewScrollAt
+  if (sinceScroll < 900) return true
+  if (
+    (openComposerIds.size > 0 || editingHunkIds.size > 0 || openImageComposerIds.size > 0) &&
+    sinceScroll < 2200
+  ) {
+    return true
+  }
+  return false
+}
+
+function scheduleDeferredBackgroundRenderFlush(delayMs = 500): void {
+  if (deferredBackgroundRenderTimer !== null) window.clearTimeout(deferredBackgroundRenderTimer)
+  deferredBackgroundRenderTimer = window.setTimeout(() => {
+    deferredBackgroundRenderTimer = null
+    if (!deferredBackgroundRender) return
+    if (isUserBusyEditingOrScrolling()) {
+      scheduleDeferredBackgroundRenderFlush(500)
+      return
+    }
+    deferredBackgroundRender = false
+    if (streamViewMode === 'full' && currentDoc) {
+      void loadFullManuscriptCompare(fullCompareFile ?? currentDoc.mainTex, true)
+    } else {
+      render()
+    }
+  }, delayMs)
+}
+
+/**
+ * Safely apply background updates (collaborator edits/cursors, file-watcher ticks, job status polls)
+ * without destroying an actively focused `<textarea>`, interrupting Chinese IME composition,
+ * or yanking `reviewPaneEl.scrollTop` while the user is scrolling toward an open input box.
+ */
+function requestBackgroundRender(): void {
+  if (!isUserBusyEditingOrScrolling()) {
+    render()
+    return
+  }
+  const root = document.getElementById('root')
+  if (root) {
+    mountShell(root)
+    renderTopbar()
+    renderCompareBar()
+    renderTimelineBar()
+    renderStudioBanners()
+    const activeEl = document.activeElement as HTMLElement | null
+    if (!activeEl?.hasAttribute('data-global-input')) {
+      renderGlobalBar()
+    }
+    renderPdfStatusBar()
+    if (streamViewMode === 'cards') {
+      updateCardsLiveCursorStripInPlace()
+    }
+  }
+  deferredBackgroundRender = true
+  scheduleDeferredBackgroundRenderFlush(500)
+}
+
 function render(): void {
   const root = document.getElementById('root')
   if (!root) return
+  deferredBackgroundRender = false
+  if (deferredBackgroundRenderTimer !== null) {
+    window.clearTimeout(deferredBackgroundRenderTimer)
+    deferredBackgroundRenderTimer = null
+  }
   mountShell(root)
   disconnectCardsSentinelObserver()
 
-  // Preserve the caret in an open comment box or inline editor across background re-renders.
+  // Preserve the caret in an open comment box or inline editor across re-renders,
+  // and capture viewport element scroll anchoring so offscreen edits above never jump the screen.
   const active = document.activeElement as HTMLTextAreaElement | null
   const activeCommentId = active?.dataset?.commentInput ?? null
   const activeImgCommentId = active?.dataset?.imgCommentInput ?? null
@@ -5329,8 +5554,8 @@ function render(): void {
   const activeGlobalInput = Boolean(active?.hasAttribute('data-global-input'))
   const selStart = activeCommentId || activeImgCommentId || activeInlineEditId || activeGlobalInput ? active!.selectionStart : 0
   const selEnd = activeCommentId || activeImgCommentId || activeInlineEditId || activeGlobalInput ? active!.selectionEnd : 0
-  const activeTaScrollTop = activeInlineEditId ? active!.scrollTop : 0
-  const prevScrollTop = reviewPaneEl ? reviewPaneEl.scrollTop : 0
+  const activeTaScrollTop = activeCommentId || activeImgCommentId || activeInlineEditId ? active!.scrollTop : 0
+  const scrollAnchor = captureViewportScrollAnchor(activeCommentId ?? activeInlineEditId)
 
   renderTopbar()
   renderCompareBar()
@@ -5362,48 +5587,7 @@ function render(): void {
   if (streamViewMode === 'full') {
     reviewStreamHostEl.innerHTML = renderFullManuscriptView(doc)
   } else {
-    const onlineCollabs = (doc.liveCloud?.collaborators ?? []).filter(
-      (c) => c.connected && !c.isSelf
-    )
-    let liveCursorStripHtml = ''
-    if (doc.isLiveCloudBaseline && onlineCollabs.length > 0) {
-      const itemsHtml = onlineCollabs
-        .map((c) => {
-          const shortF = (c.file || doc.mainTex).split('/').pop() || c.file || doc.mainTex
-          const hostHunk = doc.hunks.find(
-            (h) =>
-              (!c.file || c.file === h.file) &&
-              c.row !== undefined &&
-              c.row >= h.oldStart &&
-              c.row <= h.oldStart + Math.max(1, h.oldLines) - 1
-          )
-          const posLabel = `${shortF}${c.row ? `:L${c.row}` : ''}`
-          if (hostHunk) {
-            return (
-              `<button type="button" class="cursor-strip-chip in-hunk" style="--collab-color:${escapeHtml(c.color)}" ` +
-              `data-action="focus-card-cursor" data-hunk="${escapeHtml(hostHunk.hunkId)}" data-collab-id="${escapeHtml(c.clientId)}" ` +
-              `title="${escapeHtml(L(`点击滚动到 ${hostHunk.hunkId} 段落内的精确光标位置`, `Scroll directly to ${c.name}'s inline cursor in ${hostHunk.hunkId}`))}">` +
-              `<span class="collab-dot"></span><strong>${escapeHtml(c.name)}</strong>` +
-              `<span class="cs-loc">${escapeHtml(posLabel)} · ${L(`位于 ${hostHunk.hunkId}`, `in ${hostHunk.hunkId}`)}</span>` +
-              `<span class="cs-cta">${L('定位光标 →', 'Locate →')}</span></button>`
-            )
-          }
-          return (
-            `<button type="button" class="cursor-strip-chip untouched" style="--collab-color:${escapeHtml(c.color)}" ` +
-            `data-action="jump-collaborator" data-collab-id="${escapeHtml(c.clientId)}" data-file="${escapeHtml(c.file || doc.mainTex)}" data-row="${c.row ?? 1}" ` +
-            `title="${escapeHtml(L(`${c.name} 当前位于未改动正文，点击打开「全文双栏」直接查看实时光标`, `${c.name} is on an unchanged paragraph — click to view cursor in Full Dual-Column View`))}">` +
-            `<span class="collab-dot"></span><strong>${escapeHtml(c.name)}</strong>` +
-            `<span class="cs-loc">${escapeHtml(posLabel)} · ${L('未改动段', 'unchanged text')}</span>` +
-            `<span class="cs-cta">${L('双栏看光标 →', 'Full View →')}</span></button>`
-          )
-        })
-        .join('')
-      liveCursorStripHtml =
-        `<div class="cards-live-cursor-strip">` +
-        `<span class="cs-title">👀 ${L('实时在线光标', 'Live Cursors')}</span>` +
-        `<div class="cs-items">${itemsHtml}</div>` +
-        `</div>`
-    }
+    const liveCursorStripHtml = buildCardsLiveCursorStripHtml(doc)
 
     const allHunkFiles = Array.from(new Set(doc.hunks.map((h) => h.file)))
     const multiFile = allHunkFiles.length > 1
@@ -5536,11 +5720,12 @@ function render(): void {
     }
   }
 
-  if (reviewPaneEl && prevScrollTop > 0) reviewPaneEl.scrollTop = prevScrollTop
-
   for (const ta of reviewStreamHostEl.querySelectorAll('textarea[data-inline-edit]')) {
     autoSizeInlineTextarea(ta as HTMLTextAreaElement)
   }
+
+  restoreViewportScrollAnchor(scrollAnchor)
+  const lockedPaneScrollTop = reviewPaneEl ? reviewPaneEl.scrollTop : 0
 
   if (activeCommentId) {
     const ta = document.querySelector(
@@ -5549,6 +5734,7 @@ function render(): void {
     if (ta) {
       ta.focus({ preventScroll: true })
       ta.setSelectionRange(selStart, selEnd)
+      ta.scrollTop = activeTaScrollTop
     }
   } else if (activeImgCommentId) {
     const ta = document.querySelector(
@@ -5557,6 +5743,7 @@ function render(): void {
     if (ta) {
       ta.focus({ preventScroll: true })
       ta.setSelectionRange(selStart, selEnd)
+      ta.scrollTop = activeTaScrollTop
     }
   } else if (activeInlineEditId) {
     const ta = document.querySelector(
@@ -5573,6 +5760,12 @@ function render(): void {
       ta.focus({ preventScroll: true })
       ta.setSelectionRange(selStart, selEnd)
     }
+  }
+
+  // Prevent Chromium's `setSelectionRange()` caret-reveal from scrolling `reviewPaneEl`
+  // when a focused textarea happens to be outside the current scroll viewport.
+  if (reviewPaneEl && reviewPaneEl.scrollTop !== lockedPaneScrollTop) {
+    reviewPaneEl.scrollTop = lockedPaneScrollTop
   }
 }
 
@@ -6276,7 +6469,8 @@ async function handleAction(el: HTMLElement): Promise<void> {
       return
     case 'toggle-composer': {
       focusedHunkId = hunkId
-      if (openComposerIds.has(hunkId)) {
+      const opening = !openComposerIds.has(hunkId)
+      if (!opening) {
         openComposerIds.delete(hunkId)
         if (mentionState?.targetKey === hunkId) closeMentionPopover()
       } else {
@@ -6284,12 +6478,25 @@ async function handleAction(el: HTMLElement): Promise<void> {
         void ensureBotsLoaded()
       }
       render()
-      const ta = document.querySelector(
-        `textarea[data-comment-input="${CSS.escape(hunkId)}"]`
-      ) as HTMLTextAreaElement | null
-      if (ta) {
-        ta.focus()
-        ta.setSelectionRange(ta.value.length, ta.value.length)
+      if (opening) {
+        const ta = document.querySelector(
+          `textarea[data-comment-input="${CSS.escape(hunkId)}"]`
+        ) as HTMLTextAreaElement | null
+        if (ta) {
+          const lockedTop = reviewPaneEl ? reviewPaneEl.scrollTop : 0
+          ta.focus({ preventScroll: true })
+          ta.setSelectionRange(ta.value.length, ta.value.length)
+          if (reviewPaneEl) {
+            reviewPaneEl.scrollTop = lockedTop
+            const paneRect = reviewPaneEl.getBoundingClientRect()
+            const taRect = ta.getBoundingClientRect()
+            if (taRect.bottom > paneRect.bottom - 16) {
+              reviewPaneEl.scrollTop += taRect.bottom - paneRect.bottom + 24
+            } else if (taRect.top < paneRect.top + 12) {
+              reviewPaneEl.scrollTop -= paneRect.top + 16 - taRect.top
+            }
+          }
+        }
       }
       return
     }
@@ -7341,6 +7548,18 @@ async function boot(): Promise<void> {
   if (!root) return
   mountShell(root)
 
+  root.addEventListener('compositionstart', () => {
+    isImeComposing = true
+  })
+  root.addEventListener('compositionend', () => {
+    isImeComposing = false
+  })
+  root.addEventListener('focusout', () => {
+    if (deferredBackgroundRender) {
+      scheduleDeferredBackgroundRenderFlush(180)
+    }
+  })
+
   root.addEventListener(
     'toggle',
     (ev) => {
@@ -7921,7 +8140,7 @@ async function boot(): Promise<void> {
       }
       applyCommentDrafts(docToApply)
       currentDoc = docToApply
-      render()
+      requestBackgroundRender()
     }, 0)
   })
 
@@ -8026,7 +8245,7 @@ async function boot(): Promise<void> {
   orca.plugin.on('studio.jobsUpdated', (ev) => {
     if (!currentDoc || ev.worktreePath !== currentDoc.worktreePath) return
     applyIncomingJobs(ev.jobs)
-    render()
+    requestBackgroundRender()
   })
 
   // Keep the worker & Overleaf live Socket.IO daemon awake while the review studio tab is open
@@ -8074,6 +8293,10 @@ async function boot(): Promise<void> {
       window.clearTimeout(pendingSessionReplaceTimer)
       pendingSessionReplaceTimer = null
     }
+    if (deferredBackgroundRenderTimer !== null) {
+      window.clearTimeout(deferredBackgroundRenderTimer)
+      deferredBackgroundRenderTimer = null
+    }
     syncWorktreeWatcher(null)
     if (activeJobPollTimer !== null) {
       window.clearInterval(activeJobPollTimer)
@@ -8104,9 +8327,14 @@ async function boot(): Promise<void> {
     applyCommentDrafts(nextDoc)
     currentDoc = nextDoc
     if (streamViewMode === 'full') {
-      void loadFullManuscriptCompare(fullCompareFile ?? currentDoc.mainTex, true)
+      if (!isUserBusyEditingOrScrolling()) {
+        void loadFullManuscriptCompare(fullCompareFile ?? currentDoc.mainTex, true)
+      } else {
+        deferredBackgroundRender = true
+        scheduleDeferredBackgroundRenderFlush(600)
+      }
     } else {
-      render()
+      requestBackgroundRender()
     }
     if (opts?.autoSynced) {
       const reopened = nextDoc.hunks.filter((h) => h.reopenedAfterEdit).length
@@ -8167,19 +8395,25 @@ async function boot(): Promise<void> {
     if (streamViewMode === 'full') {
       if (fullCompareData && prevDocsSig === nextDocsSig) {
         fullCompareData.collaborators = ev.liveCloud.collaborators
-        if (!isTypingInField) render()
+        if (!isTypingInField && !isUserBusyEditingOrScrolling()) render()
       } else {
         if (fullLiveRefreshTimer !== null) window.clearTimeout(fullLiveRefreshTimer)
         fullLiveRefreshTimer = window.setTimeout(() => {
           fullLiveRefreshTimer = null
-          void loadFullManuscriptCompare(fullCompareFile ?? currentDoc?.mainTex, true)
+          if (!isUserBusyEditingOrScrolling()) {
+            void loadFullManuscriptCompare(fullCompareFile ?? currentDoc?.mainTex, true)
+          } else {
+            deferredBackgroundRender = true
+            scheduleDeferredBackgroundRenderFlush(600)
+          }
         }, 120)
       }
-    } else if (!isTypingInField) {
+    } else {
+      // Surgical in-place cursor strip update: NEVER rebuilds `.hunk-card` DOM or interrupts open composers/scrolling!
       if (cardsLiveCursorTimer !== null) window.clearTimeout(cardsLiveCursorTimer)
       cardsLiveCursorTimer = window.setTimeout(() => {
         cardsLiveCursorTimer = null
-        render()
+        updateCardsLiveCursorStripInPlace()
       }, 100)
     }
   })
