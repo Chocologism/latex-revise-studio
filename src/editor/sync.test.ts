@@ -97,3 +97,38 @@ test('merges incoming background Bot proposal on H01 without wiping user draft c
     host.dispose()
   }
 })
+
+test('preserves pdfPageHint and draftComment by content identity when H01 is pushed to cloud and H02 renumbers to H01', async () => {
+  const initial = makeDoc()
+  const host = mockEditorHost({ text: JSON.stringify(initial) })
+  try {
+    const doc = await startReviewSession()
+
+    const mine: ReviewDocument = structuredClone(doc.value)
+    mine.hunks[0].pdfPageHint = 1
+    mine.hunks[1].pdfPageHint = 5
+    mine.hunks[1].draftComment = '第二段备注不应因编号前移丢失'
+    doc.change(mine)
+
+    // Worker pushes H01 to Overleaf Cloud -> H01 vanishes, old H02 renumbers to H01
+    const outside: ReviewDocument = structuredClone(initial)
+    outside.generatedAt = 2
+    outside.hunks = [
+      {
+        ...initial.hunks[1],
+        hunkId: 'H01'
+      }
+    ]
+    host.replace(JSON.stringify(outside))
+
+    await host.flush()
+    assert.equal(doc.value.hunks.length, 1)
+    assert.equal(doc.value.hunks[0].hunkId, 'H01')
+    assert.equal(doc.value.hunks[0].newText, 'new 2')
+    assert.equal(doc.value.hunks[0].pdfPageHint, 5)
+    assert.equal(doc.value.hunks[0].draftComment, '第二段备注不应因编号前移丢失')
+    doc.dispose()
+  } finally {
+    host.dispose()
+  }
+})

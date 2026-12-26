@@ -1061,12 +1061,189 @@ function showToast(msg: string, kind: 'info' | 'error' = 'info'): void {
   )
 }
 
+function hunkContentIdentity(h: ReviewHunk): string {
+  if (h.contentHash) return `${h.file}::#${h.contentHash}`
+  if (h.newText.trim().length > 0 || h.oldText.trim().length > 0) {
+    return `${h.file}::${hashText(`${h.oldText}\0${h.newText}`)}`
+  }
+  return `${h.file}::EMPTY::${h.oldLines}:${h.newLines}::${hashText(`${h.contextBefore}\0${h.contextAfter}`)}`
+}
+
+function pdfMatchKeyForHunk(pdfPath: string, kind: PdfKind, hunk: ReviewHunk): string {
+  return `${pdfPath}|${kind}|${hunkContentIdentity(hunk)}`
+}
+
 function draftKey(worktreePath: string, hunkId: string): string {
   return `${worktreePath}::${hunkId}`
 }
 
+/**
+ * Remap all client-side hunkId-indexed UI states (`focusedHunkId`, `selectedHunkIds`,
+ * `openComposerIds`, `commentDrafts`, `editingHunkIds`, `inlineEditDrafts`, `comments`, etc.)
+ * by content identity whenever earlier hunks are pushed/absorbed and `H02 -> H01` renumbering occurs.
+ */
+function reconcileClientHunkIds(prevDoc: ReviewDocument | null, nextDoc: ReviewDocument): void {
+  if (!prevDoc || prevDoc === nextDoc || !nextDoc.worktreePath) return
+  if (prevDoc.worktreePath !== nextDoc.worktreePath || prevDoc.hunks.length === 0) return
+
+  const bySig = new Map<string, ReviewHunk[]>()
+  for (const nh of nextDoc.hunks) {
+    const sig = hunkContentIdentity(nh)
+    const bucket = bySig.get(sig)
+    if (bucket) bucket.push(nh)
+    else bySig.set(sig, [nh])
+  }
+
+  const claimedNext = new Set<ReviewHunk>()
+  const idMap = new Map<string, string>()
+
+  // Pass 1: exact content identity match (closest line tie-breaker)
+  for (const ph of prevDoc.hunks) {
+    const sig = hunkContentIdentity(ph)
+    const candidates = bySig.get(sig)?.filter((c) => !claimedNext.has(c))
+    if (candidates && candidates.length > 0) {
+      let best = candidates[0]
+      let bestDist = Math.abs(best.newStart - ph.newStart)
+      for (const c of candidates.slice(1)) {
+        const d = Math.abs(c.newStart - ph.newStart)
+        if (d < bestDist) {
+          bestDist = d
+          best = c
+        }
+      }
+      claimedNext.add(best)
+      idMap.set(ph.hunkId, best.hunkId)
+    }
+  }
+
+  // Pass 2: same-paragraph in-place edit fallback (e.g. inline edit or partial cloud absorb on that block)
+  for (const ph of prevDoc.hunks) {
+    if (idMap.has(ph.hunkId)) continue
+    let best: ReviewHunk | null = null
+    let bestDist = Number.POSITIVE_INFINITY
+    for (const nh of nextDoc.hunks) {
+      if (claimedNext.has(nh) || nh.file !== ph.file) continue
+      const d = Math.abs(nh.newStart - ph.newStart)
+      if (d <= 4 && d < bestDist) {
+        bestDist = d
+        best = nh
+      }
+    }
+    if (best) {
+      claimedNext.add(best)
+      idMap.set(ph.hunkId, best.hunkId)
+    }
+  }
+
+  const anyRenumberedOrRemoved =
+    prevDoc.hunks.length !== nextDoc.hunks.length ||
+    prevDoc.hunks.some((ph) => idMap.get(ph.hunkId) !== ph.hunkId)
+  if (!anyRenumberedOrRemoved) return
+
+  const remapSet = (s: Set<string>) => {
+    if (s.size === 0) return
+    const nextItems: string[] = []
+    for (const oldId of s) {
+      const mapped = idMap.get(oldId)
+      if (mapped) nextItems.push(mapped)
+    }
+    s.clear()
+    for (const nid of nextItems) s.add(nid)
+  }
+  const remapMap = <T>(m: Map<string, T>) => {
+    if (m.size === 0) return
+    const nextEntries: Array<[string, T]> = []
+    for (const [oldId, val] of m.entries()) {
+      const mapped = idMap.get(oldId)
+      if (mapped) nextEntries.push([mapped, val])
+    }
+    m.clear()
+    for (const [nid, val] of nextEntries) m.set(nid, val)
+  }
+
+  remapSet(selectedHunkIds)
+  remapSet(openComposerIds)
+  remapSet(composerOptsOpen)
+  remapSet(composerStructural)
+  remapSet(expandedAcceptedIds)
+  remapSet(expandedLongDiffIds)
+  remapSet(editingHunkIds)
+  if (openRationaleIds.size > 0) {
+    const nextRat: string[] = []
+    for (const key of openRationaleIds) {
+      if (key.startsWith('img:')) {
+        nextRat.push(key)
+      } else {
+        const mapped = idMap.get(key)
+        if (mapped) nextRat.push(mapped)
+      }
+    }
+    openRationaleIds.clear()
+    for (const k of nextRat) openRationaleIds.add(k)
+  }
+
+  remapMap(composerRunner)
+  remapMap(hunkDiffScopeMode)
+  remapMap(inlineEditDrafts)
+
+  // Remap per-hunk comment drafts for this worktree
+  const prefix = `${nextDoc.worktreePath}::`
+  const wtDrafts: Array<[string, string]> = []
+  for (const [k, val] of commentDrafts.entries()) {
+    if (k.startsWith(prefix)) {
+      const oldId = k.slice(prefix.length)
+      const mapped = idMap.get(oldId)
+      if (mapped && val) wtDrafts.push([`${prefix}${mapped}`, val])
+      commentDrafts.delete(k)
+    }
+  }
+  for (const [nk, val] of wtDrafts) {
+    commentDrafts.set(nk, val)
+  }
+  if (wtDrafts.length > 0) persistDraftsSoon()
+
+  if (mentionState && !mentionState.targetKey.startsWith('img:') && mentionState.targetKey !== 'global') {
+    const mappedTarget = idMap.get(mentionState.targetKey)
+    if (mappedTarget) mentionState.targetKey = mappedTarget
+    else closeMentionPopover()
+  }
+
+  for (const c of comments) {
+    if (c.hunkId) {
+      c.hunkId = idMap.get(c.hunkId)
+    }
+  }
+
+  if (focusedHunkId) {
+    const mappedFocus = idMap.get(focusedHunkId)
+    if (mappedFocus) {
+      focusedHunkId = mappedFocus
+    } else if (nextDoc.hunks.length > 0) {
+      const prevIdx = prevDoc.hunks.findIndex((h) => h.hunkId === focusedHunkId)
+      const slotIdx = prevIdx >= 0 ? Math.min(prevIdx, nextDoc.hunks.length - 1) : 0
+      focusedHunkId = nextDoc.hunks[slotIdx]?.hunkId ?? nextDoc.hunks[0].hunkId
+    } else {
+      focusedHunkId = null
+    }
+  }
+
+  // Carry over already-resolved pdfPageHint by content identity onto nextDoc.hunks
+  const prevByNewId = new Map<string, ReviewHunk>()
+  for (const ph of prevDoc.hunks) {
+    const nid = idMap.get(ph.hunkId)
+    if (nid) prevByNewId.set(nid, ph)
+  }
+  for (const nh of nextDoc.hunks) {
+    if (!nh.pdfPageHint) {
+      const matchedPrev = prevByNewId.get(nh.hunkId)
+      if (matchedPrev?.pdfPageHint) nh.pdfPageHint = matchedPrev.pdfPageHint
+    }
+  }
+}
+
 function applyCommentDrafts(doc: ReviewDocument): void {
   if (!doc.worktreePath) return
+  reconcileClientHunkIds(currentDoc, doc)
   for (const h of doc.hunks) {
     const key = draftKey(doc.worktreePath, h.hunkId)
     if (commentDrafts.has(key)) {
@@ -1495,7 +1672,7 @@ async function syncHunkToPdf(
   dividerSyncBtnEl?.classList.add('syncing')
   try {
     const loadPromise = ensurePdfLoaded(false)
-    const cacheKey = `${pdfPath}|${hunk.hunkId}`
+    const cacheKey = pdfMatchKeyForHunk(pdfPath, pdfKind, hunk)
     const snippets = buildHunkSearchSnippets(hunk)
     let match = pdfMatchCache.get(cacheKey)
     if (!match && snippets.length > 0) {
@@ -5930,9 +6107,6 @@ async function saveInlineEdit(hunkId: string): Promise<void> {
     }
     editingHunkIds.delete(hunkId)
     inlineEditDrafts.delete(hunkId)
-    for (const k of [...pdfMatchCache.keys()]) {
-      if (k.startsWith(`${hunkId}:`)) pdfMatchCache.delete(k)
-    }
     showToast(`已保存 ${hunkId} 到 .tex。需要更新预览时点「重编 PDF」。`)
   } finally {
     savingEditIds.delete(hunkId)
@@ -6236,14 +6410,20 @@ async function handleAction(el: HTMLElement): Promise<void> {
           },
           { timeoutMs: 60_000 }
         )
+        if (res.ok) {
+          selectedHunkIds.delete(hunkId)
+        }
         if (res.document) {
           applyCommentDrafts(res.document)
           currentDoc = res.document
         }
         fullCompareData = null
         if (res.ok) {
-          selectedHunkIds.delete(hunkId)
           showToast(res.summary || L(`已将 ${hunkId} 无损实时推上云端`, `Pushed ${hunkId} to cloud`))
+          if (focusedHunkId && pdfAutoFollow && paneMode !== 'review-only') {
+            const nextFocusHunk = currentDoc.hunks.find((h) => h.hunkId === focusedHunkId)
+            if (nextFocusHunk) void syncHunkToPdf(nextFocusHunk)
+          }
         } else {
           showToast(res.error || res.summary || L('推送失败', 'Push failed'), 'error')
         }
@@ -6390,13 +6570,21 @@ async function handleAction(el: HTMLElement): Promise<void> {
           worktreePath: currentDoc.worktreePath,
           hunkId
         })
+        if (res.ok) {
+          selectedHunkIds.delete(hunkId)
+        }
         if (res.document) {
           applyCommentDrafts(res.document)
           currentDoc = res.document
         }
         fullCompareData = null
-        if (res.ok) showToast(res.summary || L('已同步云端改动到本地', 'Synced cloud edit locally'))
-        else showToast(res.error || L('同步失败', 'Sync failed'), 'error')
+        if (res.ok) {
+          showToast(res.summary || L('已同步云端改动到本地', 'Synced cloud edit locally'))
+          if (focusedHunkId && pdfAutoFollow && paneMode !== 'review-only') {
+            const nextFocusHunk = currentDoc.hunks.find((h) => h.hunkId === focusedHunkId)
+            if (nextFocusHunk) void syncHunkToPdf(nextFocusHunk)
+          }
+        } else showToast(res.error || L('同步失败', 'Sync failed'), 'error')
       } finally {
         pushingHunkIds.delete(hunkId)
         render()

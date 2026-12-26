@@ -31,17 +31,64 @@ const EMPTY_DOC: ReviewDocument = {
  * If a hunk or image was externally modified and reopened by the worker, the
  * worker's reopened `pending` status wins so no new edit goes unreviewed.
  */
+function hunkIdentitySig(h: ReviewHunk): string {
+  if (h.contentHash) return `${h.file}\0#${h.contentHash}`
+  if (h.newText.trim().length > 0) return `${h.file}\0N\0${h.newText}`
+  return `${h.file}\0E\0${h.oldText}\0${h.contextBefore.trim().slice(-80)}`
+}
+
+function buildHunkLookup(list: ReviewHunk[]): (target: ReviewHunk) => ReviewHunk | undefined {
+  const bySig = new Map<string, ReviewHunk[]>()
+  const byId = new Map<string, ReviewHunk>()
+  for (const h of list) {
+    byId.set(h.hunkId, h)
+    const sig = hunkIdentitySig(h)
+    const bucket = bySig.get(sig)
+    if (bucket) bucket.push(h)
+    else bySig.set(sig, [h])
+  }
+  const claimed = new Set<ReviewHunk>()
+  return (target: ReviewHunk): ReviewHunk | undefined => {
+    const sig = hunkIdentitySig(target)
+    const bucket = bySig.get(sig)?.filter((cand) => !claimed.has(cand))
+    if (bucket && bucket.length > 0) {
+      let best = bucket[0]
+      let bestDist = Math.abs(best.newStart - target.newStart)
+      for (const cand of bucket.slice(1)) {
+        const d = Math.abs(cand.newStart - target.newStart)
+        if (d < bestDist) {
+          bestDist = d
+          best = cand
+        }
+      }
+      claimed.add(best)
+      return best
+    }
+    const sameId = byId.get(target.hunkId)
+    if (
+      sameId &&
+      !claimed.has(sameId) &&
+      sameId.file === target.file &&
+      Math.abs(sameId.newStart - target.newStart) <= 5
+    ) {
+      claimed.add(sameId)
+      return sameId
+    }
+    return undefined
+  }
+}
+
 export function mergeReviewDocuments(
   base: ReviewDocument,
   outside: ReviewDocument,
   mine: ReviewDocument
 ): ReviewDocument {
-  const baseById = new Map<string, ReviewHunk>(base.hunks.map((h) => [h.hunkId, h]))
-  const mineById = new Map<string, ReviewHunk>(mine.hunks.map((h) => [h.hunkId, h]))
+  const findBase = buildHunkLookup(base.hunks)
+  const findMine = buildHunkLookup(mine.hunks)
 
   const mergedHunks: ReviewHunk[] = outside.hunks.map((outHunk) => {
-    const baseHunk = baseById.get(outHunk.hunkId)
-    const myHunk = mineById.get(outHunk.hunkId)
+    const baseHunk = findBase(outHunk)
+    const myHunk = findMine(outHunk)
     if (!myHunk) return outHunk
 
     const externallyEdited = Boolean(
